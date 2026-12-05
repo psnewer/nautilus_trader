@@ -19,6 +19,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import re
 import sys
 import tempfile
@@ -77,6 +78,15 @@ SCHEDULE_RE = re.compile(
     r"event=([^,]+), order_books=(\[.*\])$",
 )
 SKIP_RE = re.compile(r"evaluate skipped: pair_id=(Tennis\|.+?), reason=pair_in_flight")
+RESULT_RE = re.compile(r"Strategy evaluate result: pair_id=(Tennis\|.+?), arb_hit=")
+TREND_RE = re.compile(
+    r"TrendGate: pair=(Tennis\|.+?) drop leg=.*? "
+    r"outcome=([^ ]+) direction=([^ ]+)",
+)
+START_PRICE_RE = re.compile(
+    r"Start price (captured|updated at draw): pair=(Tennis\|.+?) "
+    r"game=\d+ source=([^ ]+) prices=(\{.*\})$",
+)
 INSTRUMENT_IDS = {
     ("POLYMARKET", "yes"): "pmyes.POLYMARKET",
     ("POLYMARKET", "no"): "pmno.POLYMARKET",
@@ -135,10 +145,14 @@ class _Instrument:
             "competition": competition,
             "competition_raw": competition,
         }
+        if venue == "POLYMARKET":
+            # 与 PM instrument parser 的生产默认值保持一致,避免回放放行
+            # 实盘会被 CandiSelect 最小 BUY 金额门控淘汰的小额订单。
+            self.info["min_buy_notional"] = 1.0
         self.competition_name = competition
         if venue in {"ORBITEXCH", "SHARPEXCH"} and outcome == "no":
             self.info["exec_instrument_id"] = INSTRUMENT_IDS[(venue, "yes")]
-        self.min_quantity = None
+        self.min_quantity = 5.0 if venue == "POLYMARKET" else None
         self.max_quantity = None
         self.size_precision = 2
         self.price_precision = 3 if venue == "POLYMARKET" else 8
@@ -345,6 +359,20 @@ def _load_pair_catalog(path: Path) -> dict[str, dict]:
     return result
 
 
+def _parse_start_price_change(line: str):
+    match = START_PRICE_RE.search(line)
+    if match is None:
+        return None
+    try:
+        raw_prices = ast.literal_eval(match.group(4))
+        prices = {str(outcome): float(value) for outcome, value in raw_prices.items()}
+    except (AttributeError, SyntaxError, TypeError, ValueError):
+        return None
+    if set(prices) != {"yes", "no"} or any(value <= 0 for value in prices.values()):
+        return None
+    return match.group(2), match.group(1) == "updated at draw", match.group(3), prices
+
+
 def _parse_log(path: Path, selected_pairs: set[str], catalog: dict[str, dict]):  # noqa: C901
     evaluations = defaultdict(dict)
     scores_by_game = defaultdict(list)
@@ -353,12 +381,21 @@ def _parse_log(path: Path, selected_pairs: set[str], catalog: dict[str, dict]): 
     game_ids = {pair: row["game_id"] for pair, row in catalog.items()}
     pairs_by_game = {row["game_id"]: pair for pair, row in catalog.items()}
     skip_times = defaultdict(list)
+    result_times = defaultdict(list)
+    trend_rows = defaultdict(list)
+    start_price_rows = defaultdict(list)
     all_pairs = set()
     with _open_text(path) as stream:
         for raw in stream:
             line = ANSI.sub("", raw.rstrip())
             timestamp = _timestamp_ns(line)
             if timestamp is None:
+                continue
+            start_price_change = _parse_start_price_change(line)
+            if start_price_change is not None:
+                pair, update, source, prices = start_price_change
+                if not selected_pairs or pair in selected_pairs:
+                    start_price_rows[pair].append((timestamp, update, source, prices))
                 continue
             score_match = SCORE_RE.search(line)
             if score_match:
@@ -398,6 +435,16 @@ def _parse_log(path: Path, selected_pairs: set[str], catalog: dict[str, dict]): 
             skip_match = SKIP_RE.search(line)
             if skip_match and (not selected_pairs or skip_match.group(1) in selected_pairs):
                 skip_times[skip_match.group(1)].append(timestamp)
+                continue
+            result_match = RESULT_RE.search(line)
+            if result_match and (not selected_pairs or result_match.group(1) in selected_pairs):
+                result_times[result_match.group(1)].append(timestamp)
+                continue
+            trend_match = TREND_RE.search(line)
+            if trend_match and (not selected_pairs or trend_match.group(1) in selected_pairs):
+                trend_rows[trend_match.group(1)].append(
+                    (timestamp, trend_match.group(2), trend_match.group(3)),
+                )
     for game_id in scores_by_game:
         scores_by_game[game_id] = sorted(
             {row[0]: row for row in scores_by_game[game_id]}.values(),
@@ -432,7 +479,109 @@ def _parse_log(path: Path, selected_pairs: set[str], catalog: dict[str, dict]): 
         for game_id, pair in pairs_by_game.items()
         if not selected_pairs or pair in selected_pairs
     }
-    return evaluations, scores, phases, serves, game_ids, skipped, all_pairs
+    historical_trends = _associate_historical_trend_directions(
+        evaluations,
+        skipped,
+        result_times,
+        trend_rows,
+    )
+    return (
+        evaluations,
+        scores,
+        phases,
+        serves,
+        start_price_rows,
+        game_ids,
+        skipped,
+        historical_trends,
+        all_pairs,
+    )
+
+
+def _associate_historical_trend_directions(
+    evaluations,
+    skipped,
+    result_times,
+    trend_rows,
+) -> dict[str, dict[int, dict[str, str]]]:
+    """把生产 TrendGate 方向日志关联到实际执行的 scheduled evaluation。"""
+    associated = {}
+    for pair, pair_evaluations in evaluations.items():
+        pair_associated = _associate_pair_trend_directions(
+            pair_evaluations,
+            skipped.get(pair, set()),
+            result_times.get(pair, ()),
+            trend_rows.get(pair, ()),
+        )
+        if pair_associated:
+            associated[pair] = pair_associated
+    return associated
+
+
+def _associate_pair_trend_directions(evaluations, skipped, result_times, trend_rows):
+    events = [
+        (timestamp, 0, "schedule", None)
+        for timestamp in evaluations
+        if timestamp not in skipped
+    ]
+    events.extend(
+        (timestamp, 1, "trend", (outcome, direction))
+        for timestamp, outcome, direction in trend_rows
+    )
+    events.extend((timestamp, 2, "result", None) for timestamp in result_times)
+
+    associated = {}
+    active_timestamp = None
+    directions = defaultdict(set)
+    for timestamp, _priority, kind, payload in sorted(events):
+        if kind == "schedule":
+            # 前一轮若没有 result 就无法确定 action 边界,直接丢弃其不完整证据。
+            active_timestamp = timestamp
+            directions = defaultdict(set)
+            continue
+        if active_timestamp is None:
+            continue
+        if kind == "trend":
+            outcome, direction = payload
+            directions[str(outcome)].add(str(direction))
+            continue
+        collapsed = _collapse_trend_directions(directions)
+        if collapsed is not None:
+            associated[active_timestamp] = collapsed
+        active_timestamp = None
+        directions = defaultdict(set)
+    return associated
+
+
+def _collapse_trend_directions(directions) -> dict[str, str] | None:
+    if not directions or any(len(values) != 1 for values in directions.values()):
+        return None
+    return {
+        outcome: next(iter(values))
+        for outcome, values in directions.items()
+    }
+
+
+def _historical_trend_baseline(
+    current: dict[str, float] | None,
+    directions: dict[str, str] | None,
+) -> dict[str, float] | None:
+    """把生产 action 记录的方向转换成仅供回放比较的完整 trend baseline。"""
+    if not current or not directions or not set(directions).issubset(current):
+        return None
+    if any(direction not in {"up", "down", "flat"} for direction in directions.values()):
+        return None
+    baseline = {}
+    for outcome, value in current.items():
+        price = float(value)
+        direction = directions.get(outcome, "flat")
+        if direction == "up":
+            baseline[outcome] = math.nextafter(price, -math.inf)
+        elif direction == "down":
+            baseline[outcome] = math.nextafter(price, math.inf)
+        else:
+            baseline[outcome] = price
+    return baseline
 
 
 def _probability_risk_allows(legs, risk_config: dict) -> bool:
@@ -982,7 +1131,9 @@ async def _replay_pair(  # noqa: C901
     pair_scores,
     pair_phases,
     pair_serves,
+    pair_start_prices,
     skipped,
+    historical_trends,
     config,
     competition,
 ):
@@ -1047,6 +1198,13 @@ async def _replay_pair(  # noqa: C901
             phase,
             market_frame and _pm_changed(previous_books, books),
         )
+        current_probabilities = best_probabilities_by_outcome(cache, registry, pair)
+        historical_baseline = _historical_trend_baseline(
+            current_probabilities,
+            historical_trends.get(timestamp),
+        )
+        if historical_baseline is not None:
+            price_store.update_trend(pair, historical_baseline)
         if market_frame:
             previous_books = books
             await paper.feed(cache, timestamp, score, period)
@@ -1117,8 +1275,18 @@ async def _replay_pair(  # noqa: C901
         frames.append((timestamp, 20, "phase", (phase, source)))
     for timestamp, external_score, first_serve in pair_serves:
         frames.append((timestamp, 25, "serve", (external_score, first_serve)))
+    for timestamp, update, source, prices in pair_start_prices:
+        frames.append((timestamp, 27, "start_price", (update, source, prices)))
 
     for timestamp, _priority, kind, payload in sorted(frames):
+        if kind == "start_price":
+            update, source, prices = payload
+            phase_store.advance(game_id, "IN_PLAY", source=source, ts_event=timestamp)
+            if update:
+                price_store.update_start(pair, prices)
+            else:
+                price_store.capture_start(pair, prices)
+            continue
         if kind == "strategy":
             event, books_text = payload
             if timestamp in skipped:
@@ -1213,7 +1381,7 @@ def _write_xlsx(path: Path, rows: list[dict], metadata: dict) -> None:
 
     workbook = Workbook()
     detail = workbook.active
-    detail.title = "ATP赛中订单生命周期"
+    detail.title = "赛中订单生命周期"
     headers = [
         "比赛",
         "game_id",
@@ -1322,7 +1490,7 @@ def _write_xlsx(path: Path, rows: list[dict], metadata: dict) -> None:
     for key, value in metadata.items():
         notes.append([key, value])
     notes.append(["口径", "按日志时间顺序重新执行当前策略树;不是读取历史下单瞬间。"])
-    notes.append(["范围", "运行完整 PRE/IN_PLAY 状态,报表只展示 origin=in_game 的 ATP 订单;WTA 不进入回放。"])
+    notes.append(["范围", "运行完整 PRE/IN_PLAY 状态,报表展示 pair catalog 内 origin=in_game 的 ATP/WTA 订单。"])
     notes.append(["执行机制", "复用 PolymarketPaperExchange / PaperStore;逐场把日志 PM bid/ask 帧注入 paper matcher。"])
     notes.append(
         [
@@ -1334,7 +1502,13 @@ def _write_xlsx(path: Path, rows: list[dict], metadata: dict) -> None:
     notes.append(
         [
             "pair_in_flight",
-            "默认不复用旧进程的 pair_in_flight 跳帧,因为它属于旧配置执行结果,不应污染当前配置反事实回放。",
+            "反事实模式默认忽略;实盘复现必须显式复用。实际口径见上方“历史 pair_in_flight”。",
+        ],
+    )
+    notes.append(
+        [
+            "趋势基准",
+            "优先用同次生产评估的 TrendGate outcome/direction 校准方向;缺失或冲突时回退 scheduled 盘口快照重建。",
         ],
     )
 
@@ -1359,11 +1533,17 @@ async def _main(args) -> int:
     }
     if catalog:
         selected_pairs = (selected_pairs & set(catalog)) if selected_pairs else set(catalog)
-    evaluations, scores, phases, serves, game_ids, skipped, all_pairs = _parse_log(
-        args.log,
-        selected_pairs,
-        catalog,
-    )
+    (
+        evaluations,
+        scores,
+        phases,
+        serves,
+        start_prices,
+        game_ids,
+        skipped,
+        historical_trends,
+        all_pairs,
+    ) = _parse_log(args.log, selected_pairs, catalog)
     rows = []
     for pair in sorted(evaluations):
         competition = str(catalog.get(pair, {}).get("competition") or args.competition)
@@ -1374,7 +1554,9 @@ async def _main(args) -> int:
             scores.get(pair, []),
             phases.get(pair, []),
             serves.get(pair, []),
+            start_prices.get(pair, []),
             skipped.get(pair, set()) if args.use_historical_pair_in_flight else set(),
+            historical_trends.get(pair, {}),
             config,
             competition,
         )
@@ -1432,12 +1614,14 @@ async def _main(args) -> int:
             "日志 SHA256": _sha256(args.log),
             "配置": str(args.config.resolve()),
             "配置 SHA256": _sha256(args.config),
-            "ATP catalog": str(args.pair_catalog.resolve()) if args.pair_catalog else "-",
+            "pair catalog": str(args.pair_catalog.resolve()) if args.pair_catalog else "-",
             "catalog SHA256": _sha256(args.pair_catalog) if args.pair_catalog else "-",
             "日志全部 pair": len(all_pairs),
-            "纳入 ATP pair": len(evaluations),
+            "纳入 pair": len(evaluations),
             "排除 pair": len(all_pairs - set(evaluations)),
             "生成时间": datetime.now(timezone(timedelta(hours=8))).isoformat(),
+            "历史 pair_in_flight": "复用" if args.use_historical_pair_in_flight else "忽略",
+            "start_price": "优先复用生产 Start price 状态日志;缺失时按行情与 phase 重建",
         }
         _write_xlsx(args.xlsx, rows, metadata)
         print(f"Excel: {args.xlsx}")

@@ -27,8 +27,9 @@ from py_clob_client_v2.clob_types import OrderType as PolyOrderType
 
 from nautilus_trader.adapters.polymarket.common.constants import POLYMARKET
 from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_condition_id
-from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_token_id
+from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_instrument_id
 from nautilus_trader.adapters.polymarket.execution import PolymarketExecutionClient
+from nautilus_trader.adapters.polymarket.execution import polymarket_order_asset
 from nautilus_trader.adapters.polymarket.settlement import PolymarketSettlement
 from nautilus_trader.adapters.polymarket.settlement import SettlementPosition
 from nautilus_trader.adapters.polymarket.settlement import SettlementResult
@@ -341,7 +342,7 @@ class ArbPolymarketExecutionClient(ArbExecutionSessionMixin, PolymarketExecution
             else (0.01 if order.side == OrderSide.SELL else 0)
         )
         order_args = MarketOrderArgs(
-            token_id=get_polymarket_token_id(order.instrument_id),
+            **polymarket_order_asset(order.instrument_id, instrument),
             amount=amount,
             side=order_side_to_str(order.side),
             price=price,
@@ -362,7 +363,9 @@ class ArbPolymarketExecutionClient(ArbExecutionSessionMixin, PolymarketExecution
                 options=options,
             )
 
-        self._register_signed_order_id(order, signed_order, neg_risk=neg_risk)
+        self._register_signed_order_id(
+            order, signed_order, neg_risk=neg_risk, position_backed=bool(order_args.position_id),
+        )
         self.generate_order_submitted(
             strategy_id=order.strategy_id,
             instrument_id=order.instrument_id,
@@ -461,11 +464,35 @@ class ArbPolymarketExecutionClient(ArbExecutionSessionMixin, PolymarketExecution
     async def _run_settlement(self, raw_positions: list) -> SettlementResult:
         """执行 merge/redeem；tx 失败仅记入结果，`finally` 清 single-flight 守卫。"""
         try:
-            return await self._settlement.run(
-                [pm_raw_position_to_settlement(p) for p in raw_positions],
-            )
+            versions: dict[str, str | None] = {}
+            ctf_positions = []
+            for row in raw_positions:
+                condition_id = str(row.get("condition_id") or "")
+                if not condition_id:
+                    continue
+                if condition_id not in versions:
+                    versions[condition_id] = await self._settlement_market_version(
+                        condition_id, str(row.get("token_id") or ""),
+                    )
+                if versions[condition_id] == "v1":
+                    ctf_positions.append(pm_raw_position_to_settlement(row))
+            return await self._settlement.run(ctf_positions)
         finally:
             self._settlement_inflight = False
+
+    async def _settlement_market_version(self, condition_id: str, asset_id: str) -> str | None:
+        """旧 CTF 合约仅处理版本明确为 V1 的持仓。"""
+        if asset_id:
+            instrument = self._cache.instrument(get_polymarket_instrument_id(condition_id, asset_id))
+            version = (getattr(instrument, "info", None) or {}).get("version")
+            if version in ("v1", "v2"):
+                return version
+        try:
+            market = await asyncio.to_thread(self._http_client.get_clob_market_info, condition_id)
+            return market.get("v")
+        except Exception as exc:
+            self._log.warning(f"PM settlement market version unavailable: {condition_id} {exc!r}")
+            return None
 
     async def _sync_collateral_balance_allowance_after_settlement(self) -> None:
         """merge/redeem 成功后同步 CLOB 余额缓存,不主动刷新 NT AccountState。"""

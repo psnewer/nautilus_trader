@@ -12,15 +12,19 @@ from types import SimpleNamespace
 
 import msgspec
 import pytest
+from eth_account import Account
+from eth_account.messages import encode_typed_data
 from py_clob_client_v2 import ClobClient
 from py_clob_client_v2 import MarketOrderArgs
 from py_clob_client_v2 import PostOrdersArgs as TopLevelPostOrdersArgs
 from py_clob_client_v2.clob_types import OrderPayload
 from py_clob_client_v2.clob_types import OrderType as PolyOrderType
 from py_clob_client_v2.clob_types import PostOrdersV2Args
+from py_clob_client_v2.config import get_contract_config
 from py_clob_client_v2.exceptions import PolyApiException
 from py_clob_client_v2.order_builder.builder import ROUNDING_CONFIG
 from py_clob_client_v2.order_builder.builder import OrderBuilder as PolyOrderBuilder
+from py_clob_client_v2.order_utils import ExchangeOrderBuilderV2
 from py_clob_client_v2.order_utils.model.order_data_v2 import SignedOrderV2
 from py_clob_client_v2.order_utils.model.side import Side as PolySide
 from py_clob_client_v2.order_utils.model.signature_type_v2 import SignatureTypeV2
@@ -34,6 +38,9 @@ from nautilus_trader.adapters.polymarket.common.enums import PolymarketEventType
 from nautilus_trader.adapters.polymarket.common.enums import PolymarketLiquiditySide
 from nautilus_trader.adapters.polymarket.common.enums import PolymarketOrderSide
 from nautilus_trader.adapters.polymarket.common.enums import PolymarketTradeStatus
+from nautilus_trader.adapters.polymarket.common.gamma_markets import (
+    normalize_gamma_market_to_clob_format,
+)
 from nautilus_trader.adapters.polymarket.contract import TxResult
 from nautilus_trader.adapters.polymarket.execution import PolymarketExecutionClient
 from nautilus_trader.adapters.polymarket.execution import polymarket_signed_order_id
@@ -733,6 +740,64 @@ def test_polymarket_signed_order_id_is_deterministic_clob_hash():
     assert polymarket_signed_order_id(signed_order, chain_id=137, neg_risk=False) == VenueOrderId(
         "0x926967de7a3565093df01b8db43a0890bf5f3f7d6d9863c0f04f9e1cd60c1f6f",
     )
+
+
+@pytest.mark.parametrize(("version", "asset_id", "domain"), [("v1", "42", "2"), ("v2", "84", "3")])
+def test_pm_limit_order_signs_and_indexes_correct_market_domain(monkeypatch, version, asset_id, domain):
+    # 同时存在两类 ID,使用同一个公开测试私钥离线签名。
+    market = normalize_gamma_market_to_clob_format({
+        "version": version,
+        "clobTokenIds": '["42", "43"]',
+        "positionIds": ["84", "85"],
+        "outcomes": '["Yes", "No"]',
+    })
+    instrument = SimpleNamespace(info=market)
+    iid = InstrumentId.from_str(f"0xcond-{market['tokens'][0]['token_id']}.POLYMARKET")
+    clob = PolymarketClobClient(
+        host="https://example.invalid", chain_id=137, key="0x" + "11" * 32, signature_type=2,
+    )
+    monkeypatch.setattr(clob, "get_version", lambda: 2)
+    indexed = []
+    posted = []
+    # 使用普通对象替身捕获 I/O,订单构建和哈希仍运行生产实现。
+    async def post(_order, signed_order):
+        posted.append(signed_order)
+
+    fake = SimpleNamespace(
+        _clock=LiveClock(),
+        _log=SimpleNamespace(debug=lambda *_: None, info=lambda *_: None),
+        _config=SimpleNamespace(paper_mode=False),
+        _http_client=clob,
+        _cache=SimpleNamespace(add_venue_order_id=lambda _, value: indexed.append(value)),
+        _get_neg_risk_for_instrument=lambda _: False,
+        generate_order_submitted=lambda **_: None,
+        _post_signed_order=post,
+    )
+    fake._register_signed_order_id = PolymarketExecutionClient._register_signed_order_id.__get__(fake)
+    order = SimpleNamespace(
+        instrument_id=iid, client_order_id=ClientOrderId("O-SIGNED"), strategy_id=StrategyId("S-1"),
+        is_quote_quantity=False, price=0.54, quantity=5.05, side=OrderSide.BUY, expire_time_ns=0,
+    )
+    _run(PolymarketExecutionClient._submit_limit_order(fake, SimpleNamespace(order=order), instrument))
+    signed_order, = posted
+    contracts = get_contract_config(137)
+    exchange = contracts.exchange_v3 if version == "v2" else contracts.exchange_v2
+    builder = ExchangeOrderBuilderV2(exchange, 137, signer=None, domain_version=domain)
+    typed_data = builder.build_order_typed_data(signed_order)
+    assert signed_order.tokenId == asset_id
+    assert Account.recover_message(
+        encode_typed_data(full_message=typed_data), signature=signed_order.signature,
+    ) == clob.signer.address()
+    assert indexed == [VenueOrderId(builder.build_order_hash(typed_data))]
+
+
+@pytest.mark.parametrize("position_ids", [None, ["84"], ["invalid", "85"]])
+def test_pm_v2_gamma_does_not_fall_back_to_ctf_token(position_ids):
+    with pytest.raises(ValueError, match="positionIds"):
+        normalize_gamma_market_to_clob_format({
+            "version": "v2", "clobTokenIds": '["42", "43"]',
+            "positionIds": position_ids, "outcomes": '["Yes", "No"]',
+        })
 
 
 def test_paper_mode_defers_venue_order_id_index_until_post_response():
@@ -2126,6 +2191,9 @@ def test_arb_generate_position_reports_settles_without_writing_liveness(monkeypa
         assert not reports.snapshot.is_current_for_instruments(client, [])
 
     monkeypatch.setattr(PolymarketExecutionClient, "generate_position_status_reports", fake_super)
+    monkeypatch.setattr(
+        ArbPolymarketExecutionClient, "_settlement_market_version", _ctf_settlement_market_version,
+    )
 
     _run(scenario())
 
@@ -2198,6 +2266,9 @@ def test_settlement_attempt_refetches_positions_before_returning_reports(
         assert calls == ["positions", settlement_kind, "positions", "closed"]
 
     monkeypatch.setattr(PolymarketExecutionClient, "generate_position_status_reports", fake_super)
+    monkeypatch.setattr(
+        ArbPolymarketExecutionClient, "_settlement_market_version", _ctf_settlement_market_version,
+    )
     _run(scenario())
 
 
@@ -2246,6 +2317,9 @@ def test_position_reconcile_returns_stale_guard_when_state_changes_during_fetch(
         assert settlement_calls
 
     monkeypatch.setattr(PolymarketExecutionClient, "generate_position_status_reports", fake_super)
+    monkeypatch.setattr(
+        ArbPolymarketExecutionClient, "_settlement_market_version", _ctf_settlement_market_version,
+    )
     _run(scenario())
 
 
@@ -2383,6 +2457,32 @@ def test_arb_generate_fill_reports_returns_empty_without_trades_api(monkeypatch)
     _run(scenario())
 
 
+async def _ctf_settlement_market_version(_self, _condition_id, _asset_id):
+    return "v1"
+
+
+def test_run_settlement_only_sends_ctf_positions_to_legacy_contract():
+    seen = []
+
+    async def run(positions):
+        seen.extend(positions)
+        return SettlementResult()
+
+    client = ArbPolymarketExecutionClient.__new__(ArbPolymarketExecutionClient)
+    client._settlement = SimpleNamespace(run=run)
+    client._settlement_inflight = True
+    versions = {"0xold": "v1", "0xnew": "v2", "0xunknown": None}
+    client._http_client = SimpleNamespace(
+        get_clob_market_info=lambda condition: {"v": versions[condition]},
+    )
+    _run(client._run_settlement([
+        {"condition_id": condition, "current_size": "10", "redeemable": True}
+        for condition in versions
+    ]))
+    assert [position.condition_id for position in seen] == ["0xold"]
+    assert not client._settlement_inflight
+
+
 def test_run_settlement_does_not_auto_sync_collateral_balance_after_successful_tx():
     class _Settlement:
         async def run(self, _positions):
@@ -2398,7 +2498,10 @@ def test_run_settlement_does_not_auto_sync_collateral_balance_after_successful_t
         client = ArbPolymarketExecutionClient.__new__(ArbPolymarketExecutionClient)
         client._settlement = _Settlement()
         client._settlement_inflight = True
-        client._http_client = SimpleNamespace(update_balance_allowance=update_balance_allowance)
+        client._http_client = SimpleNamespace(
+            update_balance_allowance=update_balance_allowance,
+            get_clob_market_info=lambda _: {"v": "v1"},
+        )
         client._config = SimpleNamespace(signature_type=2)
 
         await client._run_settlement([{"condition_id": "cond1", "current_size": "10"}])
@@ -2420,7 +2523,10 @@ def test_run_settlement_does_not_sync_collateral_balance_without_successful_tx()
         client = ArbPolymarketExecutionClient.__new__(ArbPolymarketExecutionClient)
         client._settlement = _Settlement()
         client._settlement_inflight = True
-        client._http_client = SimpleNamespace(update_balance_allowance=lambda params: calls.append(params))
+        client._http_client = SimpleNamespace(
+            update_balance_allowance=lambda params: calls.append(params),
+            get_clob_market_info=lambda _: {"v": "v1"},
+        )
         client._config = SimpleNamespace(signature_type=2)
 
         await client._run_settlement([{"condition_id": "cond1", "current_size": "10"}])

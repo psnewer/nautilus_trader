@@ -337,7 +337,11 @@ class ArbPolymarketInstrumentProvider(PolymarketInstrumentProvider):
         ordering: str,
         game_id=None,
     ) -> int:
-        normalized = normalize_gamma_market_to_clob_format(market)
+        try:
+            normalized = normalize_gamma_market_to_clob_format(market)
+        except ValueError as exc:
+            self._log.warning(f"PM Gamma 市场已跳过: {exc}")
+            return 0
         market_slug = market.get("slug", "")
         outcomes = self._parse_outcomes(market)
         count = 0

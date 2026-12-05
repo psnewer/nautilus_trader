@@ -33,6 +33,8 @@ PM WS 配置约束:`ArbConfig.venues.polymarket.ws_url` 的推荐值是上游 ba
 
 ## 2. 数据流
 
+Polymarket Gamma 的市场版本与交易资产规范见 [data §3.2](../data/architecture.md#32-arbpolymarketinstrumentprovideradapterspolymarketarb_providerpy)。
+
 ```mermaid
 flowchart LR
   DC[DataClient<br/>PM/PMSPORTS/OE/SE] -->|首抓 + 周期 load_all_async| P[InstrumentProvider]

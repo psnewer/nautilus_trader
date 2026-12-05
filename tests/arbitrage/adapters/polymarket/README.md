@@ -178,6 +178,8 @@ builder。普通 GTC limit 与非 IOC `market=true` FOK 路径保持不变。
 
 ### pm-adapter-5.1b: PM py_clob_client_v2 surface 锁定
 
+**补充用例 #514**：输入同时携带两类资产列表的 V1/V2 Gamma market，走生产限价提交入口，用离线 SDK 签名并捕获缓存登记及待发送订单。期望分别选中 CTF token 和 V2 position，按对应合约域恢复签名人且登记的订单哈希一致。V2 列表无效时拒绝归一化。验收见 `test_pm_limit_order_signs_and_indexes_correct_market_domain` 和 `test_pm_v2_gamma_does_not_fall_back_to_ctf_token`。
+
 **前置**: 本地 `py_clob_client_v2` 版本为当前项目依赖版本
 **输入**: `get_polymarket_http_client` / `PolymarketExecutionClient._submit_limit_order` / `_submit_order_list` / cancel/report 路径
 **步骤**:

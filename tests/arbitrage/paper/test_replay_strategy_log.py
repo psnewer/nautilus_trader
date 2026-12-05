@@ -4,8 +4,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from scripts.arbitrage_audit.replay_strategy_log import _associate_historical_trend_directions
+from scripts.arbitrage_audit.replay_strategy_log import _historical_trend_baseline
+from scripts.arbitrage_audit.replay_strategy_log import _Instrument
 from scripts.arbitrage_audit.replay_strategy_log import _paper_payload
 from scripts.arbitrage_audit.replay_strategy_log import _PaperReplay
+from scripts.arbitrage_audit.replay_strategy_log import _parse_start_price_change
 from scripts.arbitrage_audit.replay_strategy_log import _trigger_ratio_at_order
 from src.arbitrage.strategy.consecutive_triggers import ConsecutiveTriggerStore
 from src.arbitrage.strategy.consecutive_triggers import TriggerObservation
@@ -24,6 +28,64 @@ def _observation(ts_ns: int, score: str, outcome: str) -> TriggerObservation:
         rates=(),
         passed=True,
     )
+
+
+def test_historical_trend_directions_ignore_pair_in_flight_schedule() -> None:
+    pair = "Tennis|A|B"
+    associated = _associate_historical_trend_directions(
+        {pair: {100: (), 110: ()}},
+        {pair: {110}},
+        {pair: [130]},
+        {pair: [(120, "no", "down")]},
+    )
+
+    assert associated == {pair: {100: {"no": "down"}}}
+
+
+def test_historical_trend_baseline_preserves_recorded_direction() -> None:
+    baseline = _historical_trend_baseline(
+        {"yes": 0.60, "no": 0.25316456},
+        {"no": "down"},
+    )
+
+    assert baseline is not None
+    assert baseline["yes"] == 0.60
+    assert baseline["no"] > 0.25316456
+
+
+def test_historical_trend_baseline_rejects_invalid_direction() -> None:
+    assert _historical_trend_baseline(
+        {"yes": 0.60, "no": 0.40},
+        {"no": "unknown"},
+    ) is None
+
+
+def test_parse_production_start_price_change() -> None:
+    captured = _parse_start_price_change(
+        "Start price captured: pair=Tennis|A|B game=123 source=PMSPORTS "
+        "prices={'yes': 0.49, 'no': 0.53}",
+    )
+    updated = _parse_start_price_change(
+        "Start price updated at draw: pair=Tennis|A|B game=123 source=PMSPORTS "
+        "prices={'yes': 0.15, 'no': 0.86}",
+    )
+
+    assert captured == ("Tennis|A|B", False, "PMSPORTS", {"yes": 0.49, "no": 0.53})
+    assert updated == ("Tennis|A|B", True, "PMSPORTS", {"yes": 0.15, "no": 0.86})
+
+
+def test_parse_production_start_price_change_rejects_incomplete_prices() -> None:
+    assert _parse_start_price_change(
+        "Start price captured: pair=Tennis|A|B game=123 source=PMSPORTS "
+        "prices={'yes': 0.49}",
+    ) is None
+
+
+def test_replay_pm_instrument_uses_production_minimums() -> None:
+    instrument = _Instrument("pmno.POLYMARKET", "POLYMARKET", "no", "atp")
+
+    assert instrument.min_quantity == 5.0
+    assert instrument.info["min_buy_notional"] == 1.0
 
 
 def test_trigger_ratio_uses_live_store_and_current_draw_boundary() -> None:

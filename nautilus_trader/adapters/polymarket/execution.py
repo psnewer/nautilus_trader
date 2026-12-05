@@ -147,10 +147,35 @@ def _parse_position_avg_price(position: dict[str, Any]) -> Decimal | None:
         return None
 
 
-def polymarket_signed_order_id(signed_order, *, chain_id: int, neg_risk: bool) -> VenueOrderId:
+def polymarket_order_asset(instrument_id, instrument) -> dict[str, str]:
+    """按市场协议选择 SDK 的资产参数,资产值来自同一份 instrument 标识。"""
+    info = getattr(instrument, "info", None) or {}
+    version = info.get("version", "v1")
+    asset_id = get_polymarket_token_id(instrument_id)
+    if version == "v2":
+        return {"position_id": asset_id}
+    if version == "v1":
+        return {"token_id": asset_id}
+    raise ValueError(f"不支持的 Polymarket 市场版本: {version!r}")
+
+
+def polymarket_signed_order_id(
+    signed_order,
+    *,
+    chain_id: int,
+    neg_risk: bool,
+    position_backed: bool = False,
+) -> VenueOrderId:
     """从 signed order 计算 CLOB 使用的确定性 order hash。"""
     contracts = get_contract_config(chain_id)
-    if hasattr(signed_order, "timestamp"):
+    if position_backed:
+        builder = ExchangeOrderBuilderV2(
+            contracts.exchange_v3,
+            chain_id,
+            signer=None,
+            domain_version="3",
+        )
+    elif hasattr(signed_order, "timestamp"):
         exchange = contracts.neg_risk_exchange_v2 if neg_risk else contracts.exchange_v2
         builder = ExchangeOrderBuilderV2(exchange, chain_id, signer=None)
     else:
@@ -1576,7 +1601,7 @@ class PolymarketExecutionClient(LiveExecutionClient):
 
                 order_args = OrderArgs(
                     price=float(order.price),
-                    token_id=get_polymarket_token_id(order.instrument_id),
+                    **polymarket_order_asset(order.instrument_id, instrument),
                     size=float(order.quantity),
                     side=order_side_to_str(order.side),
                     expiration=int(nanos_to_secs(order.expire_time_ns)),
@@ -1764,7 +1789,7 @@ class PolymarketExecutionClient(LiveExecutionClient):
         amount = float(order.quantity)
 
         market_order_args = MarketOrderArgs(
-            token_id=get_polymarket_token_id(order.instrument_id),
+            **polymarket_order_asset(order.instrument_id, instrument),
             amount=amount,
             side=order_side_to_str(order.side),
             order_type=PolyOrderType.FOK,
@@ -1781,7 +1806,10 @@ class PolymarketExecutionClient(LiveExecutionClient):
         interval = self._clock.timestamp() - signing_start
         self._log.info(f"Signed Polymarket market order in {interval:.3f}s", LogColor.BLUE)
 
-        self._register_signed_order_id(order, signed_order, neg_risk=neg_risk)
+        self._register_signed_order_id(
+            order, signed_order, neg_risk=neg_risk,
+            position_backed=bool(market_order_args.position_id),
+        )
 
         self.generate_order_submitted(
             strategy_id=order.strategy_id,
@@ -1827,7 +1855,7 @@ class PolymarketExecutionClient(LiveExecutionClient):
         # Create signed Polymarket limit order
         order_args = OrderArgs(
             price=float(order.price),
-            token_id=get_polymarket_token_id(order.instrument_id),
+            **polymarket_order_asset(order.instrument_id, instrument),
             size=float(order.quantity),
             side=order_side_to_str(order.side),
             expiration=int(nanos_to_secs(order.expire_time_ns)),
@@ -1844,7 +1872,9 @@ class PolymarketExecutionClient(LiveExecutionClient):
         interval = self._clock.timestamp() - signing_start
         self._log.info(f"Signed Polymarket order in {interval:.3f}s", LogColor.BLUE)
 
-        self._register_signed_order_id(order, signed_order, neg_risk=neg_risk)
+        self._register_signed_order_id(
+            order, signed_order, neg_risk=neg_risk, position_backed=bool(order_args.position_id),
+        )
 
         self.generate_order_submitted(
             strategy_id=order.strategy_id,
@@ -1961,7 +1991,14 @@ class PolymarketExecutionClient(LiveExecutionClient):
         finally:
             await self._retry_manager_pool.release(retry_manager)
 
-    def _register_signed_order_id(self, order: Order, signed_order, *, neg_risk: bool) -> VenueOrderId:
+    def _register_signed_order_id(
+        self,
+        order: Order,
+        signed_order,
+        *,
+        neg_risk: bool,
+        position_backed: bool = False,
+    ) -> VenueOrderId:
         """POST 前登记真实 CLOB order hash。
 
         Paper 服务的订单 ID 由本地服务生成，必须等 POST 回执再建立映射；
@@ -1971,6 +2008,7 @@ class PolymarketExecutionClient(LiveExecutionClient):
             signed_order,
             chain_id=self._http_client.chain_id,
             neg_risk=neg_risk,
+            position_backed=position_backed,
         )
         if not self._config.paper_mode:
             self._cache.add_venue_order_id(order.client_order_id, venue_order_id)

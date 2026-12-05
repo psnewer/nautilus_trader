@@ -289,6 +289,8 @@ class ArbPolymarketInstrumentProvider(PolymarketInstrumentProvider):
 
 PM 侧现已**正常参与匹配**(arb_provider 填全 matching 字段);matching `events_from_instruments` 见必需字段任一空才跳过该 instrument。
 
+**Protocol V2 资产标识（#514，2026-12-05 已落地）**：Gamma 归一化以 `version` 选择同一 outcome 下标的交易资产，`v1` 用 `clobTokenIds`，`v2` 用 `positionIds`；旧 Gamma 样本没有版本及 `positionIds` 时沿用 V1。V2 资产列表缺失、长度不一致或资产 ID 非十进制时跳过该市场。instrument ID 保持 `condition_id-asset_id.POLYMARKET`，行情 REST/WS 复用该资产 ID，`instrument.info["version"]` 供 execution §3.1 选择签名域。
+
 **#228 PM 3-way 暴露 NO token(已落地 2026-07-15)**:PM 3-way 是 3 个独立 `[YES,NO]` binary market
 (slug `ticker-{abbr}` 聚合);历史上 `_load_moneyline_market` 跳过 `outcome != "Yes"` 的 token
 (b7b0581bd9)。#228 起 3-way 的 NO token 也产 instrument(真 token、真盘口、独立订阅——PM 的

@@ -89,6 +89,8 @@ OE/SE 的初始业务状态 waiter 都必须在首次导航/登录之前建立�
 
 **最小下单边界(#346，修订 #344)**:ExecutionClient 不重做 Strategy/Risk 的最小量门控。PM `minimum_order_size` 经 `BinaryOption.min_quantity` 约束 BUY/SELL 两侧；Strategy 按最终转换后的 instrument/side/quantity 前置过滤，NT Risk 兜底。下单网格仍由 §4.7 的 `order_size_increment` 处理。venue 返回的业务拒绝继续走标准 `OrderRejected`，execution 层不维护第二套最小值常量。
 
+**PM Protocol V2 签名路由（#514，2026-12-05 已落地，待实盘验收）**：下单按 instrument 的 Gamma 市场版本（见 data §3.2）选择 SDK 资产参数。CTF V1 继续传 `token_id`，Protocol V2 传 `position_id`，由 `py-clob-client-v2>=1.2.2` 选择 ExchangeV3 和 EIP-712 domain `"3"`。限价、批量限价、市场单及 IOC 都走此资产参数选择。提交前登记的订单哈希跟随实际签名域。ExchangeV3 的 BUY pUSD allowance 与 SELL PositionManager operator approval 必须由持仓账户另行提供。自动 merge/redeem 仅处理明确的 CTF V1 仓位，优先读取已发现的市场版本，缺失时用 CLOB market info 的 `v` 字段补查。Protocol V2 Router 自动结算未接入。
+
 **PM CLOB SDK 约束(#97,已落地 / 待 live 复验)**:2026-06-10 NT live probe 中,旧 `py_clob_client` 虽可本地签名,但 POST `/order` 被 PM API 拒绝为 `invalid order version, please use the latest clob-client`;官方文档当前以 `py_clob_client_v2` / `@polymarket/clob-client-v2` 为下单、撤单、查询 L2 client。项目 PM adapter 主 HTTP client 因此统一由 `get_polymarket_http_client()` 构造 `py_clob_client_v2.ClobClient`。关键 v2 差异:
 - `generate_order_status_reports` 调 `get_open_orders(...)`,不再调旧 `get_orders(...)`。
 - 单笔撤单调 `cancel_order(OrderPayload(orderID=...))`。

@@ -388,3 +388,6 @@ ExecClient 仍按原配置注册，PM DataClient 的 CLOB HTTP/market WS 不指�
 test_paper_mode_keeps_live_data_and_routes_only_pm_execution_locally` 和
 `tests/arbitrage/execution/test_polymarket_client.py::
 test_polymarket_factory_configures_v2_http_proxy`。
+## Polymarket Protocol V2 资产发现（#514）
+
+前置为 Gamma 同时返回 `clobTokenIds` 与 `positionIds`。分别输入 `version=v1` 和 `version=v2`，执行归一化并按 outcome 构造 instrument ID。期望使用市场版本对应的资产 ID，V2 数据缺项或非法时跳过。测试入口见 `tests/arbitrage/execution/test_polymarket_client.py` 的 `test_pm_limit_order_signs_and_indexes_correct_market_domain` 和 `test_pm_v2_gamma_does_not_fall_back_to_ctf_token`。

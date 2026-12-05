@@ -295,7 +295,12 @@ def normalize_gamma_market_to_clob_format(gamma_market: dict[str, Any]) -> dict[
         }
 
     tokens = []
-    clob_token_ids = gamma_market.get("clobTokenIds", [])
+    # 兼容尚无版本字段的旧 Gamma 数据。当同时出现新字段时要求显式版本。
+    version = gamma_market.get("version", None if "positionIds" in gamma_market else "v1")
+    if version not in ("v1", "v2"):
+        raise ValueError(f"不支持的 Polymarket 市场版本: {version!r}")
+    asset_field = "positionIds" if version == "v2" else "clobTokenIds"
+    clob_token_ids = gamma_market.get(asset_field, [])
     outcomes = gamma_market.get("outcomes", [])
     outcome_prices = gamma_market.get("outcomePrices", [])
 
@@ -305,6 +310,18 @@ def normalize_gamma_market_to_clob_format(gamma_market: dict[str, Any]) -> dict[
         outcomes = msgspec.json.decode(outcomes)
     if isinstance(outcome_prices, str):
         outcome_prices = msgspec.json.decode(outcome_prices)
+
+    if version == "v2" and (
+        not isinstance(clob_token_ids, list)
+        or not isinstance(outcomes, list)
+        or not outcomes
+        or len(clob_token_ids) != len(outcomes)
+        or any(
+            not isinstance(value, str) or not value.isascii() or not value.isdecimal()
+            for value in clob_token_ids
+        )
+    ):
+        raise ValueError(f"Polymarket V2 positionIds 无效: {gamma_market.get('conditionId')}")
 
     for i, (token_id, outcome) in enumerate(zip(clob_token_ids, outcomes, strict=False)):
         token_entry = {
@@ -318,6 +335,7 @@ def normalize_gamma_market_to_clob_format(gamma_market: dict[str, Any]) -> dict[
     normalized = {
         # Core identifiers
         "condition_id": gamma_market.get("conditionId"),
+        "version": version,
         "question_id": gamma_market.get("questionID"),
         "question": gamma_market.get("question"),
         "description": gamma_market.get("description"),
