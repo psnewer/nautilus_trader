@@ -1,4 +1,4 @@
-"""CommissionGateAction:按 PM yes/no best-ask 概率和过滤下单计划。"""
+"""CommissionGateAction:按各交易场馆 yes/no best-ask 概率和过滤下单计划。"""
 
 import asyncio
 
@@ -13,6 +13,8 @@ _INFOS = {
     "N.POLYMARKET": {"claim": "no"},
     "Y.ORBITEXCH": {"claim": "yes"},
     "N.ORBITEXCH": {"claim": "no"},
+    "Y.SHARPEXCH": {"claim": "yes"},
+    "N.SHARPEXCH": {"claim": "no"},
 }
 _LEGS = [{"instrument_id": "Y.POLYMARKET", "side": "BUY", "claim": "yes"}]
 
@@ -24,16 +26,16 @@ def _run(coro):
         asyncio.set_event_loop(asyncio.new_event_loop())
 
 
-def _ctx(*, pm_yes=0.49, pm_no=0.50):
-    books = {
-        "Y.POLYMARKET": {"ask": pm_yes},
-        "N.POLYMARKET": {"ask": pm_no},
-        # 非 PM 更优也不参与 commission 计算。
-        "Y.ORBITEXCH": {"ask": 0.20},
-        "N.ORBITEXCH": {"ask": 0.20},
+def _ctx(*, pm_yes=0.49, pm_no=0.50, oe_asks=(0.20, 0.20), se_asks=(0.50, 0.50)):
+    asks = {
+        "Y.POLYMARKET": pm_yes,
+        "N.POLYMARKET": pm_no,
+        "Y.ORBITEXCH": oe_asks[0],
+        "N.ORBITEXCH": oe_asks[1],
+        "Y.SHARPEXCH": se_asks[0],
+        "N.SHARPEXCH": se_asks[1],
     }
-    if pm_no is None:
-        books.pop("N.POLYMARKET")
+    books = {iid: {"ask": ask} for iid, ask in asks.items() if ask is not None}
     return live_context(infos=_INFOS, books=books, instrument_ids=list(_INFOS))
 
 
@@ -105,6 +107,53 @@ def test_outside_closed_range_blocks(pm_yes, pm_no):
     )
 
     assert ctx.scratch["legs"] == []
+
+
+@pytest.mark.parametrize(
+    ("limit", "oe_asks", "se_asks", "allowed"),
+    [
+        (True, (0.51, 0.51), (0.49, 0.49), True),
+        (True, (0.51, 0.52), (0.50, 0.50), False),
+        (True, (0.50, 0.50), (0.48, 0.49), False),
+        (True, (0.50, None), (0.50, 0.50), False),
+        (True, (0.50, 0.50), (None, None), False),
+        (False, (0.51, 0.52), (None, None), True),
+    ],
+)
+def test_limit_requires_complete_in_range_quotes_from_each_registered_venue(
+    limit, oe_asks, se_asks, allowed,
+):
+    ctx = _ctx(oe_asks=oe_asks, se_asks=se_asks)
+    ctx.scratch["legs"] = list(_LEGS)
+
+    _run(
+        CommissionGateAction(
+            min_commission=0.98,
+            max_commission=1.02,
+            limit=limit,
+        ).execute(ctx),
+    )
+
+    assert ctx.scratch["legs"] == (_LEGS if allowed else [])
+
+
+def test_limit_uses_strict_threshold_for_non_pm_venues_and_preserves_cancel():
+    ctx = _ctx(oe_asks=(0.50, 0.50), se_asks=(0.49, 0.50))
+    cancel = {"candidate_id": "cancel", "cancel_pair_orders": True, "legs": []}
+    ctx.scratch["candidates"] = [
+        {"candidate_id": "submit", "legs": list(_LEGS)},
+        cancel,
+    ]
+
+    _run(CommissionGateAction(commission=1.0, limit=True).execute(ctx))
+
+    assert ctx.scratch["candidates"] == [cancel]
+
+
+@pytest.mark.parametrize("value", [0, "true", None])
+def test_invalid_limit_fails_fast(value):
+    with pytest.raises(ValueError, match="limit must be a boolean"):
+        CommissionGateAction(commission=1.0, limit=value)
 
 
 def test_blocks_selected_candidate_and_synchronizes_legs():

@@ -1767,6 +1767,9 @@ Debug 子类化机制可叠加:`DebugArbitragePortfolio(ArbitragePortfolio)` 可
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-08 (#517) | **价格漂移撤单按方向比较。** Courtney John Lock 对 Egor Agafonov 的回放中，ask 上升时绝对价差触发了 SELL 撤单。按用户要求在两个取价配置下统一改为按订单方向计算差值。详见 strategy 的 `OrderCancelCheck`。 |
+| 2026-12-08 (#516) | **移除价格漂移撤单的 commission 校验。** 回放中反向 outcome 缺报价，导致已有有效报价且价差超限的挂单未撤销。按用户要求撤销 #480 的门控。详见 strategy 的 `OrderCancelCheck`。 |
+| 2026-12-08 (#515) | **价格漂移撤单按订单方向取价。** ATP 买入信号可由对手仓位卖单执行，用户要求卖单比较与买单相对的盘口侧。详见 strategy 的 `OrderCancelCheck` 及赛中订单漂移撤单说明。 |
 | 2026-12-05 (#514) | **Polymarket 按市场协议选择签名域。** 远端四个 V2 网球市场全部拒签，同一进程的 V1 市场可正常挂单。保留现有 CLOB SDK 接口并升级到支持 ExchangeV3 的版本，以兼容两类并行市场。详细设计见 data §3.2 和 execution §3.1。待实盘验收。 |
 | 2026-11-28 (#513) | **非零当前盘平局比分刷新 `start_price`。** 原 `start_price` 只记录首个干净开赛 PM ask 向量，后续 `start_price_gate` 始终比较开局价格；用户要求在每次打回平局后重新建立基准。定夺：收到 `SportsGameUpdate` 后先用 `SportsGameStateStore.score_history` 最后一条的 `score/ts_event` 确认本消息确实形成新的不同比分记录；仅当变化后的当前盘局分相等并非 `0-0` 时，以事件处理时 Cache 中完整、概率和位于 `[0.98,1.02]` 的 PM best ask 向量整组覆盖 `start_price`。`0-0` 仍仅参与原首次开赛采集，领先比分、仅 phase 变化但比分未变的消息和普通 OBD 不覆盖。原有 IN_PLAY、`first_price` 赛前见证与完整性护栏保持。详细设计见 strategy §3.8.2、common §3.1；验收见 strategy README `strategy-4.sports.7`。**offline-verified（相关 strategy 77 passed），live-unvalidated。** |
 | 2026-11-28 (#512) | **Flashscore POST 仅补充 PMS 从未提供比分的赛事。** Federico Bondioli vs Semen Pankin 实盘中，PMS 已持续提供赛中比分，Flashscore 却在第一盘错误返回 `AB=3`，旧逻辑据此提前 POST/evict，后续真实成交仓位失去 pair 关联。定夺：`AB=3` 先检查 `SportsGameStateStore.score_history(game_id)`；历史已有任一有效 PMS 比分即忽略，只有历史为空才沿既有 phase/score 通知管道推进 POST，不额外要求此前 phase 已为 IN_PLAY。PMS `ended=true` 主路径和 Flashscore `AB=2→IN_PLAY` 均不变。详细设计见 data §3.4.5、matching §4.4/§4.5；验收见 matching README `matching-flashscore-event`。**offline-verified（matching actor 33 passed），live-unvalidated。** |

@@ -7,8 +7,9 @@ opt-in 条件撤单。
 `scratch["cancel_candidates"]`;缺失或为空均 fail-closed。三条触发均 opt-in——对应参数未配置
 就不跑该条校验:
 
-- `price_drift`:完整 PM yes/no 在 `book_side` 对应方向的 commission 概率和位于
-  `[0.98, 1.02]` 时,当前盘口与**订单自身价**的概率绝对差 `>= price_drift`。配置
+- `price_drift`:BUY 使用 `book_side`，SELL 使用对应的另一侧。以订单所属腿在该侧的
+  有效报价与**订单自身价**比较。BUY 计算盘口价减订单价，SELL 计算订单价减盘口价；
+  概率差达到 `price_drift` 时触发。配置
   `serve_plus` 后,赛中仓位仅在订单下单盘不同于开仓盘时、赛前仓位在任一有效赛中比分时
   视为跨盘;跨盘且订单下单比分对应的是目标 outcome 的对手发球,该订单阈值才增加
   `serve_plus`;无法可靠判断时仍使用原阈值。
@@ -18,7 +19,7 @@ opt-in 条件撤单。
   对应止盈/止损有效阈值时撤(pair 运行时覆盖优先,否则配置值)。两者互斥。
 - `tie_break=true`:当前盘比分到 `6-6`(含括号抢七小分)或 PMS period 为 `TB<N>` 时撤。
 
-- `force=true`:跳过全部漂移、盘数与 commission 判定,无条件撤销候选活动订单。
+- `force=true`:跳过所有撤单条件,无条件撤销候选活动订单。
 
 命中任一即把该订单计入定向撤单;全不命中返回 False。
 """
@@ -31,13 +32,11 @@ import re
 from src.arbitrage.common.opportunity import order_intent
 from src.arbitrage.common.opportunity import order_origin
 from src.arbitrage.common.opportunity import order_score
-from src.arbitrage.common.venues import POLYMARKET
 from src.arbitrage.common.venues import probability_from_price
 from src.arbitrage.strategy.actions.score_selection import _SCORE_PART
 from src.arbitrage.strategy.actions.score_selection import _pair_roles
 from src.arbitrage.strategy.actions.score_selection import _side_role
 from src.arbitrage.strategy.actions.serve_gate import server_role_at_score
-from src.arbitrage.strategy.checks.quote_legs import VALID_OUTCOMES
 from src.arbitrage.strategy.checks.quote_legs import instrument_info
 from src.arbitrage.strategy.checks.quote_legs import pair_instrument_ids
 from src.arbitrage.strategy.checks.quote_legs import pair_positions
@@ -128,10 +127,7 @@ class OrderCancelCheck(Check):
             sports_store=ctx.sports_store,
         )
         position_id_fn = getattr(ctx.cache, "position_id", None)
-        price_drift_enabled = self._price_drift is not None and _side_satisfies_commission(
-            ctx,
-            self._book_side,
-        )
+        opposite_book_side = "bid" if self._book_side == "ask" else "ask"
         tie_break_hit = self._tie_break and _tie_break_in_progress(ctx)
         first_serve = _first_serve(ctx) if self._serve_plus is not None else None
         pair_roles = _pair_roles(ctx) if self._serve_plus is not None else set()
@@ -140,7 +136,6 @@ class OrderCancelCheck(Check):
         triggers = []
         for instrument_id in pair_instrument_ids(ctx):
             book = ctx.cache.order_book(instrument_id)
-            current_probability = _book_probability(book, self._book_side)
             info = instrument_info(ctx, instrument_id)
             quote_claim = str(info.get("quote_claim") or "yes").lower()
             venue = venue_of(instrument_id)
@@ -153,7 +148,14 @@ class OrderCancelCheck(Check):
                     continue
 
                 price_hit = False
-                if price_drift_enabled and current_probability is not None:
+                current_probability = None
+                if self._price_drift is not None:
+                    side = getattr(order, "side", None)
+                    side_name = str(getattr(side, "name", side) or "").rsplit(".", 1)[-1].upper()
+                    is_sell = side_name == "SELL"
+                    book_side = opposite_book_side if is_sell else self._book_side
+                    current_probability = _book_probability(book, book_side)
+                if self._price_drift is not None and current_probability is not None:
                     order_price = _number(getattr(order, "price", None))
                     if order_price is not None:
                         try:
@@ -162,7 +164,9 @@ class OrderCancelCheck(Check):
                                 order_price,
                                 quote_claim,
                             )
-                            drift = abs(current_probability - order_probability)
+                            drift = current_probability - order_probability
+                            if is_sell:
+                                drift = -drift
                             effective_price_drift = self._price_drift
                             if self._serve_plus is not None and pair_roles == {"home", "away"}:
                                 server_role = server_role_at_score(
@@ -187,11 +191,14 @@ class OrderCancelCheck(Check):
                                     )
                                 ):
                                     effective_price_drift += self._serve_plus
-                            price_hit = drift > effective_price_drift or math.isclose(
-                                drift,
-                                effective_price_drift,
-                                rel_tol=0.0,
-                                abs_tol=1e-12,
+                            price_hit = drift >= 0 and (
+                                drift >= effective_price_drift
+                                or math.isclose(
+                                    drift,
+                                    effective_price_drift,
+                                    rel_tol=0.0,
+                                    abs_tol=1e-12,
+                                )
                             )
                         except (KeyError, TypeError, ValueError, ZeroDivisionError):
                             price_hit = False
@@ -371,23 +378,6 @@ def _book_probability(book, side: str) -> float | None:
         return None
     value = _number(value)
     return value if value is not None and math.isfinite(value) and 0 < value < 1 else None
-
-
-def _side_satisfies_commission(ctx: EvalContext, side: str) -> bool:
-    """完整 PM 二元盘口的指定侧概率和须位于 commission 闭区间。"""
-    probabilities: dict[str, float] = {}
-    for instrument_id in pair_instrument_ids(ctx):
-        if venue_of(instrument_id) != POLYMARKET:
-            continue
-        info = instrument_info(ctx, instrument_id)
-        outcome = str(info.get("claim") or info.get("selection_role") or "").lower()
-        if outcome not in VALID_OUTCOMES or outcome in probabilities:
-            return False
-        probability = _book_probability(ctx.cache.order_book(instrument_id), side)
-        if probability is None:
-            return False
-        probabilities[outcome] = probability
-    return set(probabilities) == set(VALID_OUTCOMES) and 0.98 <= sum(probabilities.values()) <= 1.02
 
 
 def _number(value) -> float | None:

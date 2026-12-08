@@ -1,4 +1,4 @@
-"""CommissionGateAction —— 按 PM 二元盘口的 commission 阈值或范围过滤执行计划。"""
+"""CommissionGateAction —— 按二元盘口的 commission 阈值或范围过滤执行计划。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import math
 
 from src.arbitrage.common.venues import POLYMARKET
 from src.arbitrage.strategy.checks.quote_legs import VALID_OUTCOMES
+from src.arbitrage.strategy.checks.quote_legs import pair_instrument_ids
 from src.arbitrage.strategy.checks.quote_legs import quote_legs_by_outcome
+from src.arbitrage.strategy.checks.quote_legs import venue_of
 from src.arbitrage.strategy.condition import Action
 from src.arbitrage.strategy.condition import EvalContext
 
@@ -16,14 +18,18 @@ _LOG = logging.getLogger(__name__)
 
 
 class CommissionGateAction(Action):
-    """按上限阈值或闭区间校验 PM 两个 outcome 的 best-ask 概率和。"""
+    """校验 PM 的 best-ask 概率和，limit 为真时也逐一校验该 pair 的其他交易场馆。"""
 
     def __init__(
         self,
         commission: float | None = None,
         min_commission: float | None = None,
         max_commission: float | None = None,
+        limit: bool = False,
     ) -> None:
+        if not isinstance(limit, bool):
+            raise ValueError("commission_gate: limit must be a boolean")
+        self._limit = limit
         if commission is not None and (min_commission is not None or max_commission is not None):
             raise ValueError(
                 "commission_gate: commission cannot be combined with min/max_commission",
@@ -53,28 +59,36 @@ class CommissionGateAction(Action):
         if not _has_submit_plan(ctx):
             return
 
-        commission = _pm_commission(ctx)
-        if commission is not None:
-            if self._threshold is not None and commission < self._threshold:
-                return
-            if (
-                self._minimum is not None
-                and self._maximum is not None
-                and self._minimum <= commission <= self._maximum
-            ):
-                return
+        venues = {POLYMARKET}
+        if self._limit:
+            venues.update(venue_of(iid) for iid in pair_instrument_ids(ctx))
+        legs_by_outcome = quote_legs_by_outcome(ctx)
+        for venue in sorted(venues):
+            commission = _venue_commission(legs_by_outcome, venue)
+            if self._accepts(commission):
+                continue
 
-        _block_submit_plans(ctx)
-        actual = "unavailable" if commission is None else f"{commission:.8f}"
-        expected = (
-            f"threshold={self._threshold:.8f}"
-            if self._threshold is not None
-            else f"range=[{self._minimum:.8f},{self._maximum:.8f}]"
-        )
-        _LOG.info(
-            f"CommissionGate: pair={ctx.pair_id} blocked "
-            f"pm_commission={actual} {expected}",
-        )
+            _block_submit_plans(ctx)
+            actual = "unavailable" if commission is None else f"{commission:.8f}"
+            expected = (
+                f"threshold={self._threshold:.8f}"
+                if self._threshold is not None
+                else f"range=[{self._minimum:.8f},{self._maximum:.8f}]"
+            )
+            field = "pm_commission" if venue == POLYMARKET else "commission"
+            _LOG.info(
+                f"CommissionGate: pair={ctx.pair_id} blocked "
+                f"{field}={actual} {expected} venue={venue}",
+            )
+            return
+
+    def _accepts(self, commission: float | None) -> bool:
+        if commission is None:
+            return False
+        if self._threshold is not None:
+            return commission < self._threshold
+        assert self._minimum is not None and self._maximum is not None
+        return self._minimum <= commission <= self._maximum
 
 
 def _finite_value(name: str, value) -> float:
@@ -91,23 +105,22 @@ def _finite_value(name: str, value) -> float:
     return result
 
 
-def _pm_commission(ctx: EvalContext) -> float | None:
-    """返回 PM yes/no 当前 best-ask 概率和,缺完整二元盘口时返回 None。"""
-    legs_by_outcome = quote_legs_by_outcome(ctx)
+def _venue_commission(legs_by_outcome: dict[str, list[dict]], venue: str) -> float | None:
+    """返回同一场馆的 yes/no 当前 best-ask 概率和。"""
     probabilities = []
     for outcome in VALID_OUTCOMES:
-        pm_leg = next(
+        leg = next(
             (
                 leg
                 for leg in legs_by_outcome.get(outcome, ())
-                if str(leg.get("venue") or "").upper() == POLYMARKET
+                if str(leg.get("venue") or "").upper() == venue
             ),
             None,
         )
-        if pm_leg is None:
+        if leg is None:
             return None
         try:
-            probability = float(pm_leg.get("prob"))
+            probability = float(leg.get("prob"))
         except (TypeError, ValueError):
             return None
         if not math.isfinite(probability) or probability <= 0:

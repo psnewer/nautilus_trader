@@ -51,6 +51,41 @@ def test_2way_enumerates_all_venue_combos_and_targets_above_threshold():
     assert ("H.POLYMARKET", "A.ORBITEXCH") in combo_keys
 
 
+def test_rate_range_includes_min_rate_and_excludes_max_rate():
+    books = {
+        "H.POLYMARKET": _fake_book(0.25),
+        "A.POLYMARKET": _fake_book(0.50),
+    }
+    infos = {
+        "H.POLYMARKET": {"selection_role": "home"},
+        "A.POLYMARKET": {"selection_role": "away"},
+    }
+    ctx = _ctx(books=books, infos=infos)
+
+    assert OneSideRebateCheck(min_rate=0.5, max_rate=1.0).passes(ctx) is True
+    assert [(c["target_role"], c["rate"]) for c in ctx.scratch["candidates"]] == [("no", 0.5)]
+
+    empty_ctx = _ctx(books=books, infos=infos)
+    assert OneSideRebateCheck(min_rate=0.5, max_rate=0.5).passes(empty_ctx) is False
+    assert "candidates" not in empty_ctx.scratch
+
+
+def test_max_rate_alone_allows_negative_rate():
+    ctx = _ctx(
+        books={
+            "H.POLYMARKET": _fake_book(0.50),
+            "A.POLYMARKET": _fake_book(0.75),
+        },
+        infos={
+            "H.POLYMARKET": {"selection_role": "home"},
+            "A.POLYMARKET": {"selection_role": "away"},
+        },
+    )
+
+    assert OneSideRebateCheck(max_rate=-0.4).passes(ctx) is True
+    assert [(c["target_role"], c["rate"]) for c in ctx.scratch["candidates"]] == [("yes", -0.5)]
+
+
 def test_candidate_quantities_put_rebate_on_one_side():
     books = {
         "H.POLYMARKET": _fake_book(0.45),

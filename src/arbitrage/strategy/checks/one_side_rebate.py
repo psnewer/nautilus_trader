@@ -5,7 +5,7 @@ OneSideRebateCheck —— 定向返水候选生成。
   1. 按 outcome role 收集所有可买 leg(PM/OE/SE 都保留,不提前取最优)。
   2. 枚举每个 role 选一条 leg 的笛卡尔积。
   3. 对每个组合枚举 target role,计算 `rate = (1 - total_prob) / target_prob`。
-  4. `rate >= min_rate` 时生成 candidate,写入 `ctx.scratch["candidates"]`。
+  4. 通过已配置的下限 `rate >= min_rate` 和上限 `rate < max_rate` 后生成 candidate,写入 `ctx.scratch["candidates"]`。
 
 后续 action 链:
   `share_limit -> candi_select -> place_bets`
@@ -27,13 +27,16 @@ class OneSideRebateCheck(Check):
 
     def __init__(
         self,
-        min_rate: float = 0.01,
+        min_rate: float | None = None,
         share: float | None = None,
         one_side: bool = True,
+        *,
+        max_rate: float | None = None,
     ) -> None:
         if not isinstance(one_side, bool):
             raise ValueError("one_side must be a boolean")
-        self._min_rate = float(min_rate)
+        self._min_rate = float(min_rate) if min_rate is not None else None
+        self._max_rate = float(max_rate) if max_rate is not None else None
         self._share = float(share) if share is not None else None
         self._one_side = one_side
 
@@ -57,7 +60,9 @@ class OneSideRebateCheck(Check):
                 if target is None or target["prob"] <= 0:
                     continue
                 rate = (1.0 - total_prob) / target["prob"]
-                if rate < self._min_rate:
+                if self._min_rate is not None and rate < self._min_rate:
+                    continue
+                if self._max_rate is not None and rate >= self._max_rate:
                     continue
                 candidate = self._build_candidate(
                     combo=combo,

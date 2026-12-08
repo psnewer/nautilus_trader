@@ -181,44 +181,49 @@ def test_invalid_pm_gate_param_raises(value):
         VenueReplaceAction(pm_gate=value)
 
 
-def test_pm_gate_keeps_only_original_pm_legs_in_candidates():
+@pytest.mark.parametrize(
+    ("params", "expected_ids"),
+    [
+        ({"pm_gate": True}, ["Y.POLYMARKET"]),
+        ({"pm_gate": False}, ["N.POLYMARKET"]),
+        ({}, ["Y.POLYMARKET", "N.POLYMARKET"]),
+    ],
+)
+def test_pm_gate_filters_candidates_before_replacement(params, expected_ids):
     ctx = _ctx()
-    pm_yes, candidate = _mixed_candidate()
+    _, candidate = _mixed_candidate()
     ctx.scratch["candidates"] = [candidate]
 
-    _run(VenueReplaceAction(pm_gate=True).execute(ctx))
+    _run(VenueReplaceAction(**params).execute(ctx))
 
-    assert ctx.scratch["candidates"] == [{
-        "candidate_id": "mixed",
-        "rate": 0.1,
-        "legs": [pm_yes],
-    }]
+    [result] = ctx.scratch["candidates"]
+    assert result["candidate_id"] == "mixed"
+    assert result["rate"] == 0.1
+    assert [leg["instrument_id"] for leg in result["legs"]] == expected_ids
 
 
-def test_pm_gate_clears_non_pm_legs_in_legs_only_input():
+@pytest.mark.parametrize(("pm_gate", "leg_index"), [(True, 1), (False, 0)])
+def test_pm_gate_clears_legs_only_input_when_no_leg_matches(pm_gate, leg_index):
     ctx = _ctx()
-    ctx.scratch["legs"] = [{
-        "instrument_id": "Y.ORBITEXCH",
-        "venue": "ORBITEXCH",
-        "role": "yes",
-        "share_if_wins": 50.0,
-    }]
+    _, candidate = _mixed_candidate()
+    ctx.scratch["legs"] = [candidate["legs"][leg_index]]
 
-    _run(VenueReplaceAction(pm_gate=True).execute(ctx))
+    _run(VenueReplaceAction(pm_gate=pm_gate).execute(ctx))
 
     assert ctx.scratch["legs"] == []
 
 
-def test_pm_gate_updates_selected_candidate_and_legs_together():
+@pytest.mark.parametrize(("pm_gate", "expected_id"), [(True, "Y.POLYMARKET"), (False, "N.POLYMARKET")])
+def test_pm_gate_updates_selected_candidate_and_legs_together(pm_gate, expected_id):
     ctx = _ctx()
-    pm_yes, candidate = _mixed_candidate()
+    _, candidate = _mixed_candidate()
     ctx.scratch["selected_candidate"] = candidate
     ctx.scratch["legs"] = candidate["legs"]
 
-    _run(VenueReplaceAction(pm_gate=True).execute(ctx))
+    _run(VenueReplaceAction(pm_gate=pm_gate).execute(ctx))
 
-    assert ctx.scratch["selected_candidate"]["legs"] == [pm_yes]
-    assert ctx.scratch["legs"] == [pm_yes]
+    assert ctx.scratch["selected_candidate"]["legs"] == ctx.scratch["legs"]
+    assert [leg["instrument_id"] for leg in ctx.scratch["legs"]] == [expected_id]
 
 
 def test_invalid_convert_param_raises():

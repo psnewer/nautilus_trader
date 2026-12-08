@@ -176,6 +176,8 @@ strategy_registry.register_sport("Soccer", dbg if debug_cfg.enabled else prod)
 **用户域 Check/Action**(slice 9 #49):
 - ✅ `test_check_mean_rebate.py`:3-way 套利 > 阈值 → True 写带 `share_if_wins` 的 legs / rate < 阈值 → False 不写 / 缺方向 → False / 2-way 也支持 / 从 NT `InstrumentId.venue` 或兼容字符串提真实 venue / SE 作为 registry decimal odds venue 可触发 / 同概率 tie-break 经 Venue Registry `venue_preference_rank` 稳定排序 / strategy params.share 覆盖 Web 默认 share
 - ✅ `test_check_one_side_rebate.py`:binary pair 的 `[yes,no]` 多 venue同 outcome 全部参与笛卡尔积枚举 + target 阈值过滤；`one_side` 缺失/`True` 保持定向剩余预算分配，`False` 时两 outcome 均以 `arbitrage.share` 为 `share_if_wins`（decimal qty 仍按赔率反算）；candidate 枚举保持原样，最终下单由 `candi_select` 只选一个；缺 live state、缺 claim、缺 order book、非正价格、非正 share 及非法 `one_side` 均 fail-fast
+- ✅ `test_rate_range_includes_min_rate_and_excludes_max_rate`：用两边 PM ask `0.25` 和 `0.50` 产生 `1.0` 和 `0.5` 两个候选 rate。`min_rate=0.5, max_rate=1.0` 仅保留 `0.5` 的候选。两阈值都设为 `0.5` 时，检查返回 false，且不写入 candidates。
+- ✅ `test_max_rate_alone_allows_negative_rate`：两边 PM ask 为 `0.50` 和 `0.75`，仅配置 `max_rate=-0.4` 时，检查通过且仅保留 rate 为 `-0.5` 的候选。
 - ✅ `test_check_one_side_recovery.py`:先以 `min_rate` 命中 one-side 盘口，再以当前最大实际 share 为目标生成 mean recovery 缺口腿；`less` 缺失/`False` 保持 `rate >= min_rate`，`True` 使用严格 `rate < min_rate`（等号不命中）；`current_position` 缺失/`False` 时任一 target candidate 达标即可，`True` 时只比较当前最大持仓 outcome 的 candidate，且 rate 仍使用两边当前盘口、不使用开仓价。覆盖两个比较方向、边界、非法参数、`min_repaired_rebate` 与 `force` 双向率门、默认跨 venue 最优价选择，以及内部 one-side candidates 不泄漏到 action scratch
 - ✅ `test_check_neg_rebate.py` + `scenarios/one_side_rebate`:one_side_rebate 生成 candidates 后读取当前 Portfolio outcome 净利润/share，以最大 outcome share 为共同分母；按 candidate 的 `target_role` 只保留当前 rebate `<= max_rate` 的方向。覆盖默认阈值 0、等号边界、单方向筛选、全部淘汰后的 scratch 回滚、空仓按 0、非法 target、outcome 不完整、缺 Portfolio/candidates 与经济投影异常
 - ✅ `test_check_cross_venue.py`:套利树 checktion 过滤全同 venue 的 `legs`;对 `candidates` 数组删除全同 venue candidate,剩余为空则拒绝;补偿树不使用该 check
@@ -183,7 +185,7 @@ strategy_registry.register_sport("Soccer", dbg if debug_cfg.enabled else prod)
 - ✅ `test_action_place_bets.py`:基础 size/override/spread/fail-closed 行为；PM 互斥仓位和 constraints 从 live Cache 读取，识别到互斥 LONG 后不再要求 SELL 限价与 best bid 交叉（缺 bid/非交叉/spread 后非交叉仍优先减仓，可能形成挂单）；Strategy 始终保留计划价，`market=true` 只写订单 metadata，市价转换留给 Execution adapter 的最终提交边界
 - ✅ `test_action_share_limit.py`:单一 `legs` 在 share_limit 内直接缩放 USD 口径 `qty/share_if_wins` / remaining 与 qty 公式按 Venue Registry `odds_model` 分支 / probability venue 用真实 venue查 Portfolio share / candidate 数组逐个缩放并输出 `adjusted_share` / 无 remaining 或缺 `qty/share_if_wins` 的 candidate 被移除 / 单一 legs 缺 `qty/share_if_wins` 时清空 / 未配 max_leg_share 时使用 Web 默认 / strategy params.max_leg_share 覆盖 Web 默认 / 不再用 action share 兜底；`current_order_gate` 使用 `{enable,ignore_start_price}`，默认关闭，开启后任一 pair 非终态订单（含 INITIALIZED/SUBMITTED）默认清空全部输出，终态历史不拦；开启 ignore 后仅忽略已 SUBMITTED 且 `arb:intent=start_game` 的活动订单，不依赖价格或历史 submitted 数量；未提交或其它 intent 活动单仍拦，并覆盖缺 live 状态、旧 spread 字段及非法对象参数；`current_position_gate` 默认关闭，开启后跨 venue 聚合当前持仓 outcome，无仓不筛、单边仓只留同 outcome、双边仓保留两边，并覆盖 candidates 逐腿过滤、空 candidate 淘汰及非法参数
 - ✅ `test_action_venue_replace.py`:`legs/candidates/selected_candidate`(candidate 即包了元数据的 legs 数组,三种输入都支持)中的非 PM 腿按同 outcome 替换为 PM 路由腿;逐腿 `share_if_wins` 不变。`tier_ignore=True` 只读取 pair 中 OE instrument 的原始 `competition_name`，Challenger、WTA 125K、普通 WTA、UTR 与 ITF 均判为低级别并清空三种输出，阻止该 pair 下单；归并后的 `info["competition"]` 不参与判级，缺原始 OE 名称或 ATP 非低级别名称沿用旧路径，缺失/`False` 完全兼容旧路径，非法非 boolean fail-fast。tier 拦截优先于 `set_exempt` 且不读 start_price；旧 `tier_convert` pre/post 反转已删除。可选正整数 `set_exempt` 在 Sports state `period=S<N>` 与 N 相等时豁免 `convert/attitude/deviate_convert/random_convert`，非 PM 腿仍默认同方向替换，缺/坏 period 或盘号不等时不豁免。`pm_price` 只控制未反转的非 PM 输入腿：默认/`True` 用 PM 实时 ask，`False` 保留原 order prob。`convert` 仅原生 PM 腿直接反转；再未命中时，`attitude=True` 以原 outcome PM bid 命中 `bid<=start_price`，`deviate_convert=True` 命中 `bid>=1.2×start_price` 且不设上限，动态反转共同要求当前 outcome 有有效 start、完整 PM ask commission 位于 `[0.98,1.02]`。缺当前 outcome start 只跳过动态反转，不要求 pair start 完整，也不拦截原生 PM 保持或非 PM 默认同方向替换。`random_convert=P` 接受 `[0,1]` 有限数字并在既有处理完成后对未命中 `convert` 的最终腿独立抽样：缺失/0 不抽样，1 对未豁免腿必中，样本严格小于 P 才命中；它可以再次反转 `attitude/deviate_convert` 的结果，但原生 PM 腿命中 `convert` 或当前盘命中 `set_exempt` 时不抽样。非法数值 fail-fast，撤单不抽样。任何实际反转始终使用最终 PM token 实时 ask并忽略 `pm_price`；PM `qty=share` 不随价变,合成 decimal NO 执行字段不残留;撤单计划不改写;`venue_replace -> share_limit` 时额度查询落到最终 PM venue/outcome
-- `venue_replace.pm_gate` 验收补充：显式 `True` 时在替换/反转前按原始 venue 逐腿只保留 PM，覆盖 candidates、legs-only、selected candidate 同步及非法非 boolean；缺失/`False` 由既有默认替换用例证明行为不变。
+- `venue_replace.pm_gate` 验收：混合候选含原始 PM YES 和非 PM NO。设为 `True` 时输出 PM YES，设为 `False` 时输出替换后的 PM NO，省略时两腿都保留并按常规路径处理。用例覆盖 candidates、裸 legs 全部被过滤、selected candidate 与 legs 同步、撤单请求和非法参数。
 - ✅ `fx` 边界收口:Strategy Check/Action params 不再接收无效 `fx`;`fx` 只保留在顶层 `ArbitrageParams` 和 adapter 入站/出站换汇边界。
 - ✅ `test_action_candi_select.py`:只在本树 candidate 中做最小下注门控和 max-share 选择；覆盖 `min_quantity/min_notional/min_buy_notional`、整 candidate 淘汰及 legs-only 包装，不承担树间优先级
 - ✅ `test_action_dash_gate.py`:`candi_select` 后按对应 `start_price` 的 50% 严格过滤 BUY 腿；覆盖低于删除、等于保留、SELL 保留、`claim/role` outcome 映射、缺 start price/概率/outcome/state 不误删，以及 candidate 元数据与两份 legs 视图同步
@@ -765,13 +767,14 @@ result / fire 分支输出 INFO 级低噪声日志,用于 skip=true NT-node smok
   不再执行该 SL sibling。
 - **验收**：`test_action_same_set.py`、`test_action_current_set_game_selection.py` 与 launcher registry 测试。
 
-## strategy-4.40：commission_gate PM 盘口概率和门控
+## strategy-4.40：commission_gate 盘口概率和门控
 
 - 支持互斥的两种配置：旧 `commission` 单阈值，或同时提供有限数
-  `min_commission`/`max_commission` 的闭区间；commission 按 PM `yes/no` 两个 outcome 当前
-  best ask 隐含概率之和计算，不使用 OE/SE 等其它 venue 报价。
+  `min_commission`/`max_commission` 的闭区间。commission 按同一 venue 的 `yes/no` 两个
+  outcome 当前 best ask 隐含概率之和计算。`limit` 缺失或为 `False` 时只校验 PM。
+  `limit=True` 时，PM、OE、SE 等该 pair 注册的交易 venue 须分别通过同一门槛。
 - 单阈值口径下，实际 commission 严格小于阈值时保持输入不变，等于或大于阈值时拦截；
-  闭区间口径下，等于上下边界均放通，低于下界或高于上界均拦截。缺任一 PM outcome
+  闭区间口径下，等于上下边界均放通，低于下界或高于上界均拦截。任一受检 venue 缺 outcome
   或有效报价时 fail-closed；上下界缺一、倒置或与旧参数混用均在构造时失败。
 - 支持 `selected_candidate`、`candidates`、legs-only 三种输入；阻断已选 candidate 时同步清空
   `selected_candidate["legs"]` 与 `scratch["legs"]`，候选池输入仅保留撤单 candidate。
@@ -780,6 +783,8 @@ result / fire 分支输出 INFO 级低噪声日志,用于 skip=true NT-node smok
   `limit=true` 的其它路径不受该配置影响。
 - **验收**：`test_action_commission_gate.py`；launcher 注册由
   `test_arb_node.py::test_register_builtin_checks_and_actions_registers_current_types` 覆盖。
+- `limit=True` 验收：传入一张 PM 下单计划，模拟 PM、OE、SE 的盘口。三家均在闭区间内时放通，
+  任一 venue 越界或缺报价时阻断。单阈值下 OE 等于阈值时只保留撤单候选。
 
 ## strategy-4.41：price_gate 计划腿概率门控
 
@@ -812,9 +817,11 @@ result / fire 分支输出 INFO 级低噪声日志,用于 skip=true NT-node smok
 - **订单分支**：补偿树先进入 `in_game`，再在其下以 `exposure_source=in_game_order` 的两个叶分别由
   `exposure_source(position_order=true|false)` 输出目标 client-order-id，再执行 `order_cancel`。构造同 pair 混合
   `origin=pre_game/in_game` 的挂单、下单比分 tag、当前比分与 PM 盘口。
-  `book_side=ask|bid` 分别读取对应盘口，并要求完整 PM yes/no 在同一侧的概率和位于 commission 闭区间
-  `[0.98,1.02]`：ask 合格时不受 bid 向量影响，bid 合格时不受 ask 向量影响；所选侧缺腿、缺报价或
-  commission 越界只关闭价格信号。价格绝对概率差或累计常规局数推进任一达到或超过阈值时
+  BUY 使用配置的 `book_side`，SELL 使用另一侧。以订单所属腿在取价侧的有效报价计算漂移。
+  混合 BUY/SELL 用例验证两个 `book_side` 配置下都只撤达到漂移阈值的订单。另一 outcome 缺报价
+  或两腿概率和超出原 commission 区间时仍按该订单价差撤单；订单腿缺有效报价时只关闭价格信号。
+  BUY 用盘口价减订单价，SELL 用订单价减盘口价。用 `SELL @ 0.38271605`、ask `0.40` 和
+  阈值 `0.01` 验证 ask 上涨时保留订单。方向性价差或累计常规局数推进任一达到或超过阈值时
   只撤命中的订单，等于阈值即撤。跨盘累计普通局，括号内抢七小分不计；非 in_game 来源忽略，
   可选 `serve_plus` 只调整价格信号：逐张订单以其冻结的 `arb:order_score` 和赛事 `first_serve`
   还原下单时发球方；若为订单目标 outcome 的对手发球，有效阈值为
@@ -857,7 +864,7 @@ result / fire 分支输出 INFO 级低噪声日志,用于 skip=true NT-node smok
   只撤对应参赛方已赢盘数落后的 TP 挂单，不配置 `min_tp_set`、不执行 `advance_min_tp_set`；SL 撤单支
   仍使用 `min_sl_set=1` 并执行 `advance_min_sl_set`。TP 仓位分支对应 `min_tp_set=1`，SL 仓位分支
   对应 `min_sl_set=1`。
-- **验收**：`test_query_exposure_source.py`、`test_check_order_cancel.py`（含 ask/bid 各自 commission、所选侧越界 fail-closed、对手发球阈值加成、己方发球不加成、证据不足回退、缺参兼容、非法参数、其它 OR 信号不受阻、`6-6`/`6-6(x-y)` 立即撤及 `TB<N>` 独立兜底）、`test_action_set_selection.py`、`test_check_position_close.py`、
+- **验收**：`test_query_exposure_source.py`、`test_check_order_cancel.py`（含 BUY/SELL 对应的取价侧、另一 outcome 缺报价或概率和越界、订单腿缺报价、对手发球阈值加成、己方发球不加成、证据不足回退、缺参兼容、非法参数、其它 OR 信号不受阻、`6-6`/`6-6(x-y)` 立即撤及 `TB<N>` 独立兜底）、`test_action_set_selection.py`、`test_check_position_close.py`、
   `test_pre_rebate_scenarios.py::test_lower_in_game_tp_order_cancel_filters_by_completed_set_standing`、
   `test_in_game_positions.py`、`test_evaluator.py` 的撤单写入/eviction 清理用例、
   `test_opportunity.py::test_order_score_reads_frozen_order_tag`，以及
@@ -1142,10 +1149,10 @@ Strategy 的 debug 是**配置 vs 配置**(prod Strategy / dbg Strategy 同 scop
 
 - `price_change_recovery` 已退役；配置使用
   `select_orders → order_cancel(book_side=ask,price_drift=0.01)`，先选择该 pair 全部 open order，
-  再逐单以订单自身价格和该订单 instrument 当前 ask 的概率绝对差判断；完整 PM ask 向量只用于
-  commission 合法性门控。
-- 漂移 `<0.01` 不撤，`>=0.01`（含浮点容差下的等号）只撤命中的候选订单；缺订单、缺完整
-  PM yes/no ask、commission 不在 `[0.98,1.02]` 时 fail-closed。
+  再逐单比较订单价格，BUY 取该 instrument 的当前 ask，SELL 取当前 bid。取价侧的完整 PM
+  yes/no 向量用于 commission 门控。
+- 漂移 `<0.01` 不撤，`>=0.01`（含浮点容差下的等号）只撤命中的候选订单；缺订单、缺取价侧完整
+  PM yes/no、该侧 commission 不在 `[0.98,1.02]` 时 fail-closed。
 - 定向撤单链与 `one_side_recovery` 保持原 OR 顺序；撤单仍经补偿 Action 链生成
   `cancel_pair` plan，再由统一 dispatcher 执行，不在 Check 内直接撤单。
 - **验收**：`test_check_order_cancel.py::test_condition_select_orders_feeds_order_cancel_for_all_open_orders`

@@ -36,7 +36,8 @@ class VenueReplaceAction(Action):
     `pm_price`(默认真)决定替换后 PM 腿的下单价:
       - **不存在 / True**:用 PM 报价腿自身概率(= PM best_ask 隐含概率,PM 实时价);
       - **存在且 False**:沿用原腿的 committed `prob`(两 venue 共享 outcome 概率,不看 PM 实时价)。
-    `pm_gate=true` 时在替换/反转前删除原始 venue 不是 PM 的腿;缺失或 `false` 保持现有替换行为。
+    `pm_gate=true` 在替换或反转前只保留原始 PM 腿，`false` 只保留原始非 PM 腿。
+    缺失时跳过这道过滤。保留的非 PM 腿继续走 PM 替换。
     `tier_ignore=true` 且 OE 原始 competition 属于 Challenger/WTA/UTR/ITF 时清空本 pair
     的执行腿/候选,阻止低级别赛事继续下单;缺失或 `false` 不增加该门控。
     `convert=true` 时,已经是 PM
@@ -89,7 +90,7 @@ class VenueReplaceAction(Action):
             raise ValueError("random_convert must be a finite number in [0, 1]")
         # 不存在或 True → 用 PM 实时价;仅显式 False 保留旧逻辑(用原 OE/SE prob)。
         self._use_pm_price = pm_price is None or pm_price
-        self._pm_gate = bool(pm_gate)
+        self._pm_gate = pm_gate
         self._convert = bool(convert)
         self._tier_ignore = bool(tier_ignore)
         self._deviate_convert = bool(deviate_convert)
@@ -101,8 +102,8 @@ class VenueReplaceAction(Action):
         if ctx.scratch.get("cancel_pair_orders"):
             return
 
-        if self._pm_gate:
-            _apply_pm_gate(ctx)
+        if self._pm_gate is not None:
+            _apply_pm_gate(ctx, keep_pm=self._pm_gate)
 
         lower_tier_competition = (
             lower_tier_oe_competition(ctx) if self._tier_ignore else None
@@ -212,13 +213,13 @@ def _clear_execution_candidates(ctx: EvalContext) -> None:
         ctx.scratch["legs"] = []
 
 
-def _apply_pm_gate(ctx: EvalContext) -> None:
+def _apply_pm_gate(ctx: EvalContext, *, keep_pm: bool) -> None:
     selected = ctx.scratch.get("selected_candidate")
     if isinstance(selected, dict):
         if selected.get("cancel_pair_orders"):
             return
         filtered = dict(selected)
-        filtered["legs"] = _pm_only_legs(ctx, selected.get("legs"))
+        filtered["legs"] = _filter_legs_by_pm_venue(ctx, selected.get("legs"), keep_pm)
         ctx.scratch["selected_candidate"] = filtered
         ctx.scratch["legs"] = filtered["legs"]
         return
@@ -231,7 +232,7 @@ def _apply_pm_gate(ctx: EvalContext) -> None:
             if candidate.get("cancel_pair_orders"):
                 candidates.append(candidate)
                 continue
-            legs = _pm_only_legs(ctx, candidate.get("legs"))
+            legs = _filter_legs_by_pm_venue(ctx, candidate.get("legs"), keep_pm)
             if not legs:
                 continue
             filtered = dict(candidate)
@@ -241,20 +242,21 @@ def _apply_pm_gate(ctx: EvalContext) -> None:
         return
 
     if isinstance(ctx.scratch.get("legs"), list):
-        ctx.scratch["legs"] = _pm_only_legs(ctx, ctx.scratch["legs"])
+        ctx.scratch["legs"] = _filter_legs_by_pm_venue(ctx, ctx.scratch["legs"], keep_pm)
 
 
-def _pm_only_legs(ctx: EvalContext, legs) -> list[dict]:
+def _filter_legs_by_pm_venue(ctx: EvalContext, legs, keep_pm: bool) -> list[dict]:
     result = []
     for leg in legs if isinstance(legs, list) else ():
         if not isinstance(leg, dict):
             continue
-        if str(leg.get("venue") or "").upper() == POLYMARKET:
+        venue = str(leg.get("venue") or "").upper()
+        if venue and (venue == POLYMARKET) == keep_pm:
             result.append(leg)
             continue
         _LOG.info(
             f"VenueReplace[pm_gate]: pair={ctx.pair_id} "
-            f"drop leg={leg.get('instrument_id')} venue={leg.get('venue')}",
+            f"keep_pm={keep_pm} drop leg={leg.get('instrument_id')} venue={leg.get('venue')}",
         )
     return result
 

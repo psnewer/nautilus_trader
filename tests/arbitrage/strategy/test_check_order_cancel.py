@@ -231,75 +231,56 @@ def test_serve_plus_falls_back_to_base_drift_without_reliable_serve_evidence(
 
 
 @pytest.mark.parametrize(
-    ("book_side", "ask", "bid", "other_ask", "other_bid"),
+    ("book_side", "side", "quote_side"),
     [
-        ("ask", 0.46, 0.10, 0.54, 0.10),
-        ("bid", 0.80, 0.46, 0.80, 0.54),
+        ("ask", "BUY", "ask"),
+        ("bid", "SELL", "ask"),
+        ("bid", "BUY", "bid"),
+        ("ask", "SELL", "bid"),
     ],
 )
-def test_price_drift_commission_uses_configured_book_side(
-    book_side,
-    ask,
-    bid,
-    other_ask,
-    other_bid,
-):
-    ctx = _ctx(
-        orders=[_order("o1")],
-        ask=ask,
-        bid=bid,
-        other_ask=other_ask,
-        other_bid=other_bid,
-    )
+@pytest.mark.parametrize("other_price", [None, 0.60])
+def test_price_drift_uses_target_outcome_quote(book_side, side, quote_side, other_price):
+    price = 0.52 if side == "SELL" else 0.40
+    ctx = _ctx(orders=[_order("o1", price=price, side=side)], ask=0.46, bid=0.46)
+    ctx.cache.order_book("N.POLYMARKET")[quote_side] = other_price
     ctx.scratch[CANCEL_CANDIDATES] = ["o1"]
 
     assert OrderCancelCheck(book_side=book_side, price_drift=0.05).eval(ctx) is True
+    assert ctx.scratch["cancel_pair_orders"]["client_order_ids"] == ["o1"]
 
 
-@pytest.mark.parametrize(
-    ("book_side", "ask", "bid", "other_ask", "other_bid"),
-    [
-        ("ask", 0.46, 0.46, 0.60, 0.54),
-        ("bid", 0.46, 0.46, 0.54, 0.60),
-    ],
-)
-def test_price_drift_fails_closed_when_selected_side_commission_is_invalid(
-    book_side,
-    ask,
-    bid,
-    other_ask,
-    other_bid,
-):
-    ctx = _ctx(
-        orders=[_order("o1")],
-        ask=ask,
-        bid=bid,
-        other_ask=other_ask,
-        other_bid=other_bid,
-    )
+def test_missing_target_quote_only_disables_price_drift_signal():
+    ctx = _ctx(orders=[_order("o1", score="0-0")], ask=0.46, score="1-0")
+    ctx.cache.order_book("Y.POLYMARKET")["ask"] = None
     ctx.scratch[CANCEL_CANDIDATES] = ["o1"]
 
-    assert OrderCancelCheck(book_side=book_side, price_drift=0.05).eval(ctx) is False
+    assert OrderCancelCheck(price_drift=0.05).eval(ctx) is False
     assert "cancel_pair_orders" not in ctx.scratch
+    assert OrderCancelCheck(price_drift=0.05, game_drift=1).eval(ctx) is True
 
 
-def test_invalid_commission_only_disables_price_drift_signal():
+@pytest.mark.parametrize(("book_side", "canceled"), [("ask", ["buy", "sell"]), ("bid", [])])
+def test_price_drift_compares_buy_and_sell_with_opposite_book_sides(book_side, canceled):
     ctx = _ctx(
-        orders=[_order("o1", score="0-0")],
-        ask=0.46,
-        other_ask=0.60,
-        score="1-0",
+        orders=[_order("buy", price=0.45), _order("sell", price=0.45, side="SELL")],
+        ask=0.47,
+        bid=0.43,
+        other_ask=0.56,
+        other_bid=0.55,
     )
+    ctx.scratch[CANCEL_CANDIDATES] = ["buy", "sell"]
+
+    assert OrderCancelCheck(book_side=book_side, price_drift=0.02).eval(ctx) is bool(canceled)
+    assert ctx.scratch.get("cancel_pair_orders", {}).get("client_order_ids", []) == canceled
+
+
+def test_price_drift_keeps_sell_when_best_ask_rises_above_limit():
+    ctx = _ctx(orders=[_order("o1", price=0.38271605, side="SELL")], ask=0.40, bid=0.38)
     ctx.scratch[CANCEL_CANDIDATES] = ["o1"]
 
-    assert (
-        OrderCancelCheck(
-            book_side="ask",
-            price_drift=0.05,
-            game_drift=1,
-        ).eval(ctx)
-        is True
-    )
+    assert OrderCancelCheck(book_side="bid", price_drift=0.01).eval(ctx) is False
+    assert "cancel_pair_orders" not in ctx.scratch
 
 
 def test_missing_order_score_uses_zero_game_baseline():
