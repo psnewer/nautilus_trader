@@ -817,6 +817,9 @@ result / fire 分支输出 INFO 级低噪声日志,用于 skip=true NT-node smok
 - **订单分支**：补偿树先进入 `in_game`，再在其下以 `exposure_source=in_game_order` 的两个叶分别由
   `exposure_source(position_order=true|false)` 输出目标 client-order-id，再执行 `order_cancel`。构造同 pair 混合
   `origin=pre_game/in_game` 的挂单、下单比分 tag、当前比分与 PM 盘口。
+  `mean_rebate` 对象用跨 venue 最优报价组合计算实时平均返水率。省略对象时沿用原撤单逻辑。以 PM/OE 的 YES/NO 共四条报价
+  验证仅配 `min_rate`、仅配 `max_rate`、同时配置任一命中与等号不命中。只撤已选活动单，
+  缺少可比报价时仍可由局数漂移撤单。
   BUY 使用配置的 `book_side`，SELL 使用另一侧。以订单所属腿在取价侧的有效报价计算漂移。
   混合 BUY/SELL 用例验证两个 `book_side` 配置下都只撤达到漂移阈值的订单。另一 outcome 缺报价
   或两腿概率和超出原 commission 区间时仍按该订单价差撤单；订单腿缺有效报价时只关闭价格信号。

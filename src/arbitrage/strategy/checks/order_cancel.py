@@ -1,14 +1,13 @@
 """
-统一 cancel 判定:对候选订单强制撤单,或按价格漂移 / 累计局数漂移 / 仓位盘数 / 抢七阶段四条
-opt-in 条件撤单。
+对候选订单强制撤单或按配置的价格、局数、盘数、抢七及平均返水条件撤单。
 
 合并原 position_order_cancel / in_game_cancel / in_game_order_cancel。只关注"撤单判定",
 不做订单分类:候选集必须由前置 condition `exposure_source`(兼容旧 `select_orders`)写入
-`scratch["cancel_candidates"]`;缺失或为空均 fail-closed。三条触发均 opt-in——对应参数未配置
+`scratch["cancel_candidates"]`;缺失或为空均 fail-closed。对应参数未配置
 就不跑该条校验:
 
-- `price_drift`:BUY 使用 `book_side`，SELL 使用对应的另一侧。以订单所属腿在该侧的
-  有效报价与**订单自身价**比较。BUY 计算盘口价减订单价，SELL 计算订单价减盘口价；
+- `price_drift`:BUY 使用 `book_side`。SELL 使用对应的另一侧。以订单所属腿在该侧的
+  有效报价与**订单自身价**比较。BUY 计算盘口价减订单价。SELL 计算订单价减盘口价。
   概率差达到 `price_drift` 时触发。配置
   `serve_plus` 后,赛中仓位仅在订单下单盘不同于开仓盘时、赛前仓位在任一有效赛中比分时
   视为跨盘;跨盘且订单下单比分对应的是目标 outcome 的对手发球,该订单阈值才增加
@@ -18,6 +17,8 @@ opt-in 条件撤单。
 - `min_tp_set` / `min_sl_set`:仅对绑定 `position_id` 且 `intent=recovery` 的平仓单,当前盘低于
   对应止盈/止损有效阈值时撤(pair 运行时覆盖优先,否则配置值)。两者互斥。
 - `tie_break=true`:当前盘比分到 `6-6`(含括号抢七小分)或 PMS period 为 `TB<N>` 时撤。
+- `mean_rebate` 内配置 `min_rate` 或 `max_rate`。当前平均返水率严格小于 `max_rate`
+  或严格大于 `min_rate` 时撤。
 
 - `force=true`:跳过所有撤单条件,无条件撤销候选活动订单。
 
@@ -37,6 +38,7 @@ from src.arbitrage.strategy.actions.score_selection import _SCORE_PART
 from src.arbitrage.strategy.actions.score_selection import _pair_roles
 from src.arbitrage.strategy.actions.score_selection import _side_role
 from src.arbitrage.strategy.actions.serve_gate import server_role_at_score
+from src.arbitrage.strategy.checks.mean_rebate import mean_rebate_quote
 from src.arbitrage.strategy.checks.quote_legs import instrument_info
 from src.arbitrage.strategy.checks.quote_legs import pair_instrument_ids
 from src.arbitrage.strategy.checks.quote_legs import pair_positions
@@ -64,11 +66,14 @@ class OrderCancelCheck(Check):
         min_sl_set: int | None = None,
         tie_break: bool = False,
         force: bool = False,
+        *,
+        mean_rebate: dict[str, float] | None = None,
     ) -> None:
         if not isinstance(force, bool):
             raise ValueError("order_cancel: force must be a boolean")
         if not isinstance(tie_break, bool):
             raise ValueError("order_cancel: tie_break must be a boolean")
+        self._mean_rebate = _parse_mean_rebate(mean_rebate)
         self._force = force
         self._tie_break = tie_break
         self._book_side = str(book_side).lower()
@@ -99,9 +104,10 @@ class OrderCancelCheck(Check):
             and game_drift is None
             and self._min_set_kind is None
             and not tie_break
+            and self._mean_rebate is None
         ):
             raise ValueError(
-                "order_cancel: force or at least one drift/min-set condition is required",
+                "order_cancel: force or at least one cancel condition is required",
             )
 
     def passes(self, ctx: EvalContext) -> bool:  # noqa: C901 - 保持非 force 原路径不变
@@ -129,6 +135,7 @@ class OrderCancelCheck(Check):
         position_id_fn = getattr(ctx.cache, "position_id", None)
         opposite_book_side = "bid" if self._book_side == "ask" else "ask"
         tie_break_hit = self._tie_break and _tie_break_in_progress(ctx)
+        rebate_hit = self._mean_rebate_hit(ctx)
         first_serve = _first_serve(ctx) if self._serve_plus is not None else None
         pair_roles = _pair_roles(ctx) if self._serve_plus is not None else set()
         positions_by_id = _positions_by_id(ctx) if self._serve_plus is not None else {}
@@ -220,7 +227,7 @@ class OrderCancelCheck(Check):
                         and current_set < min_set
                     )
 
-                if price_hit or game_hit or below_min_set or tie_break_hit:
+                if price_hit or game_hit or below_min_set or tie_break_hit or rebate_hit:
                     triggers.append(client_order_id)
 
         if not triggers:
@@ -237,6 +244,25 @@ class OrderCancelCheck(Check):
             "min_sl_set": min_set if self._min_set_kind == "sl" else None,
         }
         return True
+
+    def _mean_rebate_hit(self, ctx: EvalContext) -> bool:
+        if self._mean_rebate is None:
+            return False
+        quote = mean_rebate_quote(ctx)
+        if quote is None:
+            return False
+        rate, _ = quote
+        min_rate, max_rate = self._mean_rebate
+        # 计算 1 - sum(prob) 的浮点舍入不应把等于阈值视为越过阈值。
+        return (
+            min_rate is not None
+            and rate > min_rate
+            and not math.isclose(rate, min_rate, rel_tol=0.0, abs_tol=1e-12)
+        ) or (
+            max_rate is not None
+            and rate < max_rate
+            and not math.isclose(rate, max_rate, rel_tol=0.0, abs_tol=1e-12)
+        )
 
     def _force_cancel(self, ctx: EvalContext, candidate_ids: set[str]) -> bool:
         triggers = []
@@ -260,6 +286,19 @@ class OrderCancelCheck(Check):
             "min_sl_set": None,
         }
         return True
+
+
+def _parse_mean_rebate(
+    config: dict[str, float] | None,
+) -> tuple[float | None, float | None] | None:
+    if config is None:
+        return None
+    if not isinstance(config, dict) or not config or config.keys() - {"min_rate", "max_rate"}:
+        raise ValueError("order_cancel: mean_rebate must contain min_rate or max_rate")
+    for name, rate in config.items():
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not math.isfinite(rate):
+            raise ValueError(f"order_cancel: mean_rebate.{name} must be a finite number")
+    return config.get("min_rate"), config.get("max_rate")
 
 
 def _validate_min_set(name: str, value: int | None) -> None:

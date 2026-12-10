@@ -46,26 +46,10 @@ class MeanRebateCheck(Check):
         if ctx.cache is None or ctx.pair_registry is None:
             return False
 
-        valid_outcomes = VALID_OUTCOMES
-        legs_by_outcome = quote_legs_by_outcome(ctx)
-
-        # 必须 yes/no 集合齐；每方向至少 2 条可比腿。
-        if sorted(legs_by_outcome.keys()) != sorted(valid_outcomes):
+        quote = mean_rebate_quote(ctx)
+        if quote is None:
             return False
-        for outcome in valid_outcomes:
-            if len(legs_by_outcome[outcome]) < 2:
-                return False  # 缺一边 → 算不了 mean_rebate
-
-        # 每方向取 min(prob);相同 prob 时按 venue capability 稳定排序。
-        chosen_legs = []
-        total_prob = 0.0
-        for outcome in sorted(valid_outcomes):
-            cands = legs_by_outcome[outcome]
-            best = min(cands, key=lambda lg: (lg["prob"], venue_preference_rank(lg["venue"])))
-            chosen_legs.append(best)
-            total_prob += best["prob"]
-
-        mean_rebate_rate = 1.0 - total_prob
+        mean_rebate_rate, chosen_legs = quote
         if mean_rebate_rate < self._min_rate:
             return False
 
@@ -84,3 +68,16 @@ class MeanRebateCheck(Check):
         if self._share is not None:
             return self._share
         return float((ctx.strategy_defaults or {}).get("share") or 0.0)
+
+
+def mean_rebate_quote(ctx: EvalContext) -> tuple[float, list[dict]] | None:
+    """用每个 outcome 的最优报价计算平均返水率。"""
+    legs_by_outcome = quote_legs_by_outcome(ctx)
+    if any(len(legs_by_outcome.get(outcome, ())) < 2 for outcome in VALID_OUTCOMES):
+        return None
+
+    chosen_legs = [
+        min(legs_by_outcome[outcome], key=lambda leg: (leg["prob"], venue_preference_rank(leg["venue"])))
+        for outcome in sorted(VALID_OUTCOMES)
+    ]
+    return 1.0 - sum(leg["prob"] for leg in chosen_legs), chosen_legs

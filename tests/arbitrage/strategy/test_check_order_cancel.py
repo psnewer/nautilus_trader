@@ -283,6 +283,53 @@ def test_price_drift_keeps_sell_when_best_ask_rises_above_limit():
     assert "cancel_pair_orders" not in ctx.scratch
 
 
+@pytest.mark.parametrize(
+    ("thresholds", "hit"),
+    [
+        ({"min_rate": 0.09}, True),
+        ({"max_rate": 0.11}, True),
+        ({"min_rate": 0.10}, False),
+        ({"max_rate": 0.10}, False),
+        ({"min_rate": 0.11, "max_rate": 0.09}, False),
+        ({"min_rate": 0.11, "max_rate": 0.12}, True),
+        ({"min_rate": 0.08, "max_rate": 0.09}, True),
+    ],
+)
+def test_mean_rebate_thresholds_cancel_only_selected_open_orders(thresholds, hit):
+    ctx = live_context(
+        books={
+            "Y.POLYMARKET": {"ask": 0.48},
+            "N.POLYMARKET": {"ask": 0.50},
+            "Y.ORBITEXCH": {"ask": 0.40},
+            "N.ORBITEXCH": {"ask": 0.58},
+        },
+        infos={
+            "Y.POLYMARKET": {"claim": "yes"},
+            "N.POLYMARKET": {"claim": "no"},
+            "Y.ORBITEXCH": {"claim": "yes"},
+            "N.ORBITEXCH": {"claim": "no"},
+        },
+        orders=[_order("buy"), _order("sell", side="SELL"), _order("other")],
+    )
+    ctx.scratch[CANCEL_CANDIDATES] = ["buy", "sell", "missing"]
+
+    # 跨 venue 最优 ask 是 YES 0.40 和 NO 0.50。平均返水率为 0.10。
+    assert OrderCancelCheck(mean_rebate=thresholds).eval(ctx) is hit
+    if hit:
+        assert ctx.scratch["cancel_pair_orders"]["client_order_ids"] == ["buy", "sell"]
+    else:
+        assert "cancel_pair_orders" not in ctx.scratch
+    assert "legs" not in ctx.scratch
+
+
+def test_mean_rebate_missing_comparable_quotes_does_not_block_game_drift():
+    ctx = _ctx(orders=[_order("o1", score="0-0")], score="1-0")
+    ctx.scratch[CANCEL_CANDIDATES] = ["o1"]
+
+    assert OrderCancelCheck(mean_rebate={"max_rate": 0.5}).eval(ctx) is False
+    assert OrderCancelCheck(mean_rebate={"max_rate": 0.5}, game_drift=1).eval(ctx) is True
+
+
 def test_missing_order_score_uses_zero_game_baseline():
     ctx = _ctx(orders=[_order("o1", score=None)], score="1-0")
     ctx.scratch[CANCEL_CANDIDATES] = ["o1"]
@@ -423,6 +470,11 @@ def test_condition_select_orders_feeds_order_cancel_for_all_open_orders():
         {"min_sl_set": True},
         {"min_tp_set": 1, "min_sl_set": 1},
         {"tie_break": 1},
+        {"mean_rebate": True},
+        {"mean_rebate": {}},
+        {"mean_rebate": {"rate": 0.01}},
+        {"mean_rebate": {"min_rate": False}},
+        {"mean_rebate": {"max_rate": float("nan")}},
         {"force": 1},
     ],
 )
