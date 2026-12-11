@@ -377,10 +377,8 @@ class MarketMatchingActor(Actor):
             self._log.warning(f"Flashscore mapping failed: {e!r}; retrying next matching tick")
 
     def _publish_flashscore_phase(self, game_id, event, sports_store: SportsGameStateStore) -> bool:
-        """Flashscore AB=2/3 经统一 phase Store 与 sports topic 补充 PMS 阶段。"""
+        """将解析器确认的 Flashscore 阶段写入统一 phase Store，并发布通知。"""
         if game_id not in self._sports_subscribed:
-            return False
-        if event.status == "3" and sports_store.score_history(game_id):
             return False
         phase = PHASE_POST if event.status == "3" else PHASE_IN_PLAY
         ts = self.clock.timestamp_ns()

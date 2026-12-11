@@ -10,6 +10,7 @@ from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pandas as pd
+import pytest
 
 from nautilus_trader.common.component import MessageBus
 from nautilus_trader.common.component import TestClock
@@ -316,10 +317,13 @@ def test_flashscore_mapping_refresh_writes_verified_first_serve_to_sports_store(
     assert all(item["data"].first_serve == "away" for item in published)
 
 
-def test_flashscore_finished_event_evicts_pair_without_saved_event_id():
+@pytest.mark.parametrize("has_pms_score", [False, True])
+def test_flashscore_finished_event_evicts_pair_without_saved_event_id(has_pms_score):
     from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_PHASE
     from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_SCORE
+    from nautilus_trader.adapters.polymarket.sports import SportsGameStateStore
     from nautilus_trader.adapters.polymarket.sports import SportsGameUpdate
+    from src.arbitrage.common.sports_phase import PHASE_IN_PLAY
     from src.arbitrage.common.sports_phase import PHASE_POST
     from src.arbitrage.common.sports_phase import SportsPhaseStore
 
@@ -341,6 +345,28 @@ def test_flashscore_finished_event_evicts_pair_without_saved_event_id():
     assert 888 in actor._sports_subscribed
     assert actor._flashscore_event_ids == {}
 
+    phase_store = SportsPhaseStore(cache)
+    sports_store = SportsGameStateStore(cache)
+    if has_pms_score:
+        sports_store.put(
+            SportsGameUpdate(
+                ts_event=1,
+                ts_init=1,
+                game_id=888,
+                league="atp",
+                home_team="Rafael Jodar",
+                away_team="Felix Gill",
+                status="InProgress",
+                score="3-3",
+                period="S1",
+                elapsed="",
+                live=True,
+                ended=False,
+                finished_ts="",
+            ),
+        )
+        phase_store.advance(888, PHASE_IN_PLAY, source="PMSPORTS", ts_event=1)
+
     async def fetch_empty():
         return "SA÷2¬"
 
@@ -349,13 +375,6 @@ def test_flashscore_finished_event_evicts_pair_without_saved_event_id():
     assert len(registry) > 0
     assert 888 not in actor._ended_games
 
-    async def fetch_finished():
-        return (
-            "SA÷2¬~AA÷finished¬AB÷3¬AE÷Jodar R.¬AF÷Gill F.¬"
-            "BA÷6¬BB÷4¬BC÷6¬BD÷3¬"
-        )
-
-    actor._fetch_flashscore_live = fetch_finished
     published = []
 
     def publish_and_route(**kwargs):
@@ -367,12 +386,28 @@ def test_flashscore_finished_event_evicts_pair_without_saved_event_id():
             actor.on_data(kwargs["data"])
 
     actor.publish_data = publish_and_route
+
+    async def fetch_interrupted():
+        return "SA÷2¬~AA÷match¬AB÷3¬AC÷36¬AE÷Jodar R.¬AF÷Gill F.¬BA÷4¬BB÷3¬"
+
+    actor._fetch_flashscore_live = fetch_interrupted
+    previous_phase = phase_store.get(888)
+    asyncio.run(actor._refresh_flashscore_mapping())
+    assert phase_store.get(888) == previous_phase
+    assert len(registry) > 0
+    assert 888 not in actor._ended_games
+    assert published == []
+
+    async def fetch_finished():
+        return "SA÷2¬~AA÷match¬AB÷3¬AC÷3¬AE÷Jodar R.¬AF÷Gill F.¬BA÷6¬BB÷4¬BC÷6¬BD÷3¬"
+
+    actor._fetch_flashscore_live = fetch_finished
     asyncio.run(actor._refresh_flashscore_mapping())
 
     assert len(registry) == 0
     assert 888 in actor._ended_games
     assert actor._flashscore_event_ids == {}
-    phase = SportsPhaseStore(cache).get(888)
+    phase = phase_store.get(888)
     assert phase is not None
     assert phase.phase == PHASE_POST
     assert phase.source == "FLASHSCORE"
@@ -386,49 +421,9 @@ def test_flashscore_finished_event_evicts_pair_without_saved_event_id():
     ]
     assert published[0]["data"].ended is True
     assert published[2]["data"].ended is True
-
-
-def test_flashscore_finished_event_is_ignored_after_pms_score_exists():
-    from nautilus_trader.adapters.polymarket.sports import SportsGameStateStore
-    from nautilus_trader.adapters.polymarket.sports import SportsGameUpdate
-    from src.arbitrage.common.sports_phase import SportsPhaseStore
-    from src.arbitrage.matching.flashscore import FlashscoreEvent
-
-    actor, _, cache, _, _ = _harness(anchor_venue="PMSPORTS")
-    store = SportsGameStateStore(cache)
-    store.put(
-        SportsGameUpdate(
-            ts_event=1,
-            ts_init=1,
-            game_id=888,
-            league="atp",
-            home_team="Rafael Jodar",
-            away_team="Felix Gill",
-            status="InProgress",
-            score="3-3",
-            period="S1",
-            elapsed="",
-            live=True,
-            ended=False,
-            finished_ts="",
-        ),
-    )
-    event = FlashscoreEvent(
-        event_id="finished",
-        status="3",
-        home_team="Jodar R.",
-        away_team="Gill F.",
-        score="6-4, 6-3",
-        first_serve=None,
-        raw={"AB": "3"},
-    )
-    actor._sports_subscribed.add(888)
-    published = []
-    actor.publish_data = lambda **kwargs: published.append(kwargs)
-
-    assert actor._publish_flashscore_phase(888, event, store) is False
-    assert SportsPhaseStore(cache).get(888) is None
-    assert published == []
+    if has_pms_score:
+        assert published[0]["data"].score == "3-3"
+        assert [update.score for update in sports_store.score_history(888)] == ["3-3"]
 
 
 def test_flashscore_timer_callback_submits_refresh_to_injected_loop():

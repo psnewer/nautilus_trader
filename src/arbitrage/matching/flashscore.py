@@ -9,6 +9,10 @@ from src.arbitrage.matching.normalizer import NormalizedEvent
 from src.arbitrage.matching.normalizer import normalize_team_name
 
 
+# AC 区分正常完赛、赛中退赛和开赛前弃权。
+_TERMINAL_STAGES = frozenset({"3", "8", "9"})
+
+
 @dataclass(frozen=True, slots=True)
 class FlashscoreEvent:
     event_id: str
@@ -84,6 +88,8 @@ def _parse_event(record: str) -> FlashscoreEvent | None:
 
     status = fields.get("AB")
     if status not in {"2", "3"}:
+        return None
+    if status == "3" and fields.get("AC") not in _TERMINAL_STAGES:
         return None
     home_team = fields.get("AE", "").strip()
     away_team = fields.get("AF", "").strip()

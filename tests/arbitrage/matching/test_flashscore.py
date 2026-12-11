@@ -21,7 +21,7 @@ def _anchor(game_id, home, away):
     )
 
 
-def _event(event_id, home, away, *, status=2, serve=1, sets=((0, 0),)):
+def _event(event_id, home, away, *, status=2, stage=None, serve=1, sets=((0, 0),)):
     fields = [
         f"~AA÷{event_id}",
         f"AB÷{status}",
@@ -29,6 +29,8 @@ def _event(event_id, home, away, *, status=2, serve=1, sets=((0, 0),)):
         f"AF÷{away}",
         f"WC÷{serve}",
     ]
+    if stage is not None:
+        fields.append(f"AC÷{stage}")
     for (home_key, away_key), (home_score, away_score) in zip(
         (("BA", "BB"), ("BC", "BD"), ("BE", "BF"), ("BG", "BH"), ("BI", "BJ")),
         sets,
@@ -56,13 +58,18 @@ def test_parser_reads_abbreviated_names_stable_event_id_and_score():
     assert event.raw["WC"] == "2"
 
 
-def test_parser_keeps_live_and_finished_events():
+def test_parser_keeps_live_and_confirmed_terminal_events():
     payload = "¬".join(
         (
             "SA÷2",
             _event("scheduled", "Gill F.", "Walters M.", status=1),
             _event("live", "Zaytseva K.", "Feistel G.", status=2),
-            _event("finished", "Struff J-L.", "Gea A.", status=3),
+            _event("finished", "Struff J-L.", "Gea A.", status=3, stage=3),
+            _event("retired", "Purcell M.", "Peliwo F.", status=3, stage=8),
+            _event("walkover", "Jones M.", "Uchiyama Y.", status=3, stage=9, sets=()),
+            _event("interrupted", "Gill F.", "Walters M.", status=3, stage=36),
+            _event("suspended", "Gill F.", "Walters M.", status=3, stage=44),
+            _event("missing-stage", "Gill F.", "Walters M.", status=3),
         ),
     )
 
@@ -71,6 +78,8 @@ def test_parser_keeps_live_and_finished_events():
     assert [(event.event_id, event.status) for event in events] == [
         ("live", "2"),
         ("finished", "3"),
+        ("retired", "3"),
+        ("walkover", "3"),
     ]
 
 

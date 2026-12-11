@@ -43,8 +43,7 @@
 
 - `test_parser_reads_abbreviated_names_stable_event_id_and_score`：从 Flashscore 分隔文本读取 `AA`
   event ID、`AE/AF` 简写姓名、各盘局分与 `WC` 当前发球方。
-- `test_parser_keeps_live_and_finished_events`：day feed 中保留 `AB=2` live 和 `AB=3` ended，
-  排除 `AB=1` scheduled。
+- `test_parser_keeps_live_and_confirmed_terminal_events`：输入进行中、正常完赛、退赛、弃权、中断、暂停和缺少细分状态的记录，验证解析器仅接收进行中及确认的终场阶段。
 - `test_parser_keeps_doubles_abbreviations_without_player_profile_requests`：双打直接保留 feed 的 `/`
   组合简写，不请求逐球员 profile。
 - `test_mapping_reuses_same_direction_team_similarity_for_abbreviations`：复用 `MatchEngine` 后，既有
@@ -59,12 +58,7 @@
   路径取得 event ID 后，只有外部比分与 Store 当前比分最多相差一局才写入首局发球方；`AB=2`
   在已有 sports 订阅时同时把统一 phase 推进为 IN_PLAY，并在 `first_serve` 写入后按既有
   phase/score 两通道各通知一次；无订阅赛事不存不推。
-- `test_flashscore_finished_event_evicts_pair_without_saved_event_id`：即使进程内尚未保存 Flashscore
-  event ID，只要 PMS 从未提供比分，`AB=3` 也能经同向队名映射到 PMS `game_id`，无需已有
-  IN_PLAY phase 即可推进统一 POST，再由 phase 通知触发现有 eviction；score 通知仍向 Strategy
-  发布，feed 缺失不作结束推断。
-- `test_flashscore_finished_event_is_ignored_after_pms_score_exists`：PMS 比分历史已有任一有效比分时，
-  Flashscore `AB=3` 不得写 POST、发布 ended 或触发 eviction。
+- `test_flashscore_finished_event_evicts_pair_without_saved_event_id`：在已有和暂无 PMS 比分两种条件下，先刷新空 feed 和 `AB=3, AC=36` 中断记录，确认无阶段变化或清理。再输入已确认的终场记录，验证成功映射到 `game_id`、推进 POST、发布 phase/score 通知以及触发 eviction，并核对已有 PMS 比分历史。
 - `test_flashscore_timer_callback_submits_refresh_to_injected_loop`：在调用线程没有 running loop 的
   条件下走真实 `_on_alert` 路径，确认 Flashscore refresh 被提交到注入的 kernel loop 并实际进入。
 | `test_matched_pair_event.py` | `MatchedPair` schema / keyed map / Arrow roundtrip / 旧 PM/OE 字段拒绝回填 |

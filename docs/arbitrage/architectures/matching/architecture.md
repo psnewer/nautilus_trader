@@ -325,7 +325,7 @@ event 级名称匹配成功后、进入概率校验(§4.2.1)前,按 market 拆 p
 **latch**:anchor cache 非空,且某个 tradable venue cache 非空时,只匹配该 tradable venue。cache 永远保留 last-good(`add_instrument` upsert,失败发现不清零)+ matching 增量 register → 冷启动 anchor 未加载时不出半成品;单个 tradable venue 未加载不阻塞其它 tradable venue。"多 venue 一失败不挡其他"自然成立。PMSPORTS 聚合路径允许先发布当前已匹配到的 tradable venues;下一轮 discovery/cache 补齐后同 pair_id register 覆盖为更完整集合。
 > Q5 的 2×interval 新鲜度 gate(及 `_last_refresh_ns`)**退役**:DataClient 拥有发现后,"新鲜度"不再是 matching 的关注点;cache 非空即可配(理由见 refactor.md #58/#59)。
 
-**eviction —— PMS Sports `ended` 主信号 + Flashscore 受限结束补充(#60/#507/#508/#512，替 #59 的 expiration 扫描)**:用户判定 gamma `end_date_iso`(→`expiration_ns`)与 Data API `redeemable` 都**不准**；主路径使用 **PMS Sports WS 的真实赛事 `ended` 信号**。Flashscore day feed 明确返回并成功映射 `AB=3` 时，只有 PMS `SportsGameStateStore.score_history(game_id)` 为空才先推进统一 phase Store，再向既有 phase/score sports 通道发布 ended；PMS 已产生任一有效比分则忽略该 Flashscore POST。Matching 仍只在自己的 phase consumer 中复用 `_evict_game`，不从刷新协程直接清理。赛事从 feed 消失不推断结束。NT 无 instrument cache 删除 API，只清 registry / 活跃集(`SportsGameUpdate` 全链路见 §sports / refactor.md §5.9，Flashscore 见 §4.5)。
+**比赛结束与清理（#60/#507/#508/#521）**。Matching 订阅每场比赛的 phase 通道，收到 `SportsGameUpdate.ended=true` 后由 `_evict_game` 清理 PairRegistry 和活跃集。结束通知来自 PMS Sports WS 或通过 §4.5 校验的 Flashscore 终场记录，通道路由见 data §3.4.5。
 ```
 # matching 订 data.SportsGameUpdate*;ended 事件:
 def on_data(d): if isinstance(d, SportsGameUpdate) and d.ended: self._evict_game(d.game_id)
@@ -338,7 +338,6 @@ def _evict_game(gid):
 # _emit_pair 填 game_to_pair[anchor 腿 info["game_id"]].add(pair_id);_maybe_match 排除 game_id ∈ _ended_games 的 anchor 腿
 ```
 - **映射键 `game_id`**:`arb_provider` / 后续 PMSPORTS provider 发现时抽 `event["gameId"]` 入 `info["game_id"]`(== sports WS gameId,§5.9 实采证实)。
-- **只认明确结束状态**：PMS `ended=true`，或 PMS 从未提供比分时已映射的 Flashscore `AB=3` 才清；Flashscore 门不要求此前阶段已进入 IN_PLAY。`finished_timestamp` 与 feed 缺失均不能作为 fallback。
 - **P11 归属 = matching**(MarketMatchingActor 是 PairRegistry 唯一写者 + game→pair 索引宿主;`SportsGameUpdate` 生产者是 sports DataClient,单一归属挂 data 主方)—— 不耦合 execution。expiration 静态属性**不再用于 eviction**。
 - **pair 清理事件(#432)**:`PairRegistry` 真正移除已注册 pair 后，Matching
   同步发布 `PairEvicted(pair_id, reason)`。Matching 是 pair 生命周期的契约定义者，
@@ -365,7 +364,7 @@ def _evict_game(gid):
 Flashscore 映射刷新；上一轮尚未结束时不并发叠加，也不阻塞正常市场匹配。运行时唯一外部源为
 `https://global.flashscore.ninja/2/x/feed/f_2_0_2_en_1`，每轮只请求一次当日网球 feed；请求显式
 携带昨晚浏览器与次日直连验证一致的 `x-fsign: SW9D1eZo`、Flashscore `Origin/Referer` 和普通
-浏览器 `User-Agent`。解析时保留 `AB=2` 的 live 赛事与 `AB=3` 的明确结束赛事，`AB=1` 不参与映射。LiveScore/SofaScore 请求及 fallback
+浏览器 `User-Agent`。解析器接收 `AB=2` 的进行中赛事，以及 `AB=3` 且 `AC` 为 `3`（正常完赛）、`8`（赛中退赛）或 `9`（开赛前弃权）的终场赛事。其余记录跳过，包括 `AC=36` 的比赛中断和缺少 `AC` 的 `AB=3` 记录。LiveScore/SofaScore 请求及 fallback
 均已删除，也不为完整姓名逐球员请求 profile feed。
 
 NT `LiveClock` 的 native timer 回调中没有 asyncio running loop，不能在回调内用
@@ -391,14 +390,7 @@ fail-soft 告警，便于区分“未调度、请求失败、映射为零、比�
 competition 分组内部参与同一队名算法，赛事名本身不作第二道严格相等门。成功结果以
 `game_id → Flashscore AA event ID` 保存在 Actor 进程内存，下一 tick 可重建。
 
-映射到 `AB=2/3` 时不要求内存中已有 event ID：`AB=2` 把统一 phase Store 推进到 IN_PLAY；
-`AB=3` 先以 `SportsGameStateStore.score_history(game_id)` 判断 PMS 是否曾提供有效比分，仅历史为空时
-推进 POST，不要求此前 phase 已为 IN_PLAY；PMS 已有比分时忽略该结束补充。通过门控后
-再按 data §3.4.5 复用 PMS 的 per-game phase/score 通知管道。`AB=3` 因而仍由 §4.4 的 phase
-consumer 执行 `_evict_game`，Strategy 也能收到同一 ended 并释放订阅；刷新协程本身不直接清理。
-阶段写入只面向本 Actor 已订阅 sports 的 candidate/已注册 pair，未订阅 anchor 不存不推。
-进程重启后仍能按队名重建映射并清理陈旧 pair；正常完赛和取消赛事都属于不可继续交易的结束
-状态。仅从 live feed 消失不触发清理，请求、payload 或映射失败继续 fail-soft，留待下一 tick 重试。
+成功映射且已订阅的赛事按 data §3.4.5 写入统一 phase Store 并发布通知。有 PMS 比分历史和暂无比分的赛事均可接收 Flashscore 终场通知，包括此前尚未进入 IN_PLAY 的赛事。进程重启后可按队名重建映射，下一次成功刷新时处理已确认的终场赛事。
 
 Flashscore live record 的 `WC` 是当前局发球方（`1=home`、`2=away`），不是赛事首局发球方。
 各盘局分依次读取 `BA/BB`、`BC/BD`、`BE/BF`、`BG/BH`、`BI/BJ`。将各盘局分求和：
