@@ -1003,7 +1003,7 @@ def test_probability_split_adjusts_reduction_to_keep_minimum_buy_quantity():
     assert [(c["side"], c["qty"]) for c in calls] == [("SELL", 95.0), ("BUY", 5.0)]
 
 
-def test_probability_split_keeps_minimum_buy_notional_at_low_price():
+def test_probability_split_keeps_minimum_shares_at_low_price():
     ctx, calls = _pm_target_ctx(
         _pm_inventory_ctx(held_qty=97, opposite_bid=0.98),
         price=0.02,
@@ -1012,8 +1012,8 @@ def test_probability_split_keeps_minimum_buy_notional_at_low_price():
     _prepare_and_dispatch(PlaceBetsAction(), ctx)
 
     assert [(c["side"], c["qty"], c["price"]) for c in calls] == [
-        ("SELL", 50.0, 0.98),
-        ("BUY", 50.0, 0.02),
+        ("SELL", 95.0, 0.98),
+        ("BUY", 5.0, 0.02),
     ]
 
 

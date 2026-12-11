@@ -235,9 +235,6 @@ def parse_polymarket_instrument(
 
     maker_fee, taker_fee = extract_fee_rates(market_info)
     instrument_info = dict(market_info)
-    # PM minimum_order_size 对 BUY/SELL 两侧生效，交给 NT 通用 min_quantity 门控；
-    # 1 USD 下限仍只适用于 BUY，放进 info 交给 Strategy/Risk 做侧别检查。
-    instrument_info.setdefault("min_buy_notional", 1.0)
     # 下单网格(与持仓精度 size_increment 分轨,见上)：make_submitter 据 side 选择取整方向；
     # OE/SE instrument 不带此键。
     instrument_info["order_size_increment"] = order_size_increment

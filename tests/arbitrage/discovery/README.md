@@ -255,11 +255,10 @@ info 写入；完整 Gamma HTTP 路径仍由 live smoke 验。
 - 配套 helper `get_orbitexch_market_id(inst.id)` / `get_orbitexch_selection_id(inst.id)` 可逆解析
 - 默认 `fx=1` 时 `min_notional=7 USD`;非默认 fx 时为 `Money(7 * fx, USD)`(例如 `fx=1.3` → `9.1 USD`),表达 OE 最小 stake 的 USD 口径门控。由 `test_build_legs_sets_orbitexch_min_stake` / `test_build_legs_sets_orbitexch_min_stake_with_fx` 锁定
 
-### discovery-pm-minimum.2:PM 两侧最小 share + BUY-only 最小金额(#346)
+### discovery-pm-minimum.2 PM 两侧最小 share
 
-- PM `minimum_order_size` 映射为通用 `BinaryOption.min_quantity`，同时 parsing 写 BUY-only `info.min_buy_notional=1.0`；`BinaryOption.min_notional` 保持 None。
+- PM `minimum_order_size` 映射为通用 `BinaryOption.min_quantity`。`BinaryOption.min_notional` 保持 None。
 - PM parsing 写入 `info.order_size_increment=0.01` 作为两侧下单网格；SELL 使用 `ROUND_DOWN`，BUY 使用 `ROUND_HALF_UP`，Position/fill 仍保留 `size_precision=6` 真值。
-- 不写通用 `BinaryOption.min_notional`，因为 1 USD 仅约束 BUY、SELL 只受最小 shares 约束。
 - 验收：`tests/arbitrage/adapters/polymarket/test_parsing_min_size.py`。
 
 **验收标准**: instrument 列表非空 AND helper 可逆 AND page name 是 `"discovery"`(不是 `"data"` / `"execution"`)

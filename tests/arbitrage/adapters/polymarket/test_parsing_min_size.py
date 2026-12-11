@@ -24,4 +24,4 @@ def test_parse_polymarket_instrument_sets_two_sided_share_minimum():
     assert instrument.min_quantity.as_double() == 5.0
     assert instrument.min_notional is None
     assert "min_buy_quantity" not in instrument.info
-    assert instrument.info["min_buy_notional"] == 1.0
+    assert "min_buy_notional" not in instrument.info

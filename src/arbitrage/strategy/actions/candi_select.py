@@ -5,8 +5,7 @@ CandiSelectAction —— 本树候选的最小下注门控 + 组内选择。
 1. **最小下注门控**:候选池 = 本树 `candidates`(缺失时把 `legs` 包成单 candidate);
    逐腿按与 place_bets 共用的 `leg_plan`
    解析 side/price/qty,对实际提交 instrument(`exec_instrument_id` 优先)检查
-   `min_quantity` / `min_notional`(经 `notional_value`,与 NT 原生口径一致)/
-   BUY `min_buy_notional`;任一腿不过整 candidate 淘汰。
+   `min_quantity` / `min_notional`(经 `notional_value`,与 NT 原生口径一致)。任一腿不过整 candidate 淘汰。
 2. **组内选择**:legs 内最大 `share_if_wins` 最高者胜出,写
    `ctx.scratch["selected_candidate"]`(含 intent 标记)和 `ctx.scratch["legs"]`。
 
@@ -91,7 +90,7 @@ def _min_bet_violation(ctx: EvalContext, candidate: dict) -> str | None:
         if not venue:
             _LOG.warning(f"CandiSelect[min-bet]: pair={ctx.pair_id} leg missing venue, drop")
             return "leg missing venue"
-        side, price = resolve_side_and_price(leg, venue, {})
+        _, price = resolve_side_and_price(leg, venue, {})
         if price is None or price <= 0:
             _LOG.warning(
                 f"CandiSelect[min-bet]: pair={ctx.pair_id} leg={leg.get('instrument_id')} "
@@ -117,16 +116,15 @@ def _min_bet_violation(ctx: EvalContext, candidate: dict) -> str | None:
             )
             return "instrument not in cache"
 
-        reason = _instrument_min_violation(instrument, side, qty, price)
+        reason = _instrument_min_violation(instrument, qty, price)
         if reason is not None:
             return f"leg={target_iid} {reason}"
     return None
 
 
-def _instrument_min_violation(instrument, side: str, qty: float, price: float) -> str | None:
+def _instrument_min_violation(instrument, qty: float, price: float) -> str | None:
     """与 NT/Risk 同口径:qty 经 make_qty 规整后比 min_quantity;notional 经 notional_value
-    (OE/SE stake 口径由 instrument 自己定义);BUY 另比 info 中的
-    `min_buy_notional`。真 NT instrument 走原生方法;
+    (OE/SE stake 口径由 instrument 自己定义)。真 NT instrument 走原生方法;
     缺方法的对象(单测 mock)退回 float 口径。"""
     quantity = qty
     make_qty = getattr(instrument, "make_qty", None)
@@ -146,16 +144,6 @@ def _instrument_min_violation(instrument, side: str, qty: float, price: float) -
         if notional + _EPS < min_notional:
             return f"notional={notional:.4f} < min_notional={min_notional:.4f}"
 
-    if side == "BUY":
-        info = getattr(instrument, "info", None) or {}
-        try:
-            min_buy = float(info.get("min_buy_notional") or 0.0)
-        except (TypeError, ValueError):
-            min_buy = 0.0
-        if min_buy > 0:
-            buy_notional = quantity * price
-            if buy_notional + _EPS < min_buy:
-                return f"buy_notional={buy_notional:.4f} < min_buy_notional={min_buy:.4f}"
     return None
 
 

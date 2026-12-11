@@ -115,10 +115,8 @@ def compute_leg_size(
 
 def instrument_constraints(cache, instrument_id) -> dict:
     instrument = cache.instrument(as_instrument_id(instrument_id))
-    info = getattr(instrument, "info", None) or {}
     return {
         "min_quantity": object_value(getattr(instrument, "min_quantity", None)),
         "min_notional": object_value(getattr(instrument, "min_notional", None)),
-        "min_buy_notional": object_value(info.get("min_buy_notional")),
         "size_increment": object_value(getattr(instrument, "size_increment", None)),
     }

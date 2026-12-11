@@ -326,6 +326,66 @@ def test_current_position_gate_requires_boolean_param():
         raise AssertionError("expected ValueError")
 
 
+@pytest.mark.parametrize(
+    ("positions", "opposite_position", "current_position_gate", "kept"),
+    [
+        ({}, True, False, []),
+        ({"yes": 0.0}, True, False, []),
+        ({"yes": 20.0}, True, False, ["no"]),
+        ({"no": 20.0}, True, False, ["yes"]),
+        ({"yes": 20.0, "no": 15.0}, True, False, ["yes", "no"]),
+        ({"yes": 20.0}, True, True, []),
+        ({}, False, False, ["yes", "no"]),
+    ],
+)
+def test_opposite_position_filters_legs(positions, opposite_position, current_position_gate, kept):
+    ctx = EvalContext(pair_id="p", portfolio=_Portfolio(oe=positions))
+    ctx.scratch["legs"] = [
+        {"venue": "POLYMARKET", "role": "yes", "share_if_wins": 10.0},
+        {"venue": "POLYMARKET", "role": "no", "share_if_wins": 10.0},
+    ]
+
+    _run(ShareLimitModification(
+        opposite_position=opposite_position, current_position_gate=current_position_gate,
+    ).execute(ctx))
+
+    assert [leg["role"] for leg in ctx.scratch["legs"]] == kept
+
+
+def test_opposite_position_filters_candidate_legs_before_share_scaling():
+    ctx = EvalContext(pair_id="p", portfolio=_Portfolio(pm={"yes": 20.0}))
+    yes = {"venue": "POLYMARKET", "role": "yes", "qty": 10.0, "share_if_wins": 10.0}
+    no = {**yes, "role": "no"}
+    ctx.scratch["candidates"] = [
+        {"candidate_id": "mixed", "rate": 0.1, "legs": [yes, no]},
+        {"candidate_id": "same-only", "legs": [yes]},
+    ]
+
+    _run(ShareLimitModification(max_leg_share=5.0, opposite_position=True).execute(ctx))
+
+    candidate, = ctx.scratch["candidates"]
+    assert candidate["candidate_id"] == "mixed"
+    assert candidate["rate"] == 0.1
+    assert [(leg["role"], leg["qty"]) for leg in candidate["legs"]] == [("no", 5.0)]
+
+
+def test_opposite_position_requires_boolean_param():
+    with pytest.raises(ValueError, match="opposite_position must be a boolean"):
+        ShareLimitModification(opposite_position="true")
+
+
+def test_opposite_position_removes_ineligible_selected_legs():
+    ctx = EvalContext(pair_id="p", portfolio=_Portfolio(pm={"yes": 20.0}))
+    selected = {"legs": [{"venue": "POLYMARKET", "role": "yes", "share_if_wins": 10.0}]}
+    ctx.scratch.update(candidates=[selected], selected_candidate=selected, legs=selected["legs"])
+
+    _run(ShareLimitModification(opposite_position=True).execute(ctx))
+
+    assert ctx.scratch["candidates"] == []
+    assert ctx.scratch["selected_candidate"]["legs"] == []
+    assert ctx.scratch["legs"] == []
+
+
 def test_current_order_gate_defaults_to_disabled():
     order = SimpleNamespace(instrument_id="N.ORBITEXCH")
     ctx = live_context(

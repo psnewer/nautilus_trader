@@ -28,7 +28,7 @@ ExecutionClient (维护账户)
 ```
 
 **唯一组件**: **`ArbitrageLiveRiskEngine`**(NT `LiveRiskEngine` 子类 —— 实盘 kernel 用 Live 版,非基类 `RiskEngine`)
-- NT 父类自动处理通用最小限额(PM:`instrument.min_quantity=minimum_order_size`；OE/SE:`instrument.min_notional=Money(min_stake * fx, USD)`);PM 的 BUY-only 1 USD 金额下限由子类读取 instrument info。
+- NT 父类自动处理通用最小限额(PM:`instrument.min_quantity=minimum_order_size`；OE/SE:`instrument.min_notional=Money(min_stake * fx, USD)`)。
 - 子类加 `_check_balance` hook 做余额检查
 
 **删除**:
@@ -382,13 +382,10 @@ Risk 不再按 `way_rebate` 比率门控,也不再执行全局止盈/止损。`A
   均 fail-closed；不再用 `selection_role/market_type` 兜底成旧 outcome。
 - Risk 余额门控只消费 Venue Registry `order_required_balance`，不维护独立 liability 公式。
 
-## #234/#346:PM 两侧 share 与 BUY-only 1 USD 门控
+## PM 最小份数与小额 BUY
 
-- `test_pm_buy_below_minimum_notional_is_denied`:BUY 5 @ 0.10 的 0.50 USD 订单被拒。
-- `test_pm_buy_at_minimum_notional_passes`:BUY 5 @ 0.20 恰好 1 USD 放行。
 - `test_pm_share_minimum_denies_buy_and_sell_on_real_submit_path`:低于 5 shares 的 BUY/SELL 都由 NT 通用 `min_quantity` 拒绝，均不泄漏到 execution。
-- `test_pm_sell_does_not_apply_buy_notional_minimum`:SELL 不应用 BUY-only 1 USD 金额下限。
-- `test_pm_buy_minimum_notional_denies_on_real_submit_path`:真实 `SubmitOrder → RiskEngine` 派发产生 deny，且订单不泄漏到 ExecutionEngine。
+- `test_small_pm_buy_with_legacy_metadata_reaches_execution` 验证 BUY 5 @ 0.10 经 `SubmitOrder → RiskEngine` 进入 ExecutionEngine，包括 instrument 缓存仍含历史金额字段的情况。
 
 ## #282:pair outcome exposure 纳入已实现盈亏
 

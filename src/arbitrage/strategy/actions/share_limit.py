@@ -8,6 +8,7 @@ ShareLimitModification —— 在 strategy action 链中执行 share limit 缩�
   输出调整后的 candidate 数组,供后续 `CandiSelectAction` 选择。
 
 可选 `current_position_gate=True` 时,先按 Portfolio 跨 venue 聚合的当前持仓 outcome 筛腿。
+可选 `opposite_position=True` 时,候选腿的相反 outcome 必须已有正份数持仓。
 可选 `current_order_gate={"enable": true}` 时,只要当前 pair 存在任意非终态订单就清空输出；
 `ignore_start_price=true` 时忽略 `arb:intent=start_game` 的已提交活动订单。
 
@@ -40,19 +41,26 @@ class ShareLimitModification(Action):
         max_leg_share: float | None = None,
         current_position_gate: bool = False,
         current_order_gate: dict | None = None,
+        opposite_position: bool = False,
     ) -> None:
         if not isinstance(current_position_gate, bool):
             raise ValueError("share_limit: current_position_gate must be a boolean")
+        if not isinstance(opposite_position, bool):
+            raise ValueError("share_limit: opposite_position must be a boolean")
         order_gate = _normalize_current_order_gate(current_order_gate)
         self._max_leg_share = float(max_leg_share) if max_leg_share is not None else None
         self._current_position_gate = current_position_gate
+        self._opposite_position = opposite_position
         self._current_order_gate = order_gate["enable"]
         self._ignore_start_price_orders = order_gate["ignore_start_price"]
 
     async def execute(self, ctx: EvalContext) -> None:
         if self._current_order_gate and not self._apply_current_order_gate(ctx):
             return
-        if self._current_position_gate and not self._apply_current_position_gate(ctx):
+        if (
+            (self._current_position_gate or self._opposite_position)
+            and not self._apply_position_gates(ctx)
+        ):
             return
 
         max_leg_share = self._configured_max_leg_share(ctx)
@@ -175,11 +183,12 @@ class ShareLimitModification(Action):
         if "selected_candidate" in ctx.scratch:
             ctx.scratch["selected_candidate"] = {}
 
-    def _apply_current_position_gate(self, ctx: EvalContext) -> bool:
+    def _apply_position_gates(self, ctx: EvalContext) -> bool:
+        gate_name = "opposite_position" if self._opposite_position else "current_position_gate"
         portfolio = ctx.portfolio
         if portfolio is None:
             _LOG.warning(
-                f"ShareLimitModification[current_position_gate]: pair={ctx.pair_id} "
+                f"ShareLimitModification[{gate_name}]: pair={ctx.pair_id} "
                 "no portfolio, clear output",
             )
             self._clear_output(ctx)
@@ -194,20 +203,49 @@ class ShareLimitModification(Action):
             }
         except (AttributeError, TypeError, ValueError, PositionOutcomeInvariantError) as exc:
             _LOG.error(
-                f"ShareLimitModification[current_position_gate]: pair={ctx.pair_id} "
+                f"ShareLimitModification[{gate_name}]: pair={ctx.pair_id} "
                 f"cannot read current positions: {exc}",
             )
             self._clear_output(ctx)
             return False
 
-        if not current_outcomes:
+        if not current_outcomes and not self._opposite_position:
             return True
 
+        allowed_outcomes = current_outcomes
+        if self._opposite_position:
+            opposite_outcomes = {
+                outcome
+                for outcome, opposite in (("yes", "no"), ("no", "yes"))
+                if opposite in current_outcomes
+            }
+            allowed_outcomes = (
+                current_outcomes & opposite_outcomes
+                if self._current_position_gate
+                else opposite_outcomes
+            )
+        return self._filter_position_outputs(ctx, allowed_outcomes, gate_name)
+
+    def _filter_position_outputs(
+        self,
+        ctx: EvalContext,
+        allowed_outcomes: set[str],
+        gate_name: str,
+    ) -> bool:
+        if self._opposite_position and "candidates" in ctx.scratch and "legs" in ctx.scratch:
+            legs = self._filter_current_outcome_legs(
+                ctx.scratch.get("legs") or [],
+                allowed_outcomes,
+            )
+            ctx.scratch["legs"] = legs
+            selected = ctx.scratch.get("selected_candidate")
+            if isinstance(selected, dict):
+                ctx.scratch["selected_candidate"] = {**selected, "legs": legs}
         if "candidates" in ctx.scratch:
             candidates = ctx.scratch.get("candidates")
             if not isinstance(candidates, list):
                 _LOG.warning(
-                    f"ShareLimitModification[current_position_gate]: pair={ctx.pair_id} "
+                    f"ShareLimitModification[{gate_name}]: pair={ctx.pair_id} "
                     "candidates is not list, clear candidates",
                 )
                 ctx.scratch["candidates"] = []
@@ -219,7 +257,7 @@ class ShareLimitModification(Action):
                     continue
                 legs = self._filter_current_outcome_legs(
                     candidate.get("legs") or [],
-                    current_outcomes,
+                    allowed_outcomes,
                 )
                 if not legs:
                     continue
@@ -230,7 +268,7 @@ class ShareLimitModification(Action):
             return True
 
         legs = ctx.scratch.get("legs") or []
-        ctx.scratch["legs"] = self._filter_current_outcome_legs(legs, current_outcomes)
+        ctx.scratch["legs"] = self._filter_current_outcome_legs(legs, allowed_outcomes)
         return True
 
     def _filter_current_outcome_legs(
@@ -244,9 +282,10 @@ class ShareLimitModification(Action):
             if str(leg.get("claim") or leg.get("role") or "").lower() in current_outcomes
         ]
 
-    @staticmethod
-    def _clear_output(ctx: EvalContext) -> None:
-        if "candidates" in ctx.scratch:
+    def _clear_output(self, ctx: EvalContext) -> None:
+        if self._opposite_position:
+            self._clear_all_outputs(ctx)
+        elif "candidates" in ctx.scratch:
             ctx.scratch["candidates"] = []
         else:
             ctx.scratch["legs"] = []

@@ -85,7 +85,7 @@ def test_replay_pm_instrument_uses_production_minimums() -> None:
     instrument = _Instrument("pmno.POLYMARKET", "POLYMARKET", "no", "atp")
 
     assert instrument.min_quantity == 5.0
-    assert instrument.info["min_buy_notional"] == 1.0
+    assert "min_buy_notional" not in instrument.info
 
 
 def test_trigger_ratio_uses_live_store_and_current_draw_boundary() -> None:

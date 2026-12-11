@@ -145,10 +145,6 @@ class _Instrument:
             "competition": competition,
             "competition_raw": competition,
         }
-        if venue == "POLYMARKET":
-            # 与 PM instrument parser 的生产默认值保持一致,避免回放放行
-            # 实盘会被 CandiSelect 最小 BUY 金额门控淘汰的小额订单。
-            self.info["min_buy_notional"] = 1.0
         self.competition_name = competition
         if venue in {"ORBITEXCH", "SHARPEXCH"} and outcome == "no":
             self.info["exec_instrument_id"] = INSTRUMENT_IDS[(venue, "yes")]

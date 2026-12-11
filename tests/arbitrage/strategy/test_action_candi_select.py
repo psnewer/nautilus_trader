@@ -134,18 +134,18 @@ def test_min_bet_gate_applies_pm_min_quantity_to_sell():
     assert "selected_candidate" not in ctx.scratch
 
 
-def test_min_bet_gate_drops_pm_buy_below_min_buy_notional():
+def test_min_bet_gate_allows_small_pm_buy_with_legacy_metadata():
     cache = _Cache({"H.POLYMARKET": _pm_instrument(min_buy_notional=1.0)})
     ctx = EvalContext(pair_id="p", cache=cache)
-    # qty 6 >= min_quantity 5,但 6 * 0.1 = 0.6 USD < 1 USD BUY 金额门
+    # 旧盘口元数据仍含 1 USD 下限。当前候选只检查最小份数。
     ctx.scratch["candidates"] = [
         {"candidate_id": "below_notional", "legs": [_pm_leg(qty=6.0, share=6.0, price=0.1)]},
     ]
 
     _run(CandiSelectAction().execute(ctx))
 
-    assert ctx.scratch["legs"] == []
-    assert "selected_candidate" not in ctx.scratch
+    assert ctx.scratch["selected_candidate"]["candidate_id"] == "below_notional"
+    assert ctx.scratch["legs"][0]["qty"] == 6.0
 
 
 def test_min_bet_gate_uses_stake_notional_for_decimal_venue():

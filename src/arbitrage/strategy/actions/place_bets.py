@@ -434,16 +434,8 @@ def _expand_probability_inventory(draft: dict, leg: dict, ctx, spread: float = 0
 
     opposite_constraints = instrument_constraints(ctx.cache, opposite_iid)
     target_constraints = instrument_constraints(ctx.cache, draft["instrument_id"])
-    sell_min = _effective_minimum_quantity(
-        opposite_constraints,
-        price=1.0 - target_price,
-        side="SELL",
-    )
-    buy_min = _effective_minimum_quantity(
-        target_constraints,
-        price=target_price,
-        side="BUY",
-    )
+    sell_min = _minimum_quantity(opposite_constraints)
+    buy_min = _minimum_quantity(target_constraints)
     sell_qty = _reduction_quantity(target_qty, available, sell_min, buy_min)
     if sell_qty <= 0:
         return [draft]
@@ -623,26 +615,6 @@ def _minimum_quantity(constraint: dict) -> float:
         return max(0.0, float(constraint.get("min_quantity") or 0.0))
     except (TypeError, ValueError):
         return 0.0
-
-
-def _effective_minimum_quantity(constraint: dict, *, price: float, side: str) -> float:
-    """返回实际子单的最小 quantity；PM BUY 额外满足 quote notional 下限。"""
-    minimum = _minimum_quantity(constraint)
-    if side != "BUY" or price <= 0:
-        return minimum
-    try:
-        min_buy_notional = max(0.0, float(constraint.get("min_buy_notional") or 0.0))
-    except (TypeError, ValueError):
-        min_buy_notional = 0.0
-    if min_buy_notional <= 0:
-        return minimum
-    raw = min_buy_notional / price
-    try:
-        increment = max(0.0, float(constraint.get("size_increment") or 0.0))
-    except (TypeError, ValueError):
-        increment = 0.0
-    notional_minimum = math.ceil((raw / increment) - 1e-12) * increment if increment > 0 else raw
-    return max(minimum, notional_minimum)
 
 
 def _reduction_quantity(target: float, available: float, sell_min: float, buy_min: float) -> float:

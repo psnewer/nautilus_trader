@@ -1767,6 +1767,8 @@ Debug 子类化机制可叠加:`DebugArbitragePortfolio(ArbitragePortfolio)` 可
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-10 (#520) | **share_limit 支持要求反向仓位。** 用户要求只在已有对手方向仓位时保留候选腿。本次沿用现有仓位门的 pair 内跨 venue 持仓口径。详见 strategy §3.8。 |
+| 2026-12-10 (#519) | **移除 PM BUY 的本地 1 USD 下限。** 按用户要求让已满足份数限制的低价 BUY 继续走提交管道。适配器不再合成金额字段，策略和风控停止读取历史字段，回放采用相同约束。详见 risk §4.2。 |
 | 2026-12-08 (#518) | **撤单支持平均返水率条件。** 用户要求按当前平均返水率越过配置阈值撤单。用可选 `mean_rebate` 对象承载阈值，复用已有报价计算并独立触发撤单。详见 strategy §3.8 的 `OrderCancelCheck`。 |
 | 2026-12-08 (#517) | **价格漂移撤单按方向比较。** Courtney John Lock 对 Egor Agafonov 的回放中，ask 上升时绝对价差触发了 SELL 撤单。按用户要求在两个取价配置下统一改为按订单方向计算差值。详见 strategy 的 `OrderCancelCheck`。 |
 | 2026-12-08 (#516) | **移除价格漂移撤单的 commission 校验。** 回放中反向 outcome 缺报价，导致已有有效报价且价差超限的挂单未撤销。按用户要求撤销 #480 的门控。详见 strategy 的 `OrderCancelCheck`。 |

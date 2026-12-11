@@ -406,33 +406,6 @@ def test_balance_pm_sell_reduction_requires_no_quote_balance():
     assert ctx.engine._check_balance(pm, order) is True
 
 
-def test_pm_buy_below_minimum_notional_is_denied():
-    ctx = _Ctx()
-    pm = pm_instrument("match_X", "home")
-    denials = []
-    ctx.engine._deny_order = lambda order, reason: denials.append(reason)
-    order = _DuckOrder(pm.id, price=0.1, qty=Quantity.from_int(5), side="BUY")
-
-    assert ctx.engine._check_min_buy_notional(pm, order) is False
-    assert any("notional=0.5000" in reason for reason in denials)
-
-
-def test_pm_buy_at_minimum_notional_passes():
-    ctx = _Ctx()
-    pm = pm_instrument("match_X", "home")
-    order = _DuckOrder(pm.id, price=0.2, qty=Quantity.from_int(5), side="BUY")
-
-    assert ctx.engine._check_min_buy_notional(pm, order) is True
-
-
-def test_pm_sell_does_not_apply_buy_notional_minimum():
-    ctx = _Ctx()
-    pm = pm_instrument("match_X", "home")
-    order = _DuckOrder(pm.id, price=0.1, qty=Quantity.from_int(5), side="SELL")
-
-    assert ctx.engine._check_min_buy_notional(pm, order) is True
-
-
 def test_balance_oe_uses_total_not_free():
     ctx = _Ctx()
     oe = oe_instrument("match_X", "away", 2)
@@ -568,7 +541,7 @@ def test_check_order_override_dispatched_and_denies_on_real_submit_path():
     assert exec_engine.command_count == 0, "deny 后订单仍泄漏到 execution"
 
 
-def test_pm_buy_minimum_notional_denies_on_real_submit_path():
+def test_small_pm_buy_with_legacy_metadata_reaches_execution():
     ctx = _Ctx()
     pm = pm_instrument("match_X", "home")
     ctx.cache.add_instrument(pm)
@@ -603,8 +576,8 @@ def test_pm_buy_minimum_notional_denies_on_real_submit_path():
 
     ctx.engine._handle_submit_order(cmd)
 
-    assert denied
-    assert exec_engine.command_count == 0
+    assert not denied
+    assert exec_engine.command_count == 1
 
 
 def test_pm_share_minimum_denies_buy_and_sell_on_real_submit_path():

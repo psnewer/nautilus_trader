@@ -196,8 +196,6 @@ class ArbitrageLiveRiskEngine(LiveRiskEngine):
     def _check_order(self, instrument, order) -> bool:
         if not super()._check_order(instrument, order):  # NT: price/quantity/GTD
             return False
-        if not self._check_min_buy_notional(instrument, order):
-            return False
         if not self._check_probability_gate(instrument, order):
             return False
         # NOTE: venue liveness 门控暂时关闭(后面可能还会启用)。
@@ -208,29 +206,6 @@ class ArbitrageLiveRiskEngine(LiveRiskEngine):
         if not self._check_profit_gates(order):
             return False
         return True
-
-    def _check_min_buy_notional(self, instrument, order) -> bool:
-        """检查 instrument 声明的 BUY-only quote notional 下限。"""
-        if not order.has_price:
-            return True
-        side = getattr(order, "side", None)
-        if str(getattr(side, "name", side) or "").rsplit(".", 1)[-1].upper() != "BUY":
-            return True
-        info = getattr(instrument, "info", None) or {}
-        try:
-            minimum = float(info.get("min_buy_notional") or 0.0)
-        except (TypeError, ValueError):
-            minimum = 0.0
-        if minimum <= 0:
-            return True
-        notional = order.leaves_qty.as_double() * float(order.price)
-        if notional + 1e-9 >= minimum:
-            return True
-        self._deny_order(
-            order=order,
-            reason=f"BUY_NOTIONAL_LESS_THAN_MIN: min_buy_notional={minimum:.4f}, notional={notional:.4f}",
-        )
-        return False
 
     def _deny_order(self, order, reason: str) -> None:
         client_order_id = str(order.client_order_id)
