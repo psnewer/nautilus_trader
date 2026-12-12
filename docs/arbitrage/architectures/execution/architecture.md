@@ -97,9 +97,7 @@ OE/SE 的初始业务状态 waiter 都必须在首次导航/登录之前建立�
 - 批量撤单调 `cancel_orders(order_hashes)`。
 - 市场撤单调 `cancel_market_orders(OrderMarketCancelParams(...))`。
 - 下单仍走两步 `create_order/create_market_order` → `post_order/post_orders`,并使用 v2 `PostOrdersArgs`。
-- 下单签名统一使用固定 `tick_size=0.01`：factory 构造的 `PolymarketClobClient` 覆盖 SDK
-  `get_tick_size()`，不在 submit 关键路径查询 tick-size endpoint。该约束主动放弃 `0.001`
-  细粒度报价；策略当前最多使用两位小数价格。
+- 下单签名使用 NT Cache 中目标 instrument 的当前 `price_increment`。单笔限价、批量、市场单及 IOC 将资产 ID 和步长随本次构单传入 SDK 工作线程。覆盖的 `get_tick_size()` 只读取本次构单内存，步长缺失时使用 `0.01`，因此没有 `/tick-size` 请求。Cache 由行情侧的 `tick_size_change` 更新，后续签名读取新值。
 
 该约束由 `tests/arbitrage/execution/test_polymarket_client.py::test_polymarket_execution_uses_py_clob_client_v2_surface` 锁定;下一次 PM cancel-only live 验收必须先看到 `orderID` / `venue_order_id` 落 cache,再继续验证下一轮 cancel-only。
 
@@ -330,7 +328,7 @@ venue 服务端接口时，adapter 才做最后一次 venue-specific 转换：
   FAK 提交。SDK 将 BUY maker amount 向下量化到分，并按该限价派生 taker amount；BUY 再复用
   上述 `OrderUpdated` 通路把签名后的实际 base quantity 回写 NT。该转换不增加 HTTP 请求，
   不读取新盘口，也不把 IOC 变成无价格上限的 market order。具体由自有
-  `PolymarketClobClient.create_ioc_order` 使用固定 tick、已预热 version 和 adapter 已知的
+  `PolymarketClobClient.create_ioc_order` 使用本次构单的 tick、已预热 version 和 adapter 已知的
   neg-risk 直接调用 SDK builder，避免官方 `create_market_order` 在首单热路径执行 market-info
   缓存查询。若同时配置 `market=true` 与 IOC，
   IOC 的 FAK + 原限价语义优先；非 IOC 的 `market=true` 继续保持动态取价 FOK。

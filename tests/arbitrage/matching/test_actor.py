@@ -185,12 +185,23 @@ def _populate_match(cache, comp="EPL", home="Arsenal", away="Chelsea"):
 def _wire_validation_books(actor, cache, books: dict[str, float]):
     subscribed = []
     unsubscribed = []
-    actor.subscribe_data = lambda data_type, *a, **k: subscribed.append(
-        (data_type.metadata["venue"], data_type.metadata["market_id"]),
-    )
-    actor.unsubscribe_data = lambda data_type, *a, **k: unsubscribed.append(
-        (data_type.metadata["venue"], data_type.metadata["market_id"]),
-    )
+    subscribe_data = actor.subscribe_data
+    unsubscribe_data = actor.unsubscribe_data
+
+    def subscribe(data_type, *args, **kwargs):
+        if "market_id" in data_type.metadata:
+            subscribed.append((data_type.metadata["venue"], data_type.metadata["market_id"]))
+        else:
+            subscribe_data(data_type, *args, **kwargs)
+
+    def unsubscribe(data_type, *args, **kwargs):
+        if "market_id" in data_type.metadata:
+            unsubscribed.append((data_type.metadata["venue"], data_type.metadata["market_id"]))
+        else:
+            unsubscribe_data(data_type, *args, **kwargs)
+
+    actor.subscribe_data = subscribe
+    actor.unsubscribe_data = unsubscribe
     for iid, ask in books.items():
         _add_order_book(cache, InstrumentId.from_str(iid), ask)
     return subscribed, unsubscribed
@@ -260,7 +271,18 @@ def test_market_matching_config_defaults_do_not_implicit_pm_oe_match():
     assert len(registry) == 0
 
 
-def test_flashscore_mapping_refresh_writes_verified_first_serve_to_sports_store():
+@pytest.mark.parametrize(
+    "competition, pms_score, flashscore_score, expected_serve",
+    [
+        (None, "3-4", (3, 5), "away"),
+        ("ATP Next Gen Finals", "3-3(3-2)", (3, 3), ""),
+        ("ATP Next Gen Finals", "3-3(6-5)", (4, 3), ""),
+        ("ATP Next Gen Finals", "2-1", (2, 1), "home"),
+    ],
+)
+def test_flashscore_mapping_refresh_writes_verified_first_serve_to_sports_store(
+    competition, pms_score, flashscore_score, expected_serve,
+):
     from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_PHASE
     from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_SCORE
     from nautilus_trader.adapters.polymarket.sports import SportsGameStateStore
@@ -268,8 +290,12 @@ def test_flashscore_mapping_refresh_writes_verified_first_serve_to_sports_store(
     from src.arbitrage.common.sports_phase import PHASE_IN_PLAY
     from src.arbitrage.common.sports_phase import SportsPhaseStore
 
-    actor, _, cache, _, _ = _harness(anchor_venue="PMSPORTS")
+    actor, _, cache, registry, _ = _harness(anchor_venue="PMSPORTS")
     cache.add_instrument(_pmsports("Tennis", "Felix Gill", "Marcus Walters", game_id=777))
+    if competition is not None:
+        instrument = _oe(competition, "Felix Gill", "Marcus Walters", "home", 1)
+        cache.add_instrument(instrument)
+        registry.register("pair", [instrument.id], game_id=777)
     store = SportsGameStateStore(cache)
     store.put(
         SportsGameUpdate(
@@ -280,7 +306,7 @@ def test_flashscore_mapping_refresh_writes_verified_first_serve_to_sports_store(
             home_team="Felix Gill",
             away_team="Marcus Walters",
             status="InProgress",
-            score="3-4",
+            score=pms_score,
             period="S1",
             elapsed="",
             live=True,
@@ -290,7 +316,7 @@ def test_flashscore_mapping_refresh_writes_verified_first_serve_to_sports_store(
     )
     payload = (
         "SA÷2¬~AA÷n9P7Yw5K¬AB÷2¬AE÷Gill F.¬AF÷Walters M.¬"
-        "WC÷2¬BA÷3¬BB÷5¬~UL÷1793977682¬"
+        f"WC÷2¬BA÷{flashscore_score[0]}¬BB÷{flashscore_score[1]}¬~UL÷1793977682¬"
     )
 
     async def fetch():
@@ -304,7 +330,7 @@ def test_flashscore_mapping_refresh_writes_verified_first_serve_to_sports_store(
     asyncio.run(actor._refresh_flashscore_mapping())
 
     assert actor._flashscore_event_ids == {777: "n9P7Yw5K"}
-    assert store.get(777).first_serve == "away"
+    assert store.get(777).first_serve == expected_serve
     phase = SportsPhaseStore(cache).get(777)
     assert phase is not None
     assert phase.phase == PHASE_IN_PLAY
@@ -314,7 +340,7 @@ def test_flashscore_mapping_refresh_writes_verified_first_serve_to_sports_store(
         SPORTS_CHANNEL_SCORE,
     ]
     assert all(item["data"].live and not item["data"].ended for item in published)
-    assert all(item["data"].first_serve == "away" for item in published)
+    assert all(item["data"].first_serve == expected_serve for item in published)
 
 
 @pytest.mark.parametrize("has_pms_score", [False, True])
@@ -327,7 +353,7 @@ def test_flashscore_finished_event_evicts_pair_without_saved_event_id(has_pms_sc
     from src.arbitrage.common.sports_phase import PHASE_POST
     from src.arbitrage.common.sports_phase import SportsPhaseStore
 
-    actor, _, cache, registry, _ = _harness(
+    actor, _, cache, registry, msgbus = _harness(
         anchor_venue="PMSPORTS",
         tradable_venues=("POLYMARKET", "ORBITEXCH"),
     )
@@ -404,6 +430,27 @@ def test_flashscore_finished_event_evicts_pair_without_saved_event_id(has_pms_sc
     actor._fetch_flashscore_live = fetch_finished
     asyncio.run(actor._refresh_flashscore_mapping())
 
+    assert len(registry) > 0
+    assert 888 in actor._terminal_games
+    assert 888 in actor._sports_subscribed
+    assert actor._flashscore_event_ids == {888: "match"}
+
+    from src.arbitrage.matching.events import TOPIC_MATCH_OUTCOME
+
+    seen = []
+    msgbus.subscribe(topic=TOPIC_MATCH_OUTCOME, handler=lambda outcome: seen.append((outcome, len(registry))))
+
+    async def fetch_winner():
+        return (await fetch_finished()) + "AZ÷2¬"
+
+    actor._fetch_flashscore_live = fetch_winner
+    asyncio.run(actor._refresh_flashscore_mapping())
+    asyncio.run(actor._refresh_flashscore_mapping())
+    assert len(seen) == 1
+    outcome, pairs_at_publication = seen[0]
+    assert outcome.winner == "away"
+    assert pairs_at_publication > 0
+    assert outcome.scopes == (("ATP|Rafael Jodar|Felix Gill", "ATP", "Soccer"),)
     assert len(registry) == 0
     assert 888 in actor._ended_games
     assert actor._flashscore_event_ids == {}
@@ -416,11 +463,11 @@ def test_flashscore_finished_event_evicts_pair_without_saved_event_id(has_pms_sc
         for item in published
     ] == [
         SPORTS_CHANNEL_PHASE,
-        None,
         SPORTS_CHANNEL_SCORE,
+        None,
     ]
     assert published[0]["data"].ended is True
-    assert published[2]["data"].ended is True
+    assert published[1]["data"].ended is True
     if has_pms_score:
         assert published[0]["data"].score == "3-3"
         assert [update.score for update in sports_store.score_history(888)] == ["3-3"]
@@ -738,6 +785,17 @@ def test_probability_validation_failed_is_sticky_and_not_published():
     assert set(unsubscribed) == set(subscribed)
 
 
+def _publish_confirmed_outcome(actor, cache, game_id):
+    from types import SimpleNamespace
+
+    from src.arbitrage.common.sports_phase import PHASE_POST
+    from src.arbitrage.common.sports_phase import SportsPhaseStore
+
+    SportsPhaseStore(cache).advance(game_id, PHASE_POST, source="PMSPORTS", ts_event=1)
+    event = SimpleNamespace(winner="home", event_id="test-event")
+    actor._complete_game(game_id, event, anchor_scope=None)
+
+
 def test_probability_validation_ended_game_clears_state_and_subscription():
     """matching-prob.4:ended eviction 同时清 PairRegistry 与 _pair_validations。"""
     from nautilus_trader.adapters.polymarket.sports import SportsGameUpdate
@@ -764,12 +822,18 @@ def test_probability_validation_ended_game_clears_state_and_subscription():
 
     actor._maybe_match()
     assert actor._pair_validations
+    actor._ensure_sports_subscription(888)
 
     actor.on_data(SportsGameUpdate(
         ts_event=0, ts_init=0, game_id=888, league="x", home_team="", away_team="",
         status="", score="", period="", elapsed="", live=False, ended=True,
         finished_ts="2030-01-01T00:00:00Z",
     ))
+
+    assert 888 in actor._terminal_games
+    assert 888 in actor._sports_subscribed
+    assert 888 not in actor._ended_games
+    _publish_confirmed_outcome(actor, cache, 888)
 
     assert actor._pair_validations == {}
     assert actor._validation_pairs_by_market == {}
@@ -804,6 +868,11 @@ def test_pmsports_anchor_ended_evicts_aggregated_pair():
         status="", score="", period="", elapsed="", live=False, ended=True,
         finished_ts="2030-01-01T00:00:00Z",
     ))
+
+    assert 888 in actor._terminal_games
+    assert 888 in actor._sports_subscribed
+    assert 888 not in actor._ended_games
+    _publish_confirmed_outcome(actor, cache, 888)
     assert len(registry) == 0
     assert actor._emitted_pairs == set()
     assert 888 in actor._ended_games
@@ -897,6 +966,11 @@ def test_sports_ended_evicts_pair():
         status="", score="", period="", elapsed="", live=False, ended=True,
         finished_ts="2030-01-01T00:00:00Z",
     ))
+
+    assert 777 in actor._terminal_games
+    assert 777 in actor._sports_subscribed
+    assert 777 not in actor._ended_games
+    _publish_confirmed_outcome(actor, cache, 777)
     assert len(registry) == 0           # game ended → evicted
     assert actor._emitted_pairs == set()
     assert 777 in actor._ended_games
@@ -1137,9 +1211,8 @@ def _sports_update(game_id=888, *, ts=0, ended=False, live=False):
     )
 
 
-def test_per_game_subscription_drives_eviction_and_unsubscribe():
-    """matching-3.sports.2:per-game topic 发布经 NT 路由到达 → eviction 关联 pair,
-    并退订本场 sports(归零后 client 回收 Store 条目;client 侧行为见 PM adapter 用例)。"""
+def test_per_game_phase_subscription_keeps_pair_until_winner():
+    """matching-3.sports.2:收到终场后继续保留 pair 与订阅，等待胜方。"""
     from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_PHASE
     from nautilus_trader.adapters.polymarket.sports import sports_data_type
 
@@ -1156,9 +1229,10 @@ def test_per_game_subscription_drives_eviction_and_unsubscribe():
         msg=_sports_update(888, ts=2, ended=True),
     )
 
-    assert registry.get("L1.PM") is None
-    assert 888 in actor._ended_games
-    assert 888 not in actor._sports_subscribed      # eviction 已退订本场
+    assert registry.get("L1.PM") == "p1"
+    assert 888 in actor._terminal_games
+    assert 888 not in actor._ended_games
+    assert 888 in actor._sports_subscribed
 
 
 def test_unsubscribed_game_topic_does_not_reach_matching():

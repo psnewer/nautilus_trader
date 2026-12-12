@@ -165,6 +165,7 @@ class StrategyBindingConfig(ConfigStruct):
 
     scope: str
     strategy_id: str
+    decision: dict | None = None
 
 
 class StrategySectionConfig(ConfigStruct):

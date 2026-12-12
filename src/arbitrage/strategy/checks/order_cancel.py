@@ -16,7 +16,7 @@
   空/不可解析按 **0**。
 - `min_tp_set` / `min_sl_set`:仅对绑定 `position_id` 且 `intent=recovery` 的平仓单,当前盘低于
   对应止盈/止损有效阈值时撤(pair 运行时覆盖优先,否则配置值)。两者互斥。
-- `tie_break=true`:当前盘比分到 `6-6`(含括号抢七小分)或 PMS period 为 `TB<N>` 时撤。
+- `tie_break=true`:当前盘比分进入对应赛制的抢七(可含括号小分)或 PMS period 为 `TB<N>` 时撤。
 - `mean_rebate` 内配置 `min_rate` 或 `max_rate`。当前平均返水率严格小于 `max_rate`
   或严格大于 `min_rate` 时撤。
 
@@ -33,6 +33,7 @@ import re
 from src.arbitrage.common.opportunity import order_intent
 from src.arbitrage.common.opportunity import order_origin
 from src.arbitrage.common.opportunity import order_score
+from src.arbitrage.common.tennis_score import tennis_tiebreak_at
 from src.arbitrage.common.venues import probability_from_price
 from src.arbitrage.strategy.actions.score_selection import _SCORE_PART
 from src.arbitrage.strategy.actions.score_selection import _pair_roles
@@ -179,6 +180,7 @@ class OrderCancelCheck(Check):
                                 server_role = server_role_at_score(
                                     first_serve,
                                     order_score(order),
+                                    set_games=ctx.set_games,
                                 )
                                 target_role = _side_role(
                                     ctx,
@@ -389,7 +391,10 @@ def _tie_break_in_progress(ctx: EvalContext) -> bool:
     if not matches or any(match is None for match in matches):
         return False
     current = matches[-1]
-    return current is not None and int(current.group(1)) == int(current.group(2)) == 6
+    return (
+        current is not None
+        and int(current.group(1)) == int(current.group(2)) == tennis_tiebreak_at(ctx.set_games)
+    )
 
 
 def _total_games(score: str) -> int | None:

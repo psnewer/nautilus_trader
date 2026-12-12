@@ -37,6 +37,7 @@ from nautilus_trader.adapters.polymarket.config import PolymarketDataClientConfi
 from nautilus_trader.adapters.polymarket.config import PolymarketExecClientConfig
 from nautilus_trader.adapters.polymarket.data import PolymarketDataClient
 from nautilus_trader.adapters.polymarket.execution import PolymarketExecutionClient
+from nautilus_trader.adapters.polymarket.execution import polymarket_signing_tick
 from nautilus_trader.adapters.polymarket.http.transport import configure_clob_http_transport
 from nautilus_trader.adapters.polymarket.providers import PolymarketInstrumentProvider
 from nautilus_trader.adapters.polymarket.providers import PolymarketInstrumentProviderConfig
@@ -48,14 +49,14 @@ from nautilus_trader.live.factories import LiveExecClientFactory
 
 
 POLYGON_CHAIN_ID = 137
-POLYMARKET_ORDER_TICK_SIZE: TickSize = "0.01"
+POLYMARKET_DEFAULT_ORDER_TICK_SIZE: TickSize = "0.01"
 
 
 class PolymarketClobClient(ClobClient):
-    """固定下单价格步长，并支持启动阶段预热 SDK version 缓存。"""
+    """从构单上下文读取价格步长，并支持启动阶段预热 SDK version 缓存。"""
 
     def get_tick_size(self, token_id: str) -> TickSize:
-        return POLYMARKET_ORDER_TICK_SIZE
+        return polymarket_signing_tick(token_id) or POLYMARKET_DEFAULT_ORDER_TICK_SIZE
 
     def prewarm_version(self) -> int:
         """提前填充 SDK 构单路径使用的私有 version 缓存。"""
@@ -65,10 +66,11 @@ class PolymarketClobClient(ClobClient):
         """按官方 market-order 金额规则构造 IOC，且不在下单热路径查询 market info。"""
         self.assert_level_1_auth()
         price = order_args.price
-        if not price_valid(price, POLYMARKET_ORDER_TICK_SIZE):
-            tick_size = float(POLYMARKET_ORDER_TICK_SIZE)
+        tick_size = self.get_tick_size(order_args.position_id or order_args.token_id)
+        if not price_valid(price, tick_size):
+            minimum = float(tick_size)
             raise PolyException(
-                f"invalid price ({price}), min: {tick_size} - max: {1 - tick_size}",
+                f"invalid price ({price}), min: {minimum} - max: {1 - minimum}",
             )
 
         if (
@@ -84,7 +86,7 @@ class PolymarketClobClient(ClobClient):
             return super().create_market_order(
                 order_args,
                 options=PartialCreateOrderOptions(
-                    tick_size=POLYMARKET_ORDER_TICK_SIZE,
+                    tick_size=tick_size,
                     neg_risk=neg_risk,
                 ),
             )
@@ -92,7 +94,7 @@ class PolymarketClobClient(ClobClient):
         return self.builder.build_market_order(
             order_args,
             CreateOrderOptions(
-                tick_size=POLYMARKET_ORDER_TICK_SIZE,
+                tick_size=tick_size,
                 neg_risk=neg_risk,
             ),
             version=version,

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from nautilus_trader.model.identifiers import InstrumentId
 from src.arbitrage.strategy.checks.order_cancel import OrderCancelCheck
 from src.arbitrage.strategy.checks.select_orders import CANCEL_CANDIDATES
 from src.arbitrage.strategy.checks.select_orders import SelectOrdersCheck
@@ -82,6 +83,19 @@ def _ctx(
     )
     ctx.cache.position_id = lambda order_id: None
     return ctx
+
+
+@pytest.mark.parametrize("competition, cancels", [("Cup Next Gen 2026", True), ("ATP", False)])
+def test_tiebreak_cancel_recognizes_short_format_from_oe(competition, cancels):
+    ctx = _ctx(orders=[_order("selected")], score="4-3(8-6), 3-3(2-1)", period="S2")
+    oe = InstrumentId.from_str("O.ORBITEXCH")
+    ctx.cache._instruments[str(oe)] = SimpleNamespace(competition_name=competition)
+    ctx.pair_registry.register(ctx.pair_id, ["Y.POLYMARKET", "N.POLYMARKET", str(oe)], game_id=42)
+    ctx.scratch[CANCEL_CANDIDATES] = ["selected"]
+
+    assert OrderCancelCheck(tie_break=True).eval(ctx) is cancels
+    if cancels:
+        assert ctx.scratch["cancel_pair_orders"]["client_order_ids"] == ["selected"]
 
 
 def _bind_position(ctx, order, *, opening_score, opening_origin="in_game"):

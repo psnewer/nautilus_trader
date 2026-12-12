@@ -122,7 +122,7 @@ class MatchedPair(Data):
 ### 3.3 `MarketMatchingActor`(`src/arbitrage/matching/actor.py`)
 
 **#59(slice A)**:发现已迁 DataClient 原生(refresher 退役),matching **不再被 `InstrumentsRefreshed` 触发**,改 NT clock 自重排周期 timer 读 cache。
-**#60**:eviction 改由 **PM Sports `SportsGameUpdate` 的 `ended` 事件**驱动(替 #59 的 expiration 扫描;见 §4.4),并订阅之。
+**#523 更新**。终场帧触发等待胜方，完整结果后才清理。原始 ended 即清理的时序已由 §4.5.1 取代。
 
 ```python
 class MarketMatchingActor(Actor):
@@ -133,7 +133,7 @@ class MarketMatchingActor(Actor):
     def on_stop(self):  self._cancel_alert()
     def on_data(self, data):                                   # #60 + 概率校验
         if isinstance(data, SportsGameUpdate) and data.ended:
-            self._evict_game(data.game_id)                     # gameId→pair_id → unregister + _ended_games + 清 validation
+            self._terminal_games.add(data.game_id)            # 保留映射及订阅，等待胜方
         elif isinstance(data, MarketOrderBookDeltas):
             self._try_validate_pairs_by_market(data.venue, data.market_id)
     def _on_alert(self, event):
@@ -174,7 +174,7 @@ pair 发布门槛,不进入 RiskEngine。
 
 | 类 | 接收 | 发布 |
 |---|---|---|
-| `MarketMatchingActor` | `data.MarketOrderBookDeltas*`(概率校验临时订阅),`data.SportsGameUpdate*`(ended eviction) | `data:MatchedPair`(匹配且概率校验通过) |
+| `MarketMatchingActor` | `data.MarketOrderBookDeltas*`(概率校验临时订阅),每场 phase topic（终场状态） | `MatchedPair`、`MatchOutcome`、`PairEvicted` |
 | consumers | strategy 订 `data.MatchedPair*`(NT 带尾 `*` 通配,#58);risk/portfolio/session pull `PairRegistry` | — |
 
 ---
@@ -257,7 +257,7 @@ PENDING 仍执行同一页面准备；这是失败恢复，不把稳定存在的
 4. 若该 best sum `>= probability_validation_min_best_sum`(默认 `0.95`),置 `PASSED`;否则置
    `FAILED` 并不再发布。2-way 的 validation group 只有自身,可立即 register+publish。
 
-ended eviction 会清理对应 `pair_id` 的 validation 状态和临时 OBD 订阅,避免结束赛事的
+确认终场和胜方后的 eviction 会清理对应 `pair_id` 的 validation 状态和临时 OBD 订阅,避免结束赛事的
 failed/pending 记录阻塞未来生命周期。
 
 DataEngine 在发布 binary market OBD 前已将同一 source 帧的全部 instrument 写入 Cache，
@@ -325,31 +325,15 @@ event 级名称匹配成功后、进入概率校验(§4.2.1)前,按 market 拆 p
 **latch**:anchor cache 非空,且某个 tradable venue cache 非空时,只匹配该 tradable venue。cache 永远保留 last-good(`add_instrument` upsert,失败发现不清零)+ matching 增量 register → 冷启动 anchor 未加载时不出半成品;单个 tradable venue 未加载不阻塞其它 tradable venue。"多 venue 一失败不挡其他"自然成立。PMSPORTS 聚合路径允许先发布当前已匹配到的 tradable venues;下一轮 discovery/cache 补齐后同 pair_id register 覆盖为更完整集合。
 > Q5 的 2×interval 新鲜度 gate(及 `_last_refresh_ns`)**退役**:DataClient 拥有发现后,"新鲜度"不再是 matching 的关注点;cache 非空即可配(理由见 refactor.md #58/#59)。
 
-**比赛结束与清理（#60/#507/#508/#521）**。Matching 订阅每场比赛的 phase 通道，收到 `SportsGameUpdate.ended=true` 后由 `_evict_game` 清理 PairRegistry 和活跃集。结束通知来自 PMS Sports WS 或通过 §4.5 校验的 Flashscore 终场记录，通道路由见 data §3.4.5。
-```
-# matching 订 data.SportsGameUpdate*;ended 事件:
-def on_data(d): if isinstance(d, SportsGameUpdate) and d.ended: self._evict_game(d.game_id)
-def _evict_game(gid):
-    self._ended_games.add(gid)
-    pids = self._game_to_pair.pop(gid, set())
-    for pid in pids:
-        registry.unregister_pair(pid); _emitted_pairs.discard(pid); _clear_pair_validation(pid)
-        publish PairEvicted(pair_id=pid, reason=f"game {gid} ended")
-# _emit_pair 填 game_to_pair[anchor 腿 info["game_id"]].add(pair_id);_maybe_match 排除 game_id ∈ _ended_games 的 anchor 腿
-```
-- **映射键 `game_id`**:`arb_provider` / 后续 PMSPORTS provider 发现时抽 `event["gameId"]` 入 `info["game_id"]`(== sports WS gameId,§5.9 实采证实)。
-- **P11 归属 = matching**(MarketMatchingActor 是 PairRegistry 唯一写者 + game→pair 索引宿主;`SportsGameUpdate` 生产者是 sports DataClient,单一归属挂 data 主方)—— 不耦合 execution。expiration 静态属性**不再用于 eviction**。
-- **pair 清理事件(#432)**:`PairRegistry` 真正移除已注册 pair 后，Matching
-  同步发布 `PairEvicted(pair_id, reason)`。Matching 是 pair 生命周期的契约定义者，
-  Execution 等下游只消费该事件释放 pair 级资源；PENDING 从未注册/从未发布
-  `MatchedPair`，因此清理时不发 `PairEvicted`。概率校验 FAIL 连坐移除已注册兄弟时也发同一事件。
+**比赛结束与清理（#523）**。Matching 订阅每场的 phase。确认终场即停止重匹配并保留已注册 pair 及订阅，取得胜方后按 §4.5.1 发布结果和清理。
+
 
 > **#250/#252 接线(已落地)**:matching 的 sports 订阅随 **candidate 产生**逐场发起
 > (`_maybe_match` emit 点 `_ensure_sports_subscription(gid)`,幂等,gid ∈ `_ended_games` 跳过;
 > **不再**对 anchor 宇宙全量订阅 —— gamma closed=false 延迟会造出永收不到帧的死订阅,#252)。
 > 每 tick 末 `_reconcile_sports_subscriptions`:已订阅 − 本 tick candidate 的差集,有 PASSED
-> pair 的不动(eviction 仍纯 ended 驱动,D4),PENDING 清校验态+释放订阅,FAILED 保留 sticky
-> 标记仅释放订阅。`_evict_game`(ended)退订本场;与 strategy 侧退订汇合归零后由 client 回收
+> pair 或正在等待胜方的比赛保持订阅。其它 PENDING 清校验态并释放订阅，FAILED 保留 sticky
+> 标记仅释放订阅。`_evict_game` 退订已确认结果的场次;与 strategy 侧退订汇合归零后由 client 回收
 > Store 条目。旧裸 `data.SportsGameUpdate*` 订阅与 lifecycle/strategy 通道已废除。生产、订阅
 > 模型与归零回收契约见 data §3.4.1;本文只拥有 eviction 行为。
 
@@ -399,13 +383,15 @@ Flashscore live record 的 `WC` 是当前局发球方（`1=home`、`2=away`）�
 提交这份补充证据。当前盘为 `6-6` 时处于抢七，`WC` 是当前分发球方而非整局发球方，故本轮不推断、
 不写入；抢七结束后的 `7-6` 仍作为一局参与奇偶反推。比分相差一局校验、字段存储和后续继承由 data §3.4.4 的
 `SportsGameStateStore` 定义。HTTP、payload 或映射失败均 fail-soft 告警，留待下一 tick 重试。
+已匹配到 OE 短盘赛事时，Matching 按 common §3.4 识别 `3-3` 抢七和仅收到终局盘分的盘间快照，并跳过
+这两类快照的首局发球方反推。已有的首局发球方仍由 Store 继承，映射和阶段通知继续处理。
 对每个可推断的赛事，每轮同时记录原始 `WC`、Flashscore 盘分、PMS 当前盘分、
 本轮反推值、Store 已保存值与校验结果；Store 已有 `first_serve` 时本轮只观测、不覆盖。
 AB=2 的有效 `first_serve` 写入先于本轮阶段通知，使 Strategy 被 score 通道唤醒时已可读取最新附件。
 
-#### 4.5.1 比赛结果通知（设计草案，2026-12-11，待确认）
+#### 4.5.1 比赛结果通知（2026-12-12，已实现）
 
-Matching 在清理 pair 前保存结果路由所需的 `game_id`、各 pair 的 scope 信息，以及已匹配的赛事标识。归一化结果包含 `game_id`、`winner=home|away`、来源、观察时间和用于绑定匹配的 `pair_id/competition/sport` 快照。策略消费事件中的 scope 快照，清理后仍可定位绑定。
+Matching 在清理 pair 前保存结果路由所需的 `game_id`、各 pair 的 scope 信息，以及已匹配的赛事标识。`arbitrage.match_outcome` 上的 `MatchOutcome` 包含 `game_id`、`winner=home|away`、来源、观察时间和用于绑定匹配的 `pair_id/competition/sport` 快照。策略消费事件中的 scope 快照，清理后仍可定位绑定。
 
 结果的发布条件是已确认终场且胜方明确。Flashscore 使用 §4.5 已校验的终场细分状态，结合有效的 `AZ=1/2` 与已同向映射的 `AE/AF` 得到胜方。PMS 的 `ended=true` 提供终场证据，残缺比分和退赛时的领先比分均跳过胜方推断。比赛结果描述赛事胜方，PM 最终市场兑付保留在结算路径中。
 
@@ -413,7 +399,7 @@ Matching 在清理 pair 前保存结果路由所需的 `game_id`、各 pair 的 
 
 两项证据齐全后，Matching 按 `game_id` 确认一次结果，经独立 topic 同步发布。比赛结果回调返回后，Matching 再执行既有 eviction。发布和清理由同一完成路径串行保证。重复终场、重复快照和同场多个市场合并为一个结果，来源冲突留日志。长期缺失胜方或取消赛事的处置作为单独规则待定。
 
-消费者与绑定状态见 [Strategy §3.3.1](../strategy/architecture.md#331-动态策略绑定设计草案2026-12-11待确认)。
+消费者与绑定状态见 [Strategy §3.3.1](../strategy/architecture.md#331-动态策略绑定2026-12-12已实现)。
 
 ---
 

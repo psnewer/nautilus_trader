@@ -23,6 +23,12 @@ class FlashscoreEvent:
     first_serve: str | None
     raw: dict[str, str]
 
+    @property
+    def winner(self) -> str | None:
+        if self.status != "3":
+            return None
+        return {"1": "home", "2": "away"}.get(self.raw.get("AZ"))
+
 
 def parse_flashscore_feed(payload: str) -> list[FlashscoreEvent]:
     """解析 Flashscore 当日网球 feed;只返回进行中或已结束的赛事。"""

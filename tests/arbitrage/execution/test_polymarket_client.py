@@ -22,6 +22,7 @@ from py_clob_client_v2.clob_types import OrderType as PolyOrderType
 from py_clob_client_v2.clob_types import PostOrdersV2Args
 from py_clob_client_v2.config import get_contract_config
 from py_clob_client_v2.exceptions import PolyApiException
+from py_clob_client_v2.exceptions import PolyException
 from py_clob_client_v2.order_builder.builder import ROUNDING_CONFIG
 from py_clob_client_v2.order_builder.builder import OrderBuilder as PolyOrderBuilder
 from py_clob_client_v2.order_utils import ExchangeOrderBuilderV2
@@ -44,6 +45,7 @@ from nautilus_trader.adapters.polymarket.common.gamma_markets import (
 from nautilus_trader.adapters.polymarket.contract import TxResult
 from nautilus_trader.adapters.polymarket.execution import PolymarketExecutionClient
 from nautilus_trader.adapters.polymarket.execution import polymarket_signed_order_id
+from nautilus_trader.adapters.polymarket.execution import sign_polymarket_order
 from nautilus_trader.adapters.polymarket.factories import PolymarketClobClient
 from nautilus_trader.adapters.polymarket.factories import get_polymarket_http_client
 from nautilus_trader.adapters.polymarket.http import transport as pm_transport
@@ -67,6 +69,7 @@ from nautilus_trader.model.identifiers import StrategyId
 from nautilus_trader.model.identifiers import TradeId
 from nautilus_trader.model.identifiers import TraderId
 from nautilus_trader.model.identifiers import VenueOrderId
+from nautilus_trader.model.objects import Price
 from nautilus_trader.test_kit.stubs.component import TestComponentStubs
 from nautilus_trader.test_kit.stubs.events import TestEventStubs
 from src.arbitrage.common.opportunity import OpportunityMeta
@@ -293,7 +296,7 @@ async def _noop_async():
     return None
 
 
-def test_pm_clob_client_uses_fixed_tick_size_without_sdk_lookup(monkeypatch):
+def test_pm_clob_client_defaults_to_cent_without_sdk_lookup(monkeypatch):
     client = object.__new__(PolymarketClobClient)
     monkeypatch.setattr(
         ClobClient,
@@ -329,12 +332,11 @@ def test_pm_clob_client_builds_ioc_without_market_info_lookup():
         )
         return signed_order
 
-    client = SimpleNamespace(
-        assert_level_1_auth=lambda: None,
-        builder_config=None,
-        builder=SimpleNamespace(build_market_order=build_market_order),
-        prewarm_version=lambda: 2,
-    )
+    client = object.__new__(PolymarketClobClient)
+    client.assert_level_1_auth = lambda: None
+    client.builder_config = None
+    client.builder = SimpleNamespace(build_market_order=build_market_order)
+    client.prewarm_version = lambda: 2
     args = MarketOrderArgs(
         token_id="token-id",
         amount=3.737,
@@ -343,7 +345,7 @@ def test_pm_clob_client_builds_ioc_without_market_info_lookup():
         order_type=PolyOrderType.FAK,
     )
 
-    result = PolymarketClobClient.create_ioc_order(client, args, neg_risk=True)
+    result = client.create_ioc_order(args, neg_risk=True)
 
     assert result is signed_order
     assert captured["args"] is args
@@ -351,6 +353,18 @@ def test_pm_clob_client_builds_ioc_without_market_info_lookup():
     assert captured["options"].neg_risk is True
     assert captured["version"] == 2
     assert captured["fee_rate_bps"] is None
+
+    args.price = 0.001
+    result = _run(sign_polymarket_order(
+        client.create_ioc_order,
+        args,
+        SimpleNamespace(price_increment=Price.from_str("0.001")),
+        neg_risk=True,
+    ))
+    assert result is signed_order
+    assert captured["options"].tick_size == "0.001"
+    assert captured["args"].price == 0.001
+    assert client.get_tick_size(args.token_id) == "0.01"
 
 
 def test_arb_pm_client_disables_unowned_initial_user_subscriptions():
@@ -789,6 +803,20 @@ def test_pm_limit_order_signs_and_indexes_correct_market_domain(monkeypatch, ver
         encode_typed_data(full_message=typed_data), signature=signed_order.signature,
     ) == clob.signer.address()
     assert indexed == [VenueOrderId(builder.build_order_hash(typed_data))]
+
+    order.side = OrderSide.SELL
+    order.price = 0.001
+    with pytest.raises(PolyException, match=r"min: 0\.01"):
+        _run(PolymarketExecutionClient._submit_limit_order(fake, SimpleNamespace(order=order), instrument))
+    assert len(posted) == 1
+
+    instrument.price_increment = Price.from_str("0.001")
+    _run(PolymarketExecutionClient._submit_limit_order(fake, SimpleNamespace(order=order), instrument))
+    signed_sell = posted[-1]
+    assert len(posted) == 2
+    assert signed_sell.tokenId == asset_id
+    assert int(signed_sell.makerAmount) == 5_050_000
+    assert int(signed_sell.takerAmount) == 5_050
 
 
 @pytest.mark.parametrize("position_ids", [None, ["84"], ["invalid", "85"]])

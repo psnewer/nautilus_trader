@@ -222,10 +222,13 @@ def build_strategy_registry(strategy_section) -> StrategyRegistry:
     # 1. JSON spec → Strategy 实例(metadata 含 id;scope 在 binding 时确定)
     strategies = strategy_section.strategies if hasattr(strategy_section, "strategies") else {}
     bindings = strategy_section.bindings if hasattr(strategy_section, "bindings") else []
+    seen = set()
+    pending_decisions = []
 
     for binding in bindings:
         scope = binding.scope if hasattr(binding, "scope") else binding["scope"]
         sid = binding.strategy_id if hasattr(binding, "strategy_id") else binding["strategy_id"]
+        decision = binding.get("decision") if isinstance(binding, dict) else getattr(binding, "decision", None)
 
         if sid not in strategies:
             raise StrategyConfigError(
@@ -233,12 +236,19 @@ def build_strategy_registry(strategy_section) -> StrategyRegistry:
                 f"(available: {sorted(strategies.keys())})",
             )
 
-        strategy = strategy_from_json(sid, strategies[sid], scope_key=scope)
         kind, _, name = scope.partition(":")
         if not name:
             raise StrategyConfigError(f"binding scope must be '<kind>:<name>', got '{scope}'")
+        if kind == "pair_id":
+            kind = "pair"
+        canonical_scope = f"{kind}:{name}"
+        if canonical_scope in seen:
+            raise StrategyConfigError(f"duplicate binding scope: '{canonical_scope}'")
+        seen.add(canonical_scope)
 
-        if kind in ("pair", "pair_id"):
+        strategy = strategy_from_json(sid, strategies[sid], scope_key=scope)
+        registry.add_definition(strategy)
+        if kind == "pair":
             registry.register_pair(name, strategy)
         elif kind == "competition":
             registry.register_competition(name, strategy)
@@ -248,5 +258,18 @@ def build_strategy_registry(strategy_section) -> StrategyRegistry:
             raise StrategyConfigError(
                 f"binding scope kind must be pair/competition/sport, got '{kind}'",
             )
+        if decision is not None:
+            pending_decisions.append((canonical_scope, sid, decision))
+
+    if pending_decisions:
+        loaded = registry.definitions()
+        for sid, spec in strategies.items():
+            if sid not in loaded:
+                registry.add_definition(strategy_from_json(sid, spec, scope_key=""))
+        for scope, sid, decision in pending_decisions:
+            try:
+                registry.configure_decision(scope, sid, decision)
+            except (TypeError, ValueError, KeyError) as exc:
+                raise StrategyConfigError(f"binding '{scope}': {exc}") from exc
 
     return registry

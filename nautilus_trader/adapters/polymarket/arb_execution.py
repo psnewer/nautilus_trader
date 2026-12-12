@@ -30,6 +30,7 @@ from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_con
 from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_instrument_id
 from nautilus_trader.adapters.polymarket.execution import PolymarketExecutionClient
 from nautilus_trader.adapters.polymarket.execution import polymarket_order_asset
+from nautilus_trader.adapters.polymarket.execution import sign_polymarket_order
 from nautilus_trader.adapters.polymarket.settlement import PolymarketSettlement
 from nautilus_trader.adapters.polymarket.settlement import SettlementPosition
 from nautilus_trader.adapters.polymarket.settlement import SettlementResult
@@ -350,16 +351,18 @@ class ArbPolymarketExecutionClient(ArbExecutionSessionMixin, PolymarketExecution
         )
         neg_risk = self._get_neg_risk_for_instrument(instrument)
         if is_ioc:
-            signed_order = await asyncio.to_thread(
+            signed_order = await sign_polymarket_order(
                 self._http_client.create_ioc_order,
                 order_args,
+                instrument,
                 neg_risk=neg_risk,
             )
         else:
             options = PartialCreateOrderOptions(neg_risk=neg_risk)
-            signed_order = await asyncio.to_thread(
+            signed_order = await sign_polymarket_order(
                 self._http_client.create_market_order,
                 order_args,
+                instrument,
                 options=options,
             )
 

@@ -5,7 +5,6 @@
 
 import json
 import warnings
-from pathlib import Path
 
 import pytest
 
@@ -115,9 +114,14 @@ def test_full_json_parses(cfg_path):
     assert cfg.strategy.strategies["tennis_prematch"].arbitrage_tree is not None
 
 
-def test_example_config_omits_data_sources_but_gets_defaults():
-    """示例配置不重复写 PMSPORTS sports;schema 默认启用 data source 并继承 PM sports。"""
-    cfg = load_arb_config(Path(__file__).parents[3] / "arb_config.example.json")
+def test_omitted_data_sources_get_defaults_with_pm_sports(cfg_path):
+    """省略 data_sources 时启用默认 PMSPORTS，并保留 PM 赛事配置。"""
+    cfg_path.write_text(json.dumps({
+        "discovery": {
+            "polymarket": {"sports": [{"sport": "Tennis", "competitions": ["wimbledon"]}]},
+        },
+    }))
+    cfg = load_arb_config(cfg_path)
 
     assert cfg.data_sources.sports_status.enabled is True
     assert cfg.data_sources.sports_status.provider == "polymarket_sports"

@@ -598,8 +598,9 @@ def to_strategy_registry(cfg: ArbConfig) -> StrategyRegistry:
     """从 cfg.strategy.strategies + cfg.strategy.bindings 装配 StrategyRegistry。"""
 ```
 
-`cfg.strategy.enabled=false` 时返回空 registry;这保留 `StrategyEvaluator` 的 OBD 订阅桥,
-但禁用策略树评估与 Action。
+`cfg.strategy.enabled=false` 时返回空 Registry，公共行情由 `StrategyRouter` 维护。
+
+Binding 可填 `decision: {"type": "...", "params": {...}}`。装载器校验 scope 别名归一后是否重复、函数是否注册、参数及策略引用。函数注册和状态契约见 [Strategy §3.3.1](../strategy/architecture.md#331-动态策略绑定2026-12-12已实现)。
 
 **错误路径**:Check/Action `type` 不在 registry → `ConfigError(unknown check type: ...)`;Check/Action
 `params` 传入目标构造器不支持的字段 → `ConfigError(invalid params for ...)`;binding 引用未知 strategy_id → `ConfigError`。

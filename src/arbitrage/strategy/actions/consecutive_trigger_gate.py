@@ -84,7 +84,7 @@ def _observation(ctx: EvalContext) -> TriggerObservation | None:
         return None
     score_raw = _score(ctx)
     parsed_score = score_key(score_raw)
-    if parsed_score is None or tie_break_in_progress(parsed_score):
+    if parsed_score is None or tie_break_in_progress(parsed_score, ctx.set_games):
         return None
     outcome = next(iter(outcomes))
     return TriggerObservation(

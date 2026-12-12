@@ -5,6 +5,9 @@ from __future__ import annotations
 import logging
 import re
 
+from src.arbitrage.common.tennis_score import STANDARD_SET_GAMES
+from src.arbitrage.common.tennis_score import tennis_set_complete
+from src.arbitrage.common.tennis_score import tennis_tiebreak_at
 from src.arbitrage.strategy.checks.quote_legs import instrument_info
 from src.arbitrage.strategy.condition import Action
 from src.arbitrage.strategy.condition import EvalContext
@@ -126,6 +129,7 @@ def _standings(ctx: EvalContext, *, tie_break: bool) -> dict[str, str]:
     comparison = _compare_score(
         getattr(state, "score", "") if state is not None else "",
         tie_break=tie_break,
+        set_games=ctx.set_games,
     )
     if comparison is None:
         return {}
@@ -136,7 +140,12 @@ def _standings(ctx: EvalContext, *, tie_break: bool) -> dict[str, str]:
     return {"home": "draw", "away": "draw"}
 
 
-def _compare_score(score: str, *, tie_break: bool = True) -> int | None:
+def _compare_score(
+    score: str,
+    *,
+    tie_break: bool = True,
+    set_games: int = STANDARD_SET_GAMES,
+) -> int | None:
     """返回主方相对客方的比赛级领先关系：1 / 0 / -1。"""
     parts = [part.strip() for part in str(score or "").split(",") if part.strip()]
     parsed = []
@@ -149,11 +158,11 @@ def _compare_score(score: str, *, tie_break: bool = True) -> int | None:
     if not parsed:
         return None
 
-    # false 保持既有语义：进入抢七后不使用小分，也不把 6-6 降级成普通平分。
-    if parsed[-1][0] == parsed[-1][1] == 6 and not tie_break:
+    if not tie_break and parsed[-1][0] == parsed[-1][1] == tennis_tiebreak_at(set_games):
         return None
 
-    completed = parsed if len(parsed) > 1 and _unit_is_complete(parsed[-1]) else parsed[:-1]
+    left, right, _, _ = parsed[-1]
+    completed = parsed if len(parsed) > 1 and tennis_set_complete(left, right, set_games) else parsed[:-1]
     home_units = sum(left > right for left, right, _, _ in completed)
     away_units = sum(left < right for left, right, _, _ in completed)
     if home_units != away_units:
@@ -162,7 +171,6 @@ def _compare_score(score: str, *, tie_break: bool = True) -> int | None:
     if len(completed) == len(parsed):
         return 0
 
-    left, right, _, _ = parsed[-1]
     if left != right:
         return 1 if left > right else -1
     return 0
@@ -227,10 +235,3 @@ def _parse_standings(value: str | None) -> frozenset[str] | None:
 
 def _optional_int(value: str | None) -> int | None:
     return int(value) if value is not None else None
-
-
-def _unit_is_complete(unit: tuple[int, int, int | None, int | None]) -> bool:
-    """识别网球已结束盘，避免新盘 0-0 到达前把刚结束的一盘误当当前局分。"""
-    left, right, _, _ = unit
-    high, low = max(left, right), min(left, right)
-    return (high >= 6 and high - low >= 2) or (high == 7 and low in {5, 6})

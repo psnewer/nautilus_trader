@@ -10,9 +10,14 @@ scope 优先级:**具体比赛(pair_id)> competition > sport**。
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import field
+from types import MappingProxyType
 
+from src.arbitrage.matching.events import MatchOutcome
 from src.arbitrage.strategy.condition import Condition
 
 
@@ -27,6 +32,31 @@ class Strategy:
     metadata: dict = field(default_factory=dict)    # 可选:策略名、描述、参数
 
 
+@dataclass(frozen=True, slots=True)
+class BindingDecision:
+    """初始化并校验配置，随后按场更新该绑定的选择和数据。"""
+
+    initialize: Callable[[dict, frozenset[str]], dict]
+    decide: Callable[[MatchOutcome, str, dict, dict], tuple[str, dict]]
+
+
+_DECISIONS: dict[str, BindingDecision] = {}
+
+
+def register_binding_decision(name: str, decision: BindingDecision) -> None:
+    if not name or name in _DECISIONS:
+        raise ValueError(f"invalid or duplicate binding decision: {name!r}")
+    _DECISIONS[name] = decision
+
+
+@dataclass(slots=True)
+class _DecisionState:
+    function: BindingDecision
+    params: dict
+    strategy_id: str
+    data: dict
+
+
 class StrategyRegistry:
     """三层 scope 索引:pair_id / competition / sport。**挂载存在锁定不降级**(Q21-a)。"""
 
@@ -34,6 +64,9 @@ class StrategyRegistry:
         self._by_pair: dict[str, Strategy] = {}
         self._by_competition: dict[str, Strategy] = {}
         self._by_sport: dict[str, Strategy] = {}
+        self._catalog: dict[str, Strategy] = {}
+        self._decisions: dict[str, _DecisionState] = {}
+        self._selection_snapshot: Mapping[str, str] = MappingProxyType({})
 
     # ── 挂载 ────────────────────────────────────────────────────────
     def register_pair(self, pair_id: str, strategy: Strategy) -> None:
@@ -47,12 +80,101 @@ class StrategyRegistry:
 
     def unregister_pair(self, pair_id: str) -> None:
         self._by_pair.pop(pair_id, None)
+        self._unregister_decision(f"pair:{pair_id}")
 
     def unregister_competition(self, competition: str) -> None:
         self._by_competition.pop(competition, None)
+        self._unregister_decision(f"competition:{competition}")
 
     def unregister_sport(self, sport: str) -> None:
         self._by_sport.pop(sport, None)
+        self._unregister_decision(f"sport:{sport}")
+
+    def _unregister_decision(self, scope: str) -> None:
+        if self._decisions.pop(scope, None) is not None:
+            self._refresh_selection_snapshot()
+
+    def definitions(self) -> dict[str, Strategy]:
+        """返回启动器要装配的策略定义。"""
+        return self._catalog.copy()
+
+    def add_definition(self, strategy: Strategy) -> None:
+        self._catalog[strategy.metadata["id"]] = strategy
+
+    def configure_decision(self, scope: str, initial_strategy_id: str, spec: dict) -> None:
+        if not isinstance(spec, dict) or set(spec) - {"type", "params"}:
+            raise ValueError("decision must contain type and optional params")
+        name = spec.get("type")
+        params = spec.get("params", {})
+        if not isinstance(name, str) or name not in _DECISIONS:
+            raise ValueError(f"unknown binding decision: {name!r}")
+        if not isinstance(params, dict):
+            raise ValueError("decision params must be a dictionary")
+        function = _DECISIONS[name]
+        data = function.initialize(deepcopy(params), frozenset(self._catalog))
+        if not isinstance(data, dict):
+            raise ValueError("decision initializer must return a dictionary")
+        previous = self._decisions.get(scope)
+        self._decisions[scope] = _DecisionState(
+            function, deepcopy(params), initial_strategy_id, deepcopy(data),
+        )
+        if previous is None or previous.strategy_id != initial_strategy_id:
+            self._refresh_selection_snapshot()
+
+    def _refresh_selection_snapshot(self) -> None:
+        self._selection_snapshot = MappingProxyType(
+            {scope: state.strategy_id for scope, state in self._decisions.items()},
+        )
+
+    def selection_snapshot(self) -> Mapping[str, str]:
+        """返回当前可跨评估共享的只读快照。"""
+        return self._selection_snapshot
+
+    @property
+    def has_decisions(self) -> bool:
+        return bool(self._decisions)
+
+    def apply_result(self, result: MatchOutcome, on_error: Callable[[str], None]) -> None:
+        scopes = {scope for pair in result.scopes for scope in self._scope_keys(*pair)}
+        selection_changed = False
+        for scope in sorted(scopes.intersection(self._decisions)):
+            state = self._decisions[scope]
+            try:
+                strategy_id, data = state.function.decide(
+                    result, state.strategy_id, deepcopy(state.data), deepcopy(state.params),
+                )
+                if not isinstance(strategy_id, str) or strategy_id not in self._catalog:
+                    raise ValueError(f"unknown strategy_id returned: {strategy_id!r}")
+                if not isinstance(data, dict):
+                    raise ValueError("decision must return a dictionary as data")
+                state.data = deepcopy(data)
+                if state.strategy_id != strategy_id:
+                    state.strategy_id = strategy_id
+                    selection_changed = True
+            except Exception as exc:
+                on_error(f"Binding decision failed: scope={scope} game_id={result.game_id} error={exc!r}")
+        if selection_changed:
+            self._refresh_selection_snapshot()
+
+    @staticmethod
+    def _scope_keys(pair_id, competition, sport):
+        return (
+            f"pair:{pair_id}" if pair_id is not None else None,
+            f"competition:{competition}" if competition is not None else None,
+            f"sport:{sport}" if sport is not None else None,
+        )
+
+    def decision_scope(self, pair_id, competition, sport) -> str | None:
+        scopes = self._scope_keys(pair_id, competition, sport)
+        for key, scope, bindings in zip(
+            (pair_id, competition, sport),
+            scopes,
+            (self._by_pair, self._by_competition, self._by_sport),
+            strict=True,
+        ):
+            if key in bindings:
+                return scope if scope in self._decisions else None
+        return None
 
     # ── 查询(Q21-a 挂载锁定)──────────────────────────────────────
     def get_for(
@@ -60,13 +182,23 @@ class StrategyRegistry:
         pair_id: str | None,
         competition: str | None,
         sport: str | None,
+        *,
+        snapshot: Mapping[str, str] | None = None,
     ) -> Strategy | None:
         """按优先级 pair_id > competition > sport,挂了就锁定本 scope,不降级。
         都没挂返 None(evaluator 端 no-op)。"""
-        if pair_id is not None and pair_id in self._by_pair:
-            return self._by_pair[pair_id]
-        if competition is not None and competition in self._by_competition:
-            return self._by_competition[competition]
-        if sport is not None and sport in self._by_sport:
-            return self._by_sport[sport]
+        keys = self._scope_keys(pair_id, competition, sport)
+        for key, scope, bindings in zip(
+            (pair_id, competition, sport),
+            keys,
+            (self._by_pair, self._by_competition, self._by_sport),
+            strict=True,
+        ):
+            if key is None or key not in bindings:
+                continue
+            if snapshot is not None and scope in snapshot:
+                return self._catalog[snapshot[scope]]
+            if snapshot is None and scope in self._decisions:
+                return self._catalog[self._decisions[scope].strategy_id]
+            return bindings[key]
         return None

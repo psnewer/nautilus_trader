@@ -171,7 +171,7 @@ size，避免破坏 share/quote 口径。
 order_type=FAK)`，由官方 SDK 签名并以 FAK 提交。
 **期望**：SDK 签名结果为 `makerAmount=3.73 USDC`、`takerAmount=5.0405 shares`；原计划限价
 `0.74` 保留，提交成功后以 `OrderUpdated` 将 NT quantity 对齐实际 taker amount。不得额外查询
-盘口、market info 或增加 HTTP 请求；固定 tick、已预热 version 与已知 neg-risk 直接传给 SDK
+盘口、market info 或增加 HTTP 请求；本次构单的 tick、已预热 version 与已知 neg-risk 直接传给 SDK
 builder。普通 GTC limit 与非 IOC `market=true` FOK 路径保持不变。
 **验收**：`tests/arbitrage/execution/test_polymarket_client.py::test_pm_clob_client_builds_ioc_without_market_info_lookup`、
 `test_pm_ioc_buy_uses_market_builder_with_limit_price_and_fak`。
@@ -191,12 +191,12 @@ builder。普通 GTC limit 与非 IOC `market=true` FOK 路径保持不变。
 **期望**: PM adapter 不回退旧 `py_clob_client`;使用 v2 SDK 的订单提交 / 查询 / 撤单 surface
 **验收**: `tests/arbitrage/execution/test_polymarket_client.py::test_polymarket_execution_uses_py_clob_client_v2_surface`
 
-### pm-adapter-5.1b.1: PM 下单固定 tick size
+### pm-adapter-5.1b.1: PM 下单使用当前步长
 
-**输入**:任意 token 的 PM 订单进入 SDK 构单/签名路径。
-**期望**:factory 返回的 `PolymarketClobClient` 固定返回 `tick_size=0.01`，不调用 SDK
-tick-size endpoint；下单价格只使用两位小数网格。
-**验收**:`tests/arbitrage/execution/test_polymarket_client.py::test_pm_clob_client_uses_fixed_tick_size_without_sdk_lookup`
+**输入**：同一资产先缺少步长，再从 Cache 取得 `0.001`。
+**步骤**：用该资产的普通限价和 IOC 构单，同时验证默认值分支。
+**期望**：缺失步长时使用 `0.01`。Cache 更新后，SELL 5.05 @ 0.001 原价签名。构单不调用 SDK 的 tick-size 查网路径。
+**验收**：`test_pm_clob_client_defaults_to_cent_without_sdk_lookup`、`test_pm_clob_client_builds_ioc_without_market_info_lookup` 和 `test_pm_limit_order_signs_and_indexes_correct_market_domain`。
 
 ### pm-adapter-5.1b.2: PM CLOB version 启动预热
 

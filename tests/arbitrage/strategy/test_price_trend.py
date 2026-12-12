@@ -6,7 +6,7 @@ import pytest
 
 from src.arbitrage.common.pair_prices import PairPriceStore
 from src.arbitrage.common.pair_registry import PairRegistry
-from src.arbitrage.strategy.actor import StrategyEvaluator
+from src.arbitrage.strategy.router import StrategyRouter
 from tests.arbitrage.strategy._live_state import StrategyTestCache
 
 
@@ -41,10 +41,10 @@ def _deltas(iid="Y.POLYMARKET"):
 def test_top_ask_detector_only_reports_real_price_changes():
     actor = _evaluator({"Y.POLYMARKET": {"ask": 0.40}}, ["Y.POLYMARKET"])
 
-    assert StrategyEvaluator._top_ask_changed(actor, _deltas()) is False
-    assert StrategyEvaluator._top_ask_changed(actor, _deltas()) is False
+    assert StrategyRouter._top_ask_changed(actor, _deltas()) is False
+    assert StrategyRouter._top_ask_changed(actor, _deltas()) is False
     actor.cache._books["Y.POLYMARKET"] = {"ask": 0.41}
-    assert StrategyEvaluator._top_ask_changed(actor, _deltas()) is True
+    assert StrategyRouter._top_ask_changed(actor, _deltas()) is True
     assert actor._last_best_ask["Y.POLYMARKET"] == pytest.approx(0.41)
 
 
@@ -56,7 +56,7 @@ def test_trend_price_uses_cross_venue_best_probability_for_each_outcome():
         "N.ORBITEXCH": {"ask": 0.57},
     })
 
-    StrategyEvaluator._update_trend_price(actor, _deltas())
+    StrategyRouter._update_trend_price(actor, _deltas())
 
     assert actor._pair_price_store.get("p").trend_price == {"yes": 0.44, "no": 0.57}
 
@@ -78,7 +78,7 @@ def test_trend_price_does_not_update_outside_strict_commission_window(yes, no):
     })
     actor._pair_price_store.update_trend("p", {"yes": 0.45, "no": 0.57})
 
-    StrategyEvaluator._update_trend_price(actor, _deltas())
+    StrategyRouter._update_trend_price(actor, _deltas())
 
     assert actor._pair_price_store.get("p").trend_price == {"yes": 0.45, "no": 0.57}
 
@@ -86,6 +86,6 @@ def test_trend_price_does_not_update_outside_strict_commission_window(yes, no):
 def test_trend_price_requires_complete_outcome_quotes():
     actor = _evaluator({"Y.POLYMARKET": {"ask": 0.45}}, ["Y.POLYMARKET"])
 
-    StrategyEvaluator._update_trend_price(actor, _deltas())
+    StrategyRouter._update_trend_price(actor, _deltas())
 
     assert actor._pair_price_store.get("p").trend_price == {}

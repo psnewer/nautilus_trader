@@ -12,6 +12,7 @@ Matching 自定义 Data 事件 —— `MatchedPair` / `PairEvicted`。
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
 
@@ -19,6 +20,20 @@ import pyarrow as pa
 
 from nautilus_trader.core import Data
 from nautilus_trader.model.custom import customdataclass
+
+
+TOPIC_MATCH_OUTCOME = "arbitrage.match_outcome"
+
+
+@dataclass(frozen=True, slots=True)
+class MatchOutcome:
+    """确认终场和胜方后同步发布的进程内事件。"""
+
+    game_id: int
+    winner: str
+    source: str
+    ts_event: int
+    scopes: tuple[tuple[str | None, str | None, str | None], ...]
 
 
 @customdataclass

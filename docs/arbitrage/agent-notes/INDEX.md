@@ -7,6 +7,7 @@
 > 内容仍有效;**引用任何 file:line 前先对当前代码核实**(记忆是时点快照,可能过时)。
 
 ## 用户 / 协作
+- 策略回放默认按成交逐笔计入手续费，主结果使用费后净盈亏。按时间计算峰谷或回撤时，在每笔成交时扣费。Polymarket 根据模拟成交价、成交数量、maker/taker 和适用市场费率计算，maker 手续费为零。手续费或费率缺失时明确披露，不能默认按零处理。
 - [user_arbitrage_owner](user_arbitrage_owner.md) — 在真实个人账户上跑 polymarket/orbitexch 实盘套利;live test 会下真单。
 - [feedback_verify_path_and_schema_source](feedback_verify_path_and_schema_source.md) — 两个易复发失误:① 别拿"测试通过"推断某代码路径已验(先确认它真跑了);② venue payload 的 schema 权威是老代码实读字段,不是精选 debug log。
 

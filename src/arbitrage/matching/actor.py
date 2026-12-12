@@ -43,10 +43,16 @@ from src.arbitrage.common.pair_registry import PairRegistry
 from src.arbitrage.common.sports_phase import PHASE_IN_PLAY
 from src.arbitrage.common.sports_phase import PHASE_POST
 from src.arbitrage.common.sports_phase import SportsPhaseStore
+from src.arbitrage.common.tennis_score import SHORT_SET_GAMES
+from src.arbitrage.common.tennis_score import tennis_set_complete
+from src.arbitrage.common.tennis_score import tennis_set_games
+from src.arbitrage.common.tennis_score import tennis_tiebreak_at
 from src.arbitrage.common.venues import ORBITEXCH
 from src.arbitrage.common.venues import venue_id_from_instrument_id
 from src.arbitrage.matching.engine import MatchEngine
 from src.arbitrage.matching.engine import MatchResult
+from src.arbitrage.matching.events import TOPIC_MATCH_OUTCOME
+from src.arbitrage.matching.events import MatchOutcome
 from src.arbitrage.matching.events import MatchedPair
 from src.arbitrage.matching.events import PairEvicted
 from src.arbitrage.matching.flashscore import map_flashscore_events
@@ -135,6 +141,8 @@ class MarketMatchingActor(Actor):
         self._emitted_pairs: set[str] = set()  # 已记 INFO 的 pair_id(每 tick 重 emit,日志只记新对)
         self._game_to_pair: dict[int, set[str]] = {}  # #60:gameId → pair_id set(emit 时填,sports ended 时查)
         self._ended_games: set[int] = set()      # #60:已结束 gameId(matching 排除,不再 re-emit)
+        self._terminal_games: set[int] = set()
+        self._result_scopes_by_game: dict[int, dict[str, tuple[str, str]]] = {}
         self._sports_subscribed: set[int] = set()  # #250:已发起 per-game sports 订阅的 gameId
         self._scan_candidate_gids: set[int] = set()  # #252:本 tick candidate 场次(差集清理基准)
         self._pair_validations: dict[str, _PairValidationState] = {}
@@ -210,11 +218,43 @@ class MarketMatchingActor(Actor):
     def _evict_game(self, game_id: int) -> None:
         # #250:eviction 退订本场 sports(strategy 侧同场退订后归零,client 回收 Store 条目)。
         self._ended_games.add(game_id)
+        self._terminal_games.discard(game_id)
+        self._result_scopes_by_game.pop(game_id, None)
         self._flashscore_event_ids.pop(game_id, None)
         pair_ids = self._game_to_pair.pop(game_id, set())
         for pair_id in pair_ids:
             self._evict_pair(pair_id, reason=f"game {game_id} ended")
         self._release_sports_subscription(game_id)
+
+    def _complete_game(self, game_id: int, event, anchor_scope) -> None:
+        phase = SportsPhaseStore(self.cache).get(game_id)
+        if (
+            game_id not in self._sports_subscribed
+            or game_id in self._ended_games
+            or event.winner is None
+            or phase is None
+            or phase.phase != PHASE_POST
+        ):
+            return
+        scopes = tuple(
+            (pair_id, competition, sport)
+            for pair_id, (competition, sport) in sorted(
+                self._result_scopes_by_game.get(game_id, {}).items(),
+            )
+        )
+        if not scopes and anchor_scope is not None:
+            scopes = ((None, *anchor_scope),)
+        self.log.info(
+            f"Match outcome confirmed: game={game_id} winner={event.winner} "
+            f"source={_FLASHSCORE_SOURCE} event_id={event.event_id} scopes={scopes!r}",
+        )
+        self._msgbus.publish(
+            topic=TOPIC_MATCH_OUTCOME,
+            msg=MatchOutcome(
+                game_id, event.winner, _FLASHSCORE_SOURCE, self.clock.timestamp_ns(), scopes,
+            ),
+        )
+        self._evict_game(game_id)
 
     def _reconcile_sports_subscriptions(self, candidate_gids: set[int]) -> None:
         """#252:candidate 差集清理 —— 已订阅但本 tick 无 candidate 的场次:
@@ -224,6 +264,8 @@ class MarketMatchingActor(Actor):
         兜住 gamma closed=false 延迟造出的死订阅(PMS 重推窗口有限,永收不到帧)。
         venue 瞬时无 instrument 引发的 PENDING 误清自愈:下 tick candidate 重现即重订重校验。"""
         for gid in sorted(self._sports_subscribed - candidate_gids):
+            if gid in self._terminal_games:
+                continue
             pair_ids = self._game_to_pair.get(gid, set())
             if any(self._pair_registry.instrument_ids_for_pair(pid) for pid in pair_ids):
                 continue
@@ -325,44 +367,56 @@ class MarketMatchingActor(Actor):
             payload = await self._fetch_flashscore_live()
             flashscore_events = parse_flashscore_feed(payload) if payload else []
             mapped = map_flashscore_events(anchor_events, flashscore_events, self._engine)
+            scope_by_game = {
+                self._game_id_of(anchor.legs[0]): (anchor.competition, anchor.sport)
+                for anchor in anchor_events
+                if anchor.legs
+            }
             sports_store = SportsGameStateStore(self.cache)
             verified_count = 0
             for game_id, event in mapped.items():
+                previous_event_id = self._flashscore_event_ids.get(game_id)
+                if game_id in self._terminal_games and previous_event_id not in (None, event.event_id):
+                    self.log.warning(
+                        f"Flashscore result mapping conflict: game={game_id} "
+                        f"expected={previous_event_id} got={event.event_id}",
+                    )
+                    continue
+                self._flashscore_event_ids[game_id] = event.event_id
                 if event.status == "3":
                     if self._publish_flashscore_phase(game_id, event, sports_store):
                         self.log.info(
                             f"Flashscore ended: game={game_id} event_id={event.event_id} "
                             f"{event.home_team} vs {event.away_team}",
                         )
+                    self._complete_game(game_id, event, scope_by_game.get(game_id))
                     continue
-                previous_event_id = self._flashscore_event_ids.get(game_id)
-                self._flashscore_event_ids[game_id] = event.event_id
                 local_state = sports_store.get(game_id)
+                first_serve = self._flashscore_first_serve(game_id, event)
                 verified = bool(
-                    event.first_serve
-                    and event.score
+                    first_serve
                     and sports_store.set_first_serve(
                         game_id,
                         external_score=event.score,
-                        first_serve=event.first_serve,
+                        first_serve=first_serve,
                     )
                 )
                 verified_count += int(verified)
-                if event.first_serve and event.score:
+                if first_serve:
                     stored_state = sports_store.get(game_id)
                     self.log.info(
                         f"Flashscore serve snapshot: game={game_id} event_id={event.event_id} "
                         f"{event.home_team} vs {event.away_team} "
                         f"current_serve={event.raw.get('WC')} flashscore_score='{event.score}' "
                         f"pms_score='{getattr(local_state, 'score', '')}' "
-                        f"inferred_first_serve={event.first_serve} "
+                        f"inferred_first_serve={first_serve} "
                         f"stored_first_serve='{getattr(stored_state, 'first_serve', '')}' "
                         f"verified={verified}",
                     )
                 if previous_event_id != event.event_id:
                     self.log.info(
                         f"Flashscore mapped: game={game_id} event_id={event.event_id} "
-                        f"{event.home_team} vs {event.away_team} first_serve={event.first_serve} "
+                        f"{event.home_team} vs {event.away_team} first_serve={first_serve} "
                         f"score_verified={verified}",
                     )
                 self._publish_flashscore_phase(game_id, event, sports_store)
@@ -375,6 +429,22 @@ class MarketMatchingActor(Actor):
             raise
         except Exception as e:  # noqa: BLE001 — 补充数据失败不影响原 matching
             self._log.warning(f"Flashscore mapping failed: {e!r}; retrying next matching tick")
+
+    def _flashscore_first_serve(self, game_id, event) -> str | None:
+        if not event.first_serve or not event.score:
+            return None
+        # Flashscore 输出的每一盘固定为两个整数局分。用已匹配的 OE 腿确认赛制。
+        left, right = map(int, event.score.rsplit(",", 1)[-1].split("-"))
+        short_tiebreak = tennis_tiebreak_at(SHORT_SET_GAMES)
+        short_set_without_regular_server = (
+            left == right == short_tiebreak or tennis_set_complete(left, right, SHORT_SET_GAMES)
+        )
+        if short_set_without_regular_server and any(
+            tennis_set_games(self.cache, self._pair_registry, pair_id) == SHORT_SET_GAMES
+            for pair_id in self._pair_registry.pair_ids_for_game(game_id)
+        ):
+            return None
+        return event.first_serve
 
     def _publish_flashscore_phase(self, game_id, event, sports_store: SportsGameStateStore) -> bool:
         """将解析器确认的 Flashscore 阶段写入统一 phase Store，并发布通知。"""
@@ -486,9 +556,10 @@ class MarketMatchingActor(Actor):
         # #60:eviction 改由 sports `ended` 事件驱动(`_evict_game`),非周期 expiration 扫描(用户判定
         # gamma expiration 不准)。这里只**排除已结束 game 的 anchor 腿** → 结束的场不再 re-match/re-register
         # (PM instrument 仍留 cache,NT 无删除 API)。
+        finished_games = self._ended_games | self._terminal_games
         anchor_instruments = [
             i for i in self.cache.instruments(venue=Venue(self._anchor_venue_str))
-            if self._game_id_of(i) not in self._ended_games
+            if self._game_id_of(i) not in finished_games
         ]
         if not anchor_instruments:
             return
@@ -836,6 +907,10 @@ class MarketMatchingActor(Actor):
             anchor_instrument_ids=candidate.registry_anchor_ids,
             game_id=candidate.game_id,   # #250:strategy 侧按 game_id 扇出全部注册 pair
         )
+        if candidate.game_id is not None:
+            self._result_scopes_by_game.setdefault(candidate.game_id, {})[candidate.pair_id] = (
+                candidate.competition, candidate.sport,
+            )
         if candidate.pair_id not in self._emitted_pairs:
             self._emitted_pairs.add(candidate.pair_id)
             if log_message:
@@ -868,8 +943,8 @@ class MarketMatchingActor(Actor):
 
     def on_data(self, data) -> None:
         if isinstance(data, SportsGameUpdate):
-            if data.ended:
-                self._evict_game(data.game_id)
+            if data.ended and data.game_id not in self._ended_games:
+                self._terminal_games.add(data.game_id)
             return
         if isinstance(data, MarketOrderBookDeltas):
             key = (data.venue.value, data.market_id)

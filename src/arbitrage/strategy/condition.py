@@ -18,7 +18,9 @@ from abc import abstractmethod
 from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import field
+from functools import cached_property
 
+from src.arbitrage.common.tennis_score import tennis_set_games
 from src.arbitrage.strategy.bool_expr import BoolExpr
 from src.arbitrage.strategy.execution_plan import ExecutionPlan
 
@@ -61,6 +63,11 @@ class EvalContext:
     # 本轮评估所属的树种类:"arbitrage" / "compensation";供 Action 推导默认 intent
     # (补偿树默认 recovery、套利树默认 arbitrage)。None 时按 arbitrage 兜底。
     tree_kind: str | None = None
+
+    @cached_property
+    def set_games(self) -> int:
+        """同一轮评估中的比分判断共用赛事计分规则。"""
+        return tennis_set_games(self.cache, self.pair_registry, self.pair_id)
 
 
 class CheckExpr(ABC):

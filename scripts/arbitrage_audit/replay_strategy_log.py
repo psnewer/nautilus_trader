@@ -24,11 +24,15 @@ import re
 import sys
 import tempfile
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from heapq import heappop
+from heapq import heappush
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -44,6 +48,7 @@ from nautilus_trader.adapters.polymarket.sports import SportsGameStateStore
 from nautilus_trader.adapters.polymarket.sports import SportsGameUpdate
 from src.arbitrage.common.pair_prices import PairPriceStore
 from src.arbitrage.common.sports_phase import SportsPhaseStore
+from src.arbitrage.matching.events import MatchOutcome
 from src.arbitrage.paper.polymarket import PaperServerConfig
 from src.arbitrage.paper.polymarket import PaperStore
 from src.arbitrage.paper.polymarket import PolymarketPaperExchange
@@ -86,6 +91,10 @@ TREND_RE = re.compile(
 START_PRICE_RE = re.compile(
     r"Start price (captured|updated at draw): pair=(Tennis\|.+?) "
     r"game=\d+ source=([^ ]+) prices=(\{.*\})$",
+)
+MATCH_OUTCOME_RE = re.compile(
+    r"Match outcome confirmed: game=(\d+) winner=(home|away) "
+    r"source=(\S+) event_id=\S+ scopes=(\(.*\))$",
 )
 INSTRUMENT_IDS = {
     ("POLYMARKET", "yes"): "pmyes.POLYMARKET",
@@ -375,7 +384,6 @@ def _parse_log(path: Path, selected_pairs: set[str], catalog: dict[str, dict]): 
     phases_by_game = defaultdict(list)
     serves_by_game = defaultdict(list)
     game_ids = {pair: row["game_id"] for pair, row in catalog.items()}
-    pairs_by_game = {row["game_id"]: pair for pair, row in catalog.items()}
     skip_times = defaultdict(list)
     result_times = defaultdict(list)
     trend_rows = defaultdict(list)
@@ -462,17 +470,17 @@ def _parse_log(path: Path, selected_pairs: set[str], catalog: dict[str, dict]): 
                 skipped[pair].add(candidates[-1])
     scores = {
         pair: scores_by_game.get(game_id, [])
-        for game_id, pair in pairs_by_game.items()
+        for pair, game_id in game_ids.items()
         if not selected_pairs or pair in selected_pairs
     }
     phases = {
         pair: phases_by_game.get(game_id, [])
-        for game_id, pair in pairs_by_game.items()
+        for pair, game_id in game_ids.items()
         if not selected_pairs or pair in selected_pairs
     }
     serves = {
         pair: sorted(serves_by_game.get(game_id, []))
-        for game_id, pair in pairs_by_game.items()
+        for pair, game_id in game_ids.items()
         if not selected_pairs or pair in selected_pairs
     }
     historical_trends = _associate_historical_trend_directions(
@@ -1120,7 +1128,50 @@ def _trigger_count_settings(actions) -> tuple[str, str | None]:
     return "pre_rebate_original_leg", None
 
 
-async def _replay_pair(  # noqa: C901
+@dataclass
+class _ReplayGameSelection:
+    snapshot: Mapping[str, str] | None = None
+    held_position: bool = False
+    pairs_with_open_orders: set[str] = field(default_factory=set)
+    evicted: bool = False
+
+    def refresh(self, pair: str, snapshot: Mapping[str, str], cache: _Cache) -> None:
+        if any(not order.is_closed() for order in cache.orders()):
+            self.pairs_with_open_orders.add(pair)
+        else:
+            self.pairs_with_open_orders.discard(pair)
+        self.held_position |= any(order.filled_qty > 0 for order in cache.orders())
+        if self.held_position or self.pairs_with_open_orders:
+            if self.snapshot is None:
+                self.snapshot = snapshot
+        else:
+            self.snapshot = None
+
+
+def _load_match_outcomes(path: Path) -> list[MatchOutcome]:
+    outcomes = {}
+    with _open_text(path) as stream:
+        for raw in stream:
+            line = ANSI.sub("", raw.rstrip())
+            match = MATCH_OUTCOME_RE.search(line)
+            timestamp = _timestamp_ns(line) if match else None
+            if timestamp is None:
+                continue
+            game_id, winner, source, scopes = match.groups()
+            outcomes.setdefault(
+                int(game_id),
+                MatchOutcome(int(game_id), winner, source, timestamp, ast.literal_eval(scopes)),
+            )
+    return sorted(outcomes.values(), key=lambda outcome: outcome.ts_event)
+
+
+async def _replay_pair(*args, **kwargs):
+    async for _, result in _replay_pair_frames(*args, **kwargs):
+        if result is not None:
+            return result
+
+
+async def _replay_pair_frames(  # noqa: C901
     pair,
     game_id,
     pair_evaluations,
@@ -1132,6 +1183,9 @@ async def _replay_pair(  # noqa: C901
     historical_trends,
     config,
     competition,
+    *,
+    strategy_registry=None,
+    game_selection: _ReplayGameSelection | None = None,
 ):
     cache = _Cache(competition)
     registry = _Registry(pair, game_id)
@@ -1147,25 +1201,16 @@ async def _replay_pair(  # noqa: C901
         log=logging.getLogger("arb-replay-sports"),
     )
     portfolio = _Portfolio()
-    trigger_store = ConsecutiveTriggerStore()
-    in_game_position_store = InGamePositionRuntimeStore()
+    trigger_stores = defaultdict(ConsecutiveTriggerStore)
+    position_stores = defaultdict(InGamePositionRuntimeStore)
     paper = _PaperReplay(
         pair,
         float(config.get("execution", {}).get("paper", {}).get("starting_balance", 10_000.0)),
     )
     price_store = PairPriceStore(cache)
     price_store.initialize(pair, ("yes", "no"))
-    strategy_registry = build_strategy_registry(
-        type(
-            "Settings",
-            (),
-            {
-                "strategies": config["strategy"]["strategies"],
-                "bindings": config["strategy"]["bindings"],
-            },
-        ),
-    )
-    strategy = strategy_registry.get_for(sport="Tennis", competition=None, pair_id=pair)
+    if strategy_registry is None:
+        strategy_registry = build_strategy_registry(SimpleNamespace(**config["strategy"]))
     defaults = {
         "share": float(config["arbitrage"]["share"]),
         "max_leg_share": float(config["arbitrage"]["max_leg_share"]),
@@ -1205,6 +1250,17 @@ async def _replay_pair(  # noqa: C901
             previous_books = books
             await paper.feed(cache, timestamp, score, period)
         portfolio.sync(cache)
+        snapshot = strategy_registry.selection_snapshot() if game_selection is not None else None
+        if game_selection is not None:
+            game_selection.refresh(pair, snapshot, cache)
+        strategy = strategy_registry.get_for(
+            sport="Tennis", competition=competition if game_selection is not None else None,
+            pair_id=pair, snapshot=game_selection.snapshot if game_selection is not None else None,
+        )
+        if strategy is None:
+            return
+        strategy_id = strategy.metadata["id"]
+        trigger_store = trigger_stores[strategy_id]
         base_context = {
             "pair_id": pair,
             "cache": cache,
@@ -1212,7 +1268,7 @@ async def _replay_pair(  # noqa: C901
             "sports_store": sports,
             "phase_store": phase_store,
             "consecutive_trigger_store": trigger_store,
-            "in_game_position_store": in_game_position_store,
+            "in_game_position_store": position_stores[strategy_id],
             "portfolio": portfolio,
             "strategy_defaults": defaults,
             "event_name": event,
@@ -1233,6 +1289,8 @@ async def _replay_pair(  # noqa: C901
         if plan.kind == "cancel_pair":
             await paper.cancel(plan, cache, timestamp, score, period)
             portfolio.sync(cache)
+            if game_selection is not None:
+                game_selection.refresh(pair, snapshot, cache)
             return
         trigger_ratio = ""
         if source_tree == "arbitrage":
@@ -1259,6 +1317,8 @@ async def _replay_pair(  # noqa: C901
             trigger_ratio=trigger_ratio,
         )
         portfolio.sync(cache)
+        if game_selection is not None:
+            game_selection.refresh(pair, snapshot, cache)
         denials.extend(rejected)
 
     home, away = [*pair.split("|", 2), "", ""][1:3]
@@ -1275,6 +1335,9 @@ async def _replay_pair(  # noqa: C901
         frames.append((timestamp, 27, "start_price", (update, source, prices)))
 
     for timestamp, _priority, kind, payload in sorted(frames):
+        yield timestamp, None
+        if game_selection is not None and game_selection.evicted:
+            continue
         if kind == "start_price":
             update, source, prices = payload
             phase_store.advance(game_id, "IN_PLAY", source=source, ts_event=timestamp)
@@ -1353,7 +1416,41 @@ async def _replay_pair(  # noqa: C901
     positions = cache.positions_open()
     balance = paper.store.balance_units() / 1_000_000
     await paper.close()
-    return orders, denials, positions, balance, price_store.get(pair)
+    yield None, (orders, denials, positions, balance, price_store.get(pair))
+
+
+async def _replay_dynamic(inputs, registry, outcomes):
+    """按时间归并评估帧和所有比赛结果，同场的多个 pair 共享保留状态。"""
+    game_selections = defaultdict(_ReplayGameSelection)
+    next_frames = []
+    results = {}
+    for pair, args in inputs.items():
+        game_id = args[1]
+        frames = _replay_pair_frames(
+            *args, strategy_registry=registry,
+            game_selection=game_selections[game_id] if game_id else None,
+        )
+        timestamp, result = await anext(frames)
+        if result is None:
+            heappush(next_frames, (timestamp, pair, frames))
+        else:
+            results[pair] = result
+    pending_outcomes = iter(outcomes)
+    outcome = next(pending_outcomes, None)
+    log = logging.getLogger("arb-replay-strategy")
+    while next_frames:
+        timestamp, pair, frames = heappop(next_frames)
+        while outcome is not None and outcome.ts_event <= timestamp:
+            registry.apply_result(outcome, log.error)
+            if outcome.game_id in game_selections:
+                game_selections[outcome.game_id].evicted = True
+            outcome = next(pending_outcomes, None)
+        next_timestamp, result = await anext(frames)
+        if result is None:
+            heappush(next_frames, (next_timestamp, pair, frames))
+        else:
+            results[pair] = result
+    return results
 
 
 def _sha256(path: Path) -> str:
@@ -1540,10 +1637,8 @@ async def _main(args) -> int:
         historical_trends,
         all_pairs,
     ) = _parse_log(args.log, selected_pairs, catalog)
-    rows = []
-    for pair in sorted(evaluations):
-        competition = str(catalog.get(pair, {}).get("competition") or args.competition)
-        all_orders, denials, positions, balance, final_price_state = await _replay_pair(
+    inputs = {
+        pair: (
             pair,
             game_ids.get(pair, 0),
             evaluations[pair],
@@ -1554,11 +1649,31 @@ async def _main(args) -> int:
             skipped.get(pair, set()) if args.use_historical_pair_in_flight else set(),
             historical_trends.get(pair, {}),
             config,
-            competition,
+            str(catalog.get(pair, {}).get("competition") or args.competition),
         )
+        for pair in sorted(evaluations)
+    }
+    confirmed_winners = {}
+    dynamic_results = {}
+    if any(binding.get("decision") is not None for binding in config["strategy"]["bindings"]):
+        registry = build_strategy_registry(SimpleNamespace(**config["strategy"]))
+        outcomes = _load_match_outcomes(args.log)
+        if not outcomes:
+            raise ValueError("动态选策回放需要含已确认比赛结果的日志")
+        if any(not game_ids.get(pair) for pair in inputs):
+            raise ValueError("动态选策回放需要 pair catalog 提供每场比赛的 game_id")
+        confirmed_winners = {outcome.game_id: outcome.winner for outcome in outcomes}
+        dynamic_results = await _replay_dynamic(inputs, registry, outcomes)
+    rows = []
+    for pair, replay_args in inputs.items():
+        result = dynamic_results[pair] if dynamic_results else await _replay_pair(*replay_args)
+        all_orders, denials, positions, balance, final_price_state = result
         pair_score_rows = scores.get(pair) or [(None, "", "", "")]
         final_score = pair_score_rows[-1][1]
-        winner = _winner_from_score(final_score)
+        winner = (
+            confirmed_winners.get(game_ids.get(pair))
+            if dynamic_results else _winner_from_score(final_score)
+        )
         orders = [
             _order_record(order)
             for order in all_orders

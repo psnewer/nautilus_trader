@@ -47,7 +47,7 @@ strategy_registry.register_sport("Soccer", dbg if debug_cfg.enabled else prod)
 
 ## 预期用例(摘要)
 
-### strategy-dynamic-binding：动态绑定（设计验收，待实现）
+### strategy-dynamic-binding：动态绑定（离线验收）
 
 | 编号 | 前置和输入 | 步骤 | 验收 |
 |---|---|---|---|
@@ -57,8 +57,12 @@ strategy_registry.register_sport("Soccer", dbg if debug_cfg.enabled else prod)
 | binding-4 | 同一 scope 有四场，分别有活动挂单、曾持仓且已平仓、只有未成交的终态订单、从无订单及仓位 | 更新活动策略并调度各场下一轮评估，再未成交撤掉第一场的全部挂单 | 起初前两场沿用原策略，后两场读取新策略。第一场撤完且从未持仓后，下一轮也读取新策略 |
 | binding-5 | 两条动态绑定配置同一函数，各自有私有统计 | 清理一场比赛，移除其中一条绑定，再重建 Registry | 场次清理保留两条绑定的统计。移除绑定只释放对应状态。Registry 重建后各绑定从配置初始化 |
 | binding-6 | 同一场有旧策略和新策略的评估交错 | 让其中一轮先形成有效挂单，再让另一轮到达提交边界 | 提交边界沿用有效挂单对应的场次策略，不混用两套策略 |
+| binding-7 | 动态绑定已生成选策快照 | 连续读取，分别处理只更新统计和实际换策的结果，再移除绑定 | 连续读取和统计更新复用只读快照。换策和移除当场更新快照，旧快照保留原选择 |
 
-### strategy-native-routing：NT 实例路由方案（候选设计验收，待实现）
+### strategy-native-routing：NT 实例路由（离线验收）
+
+`test_evaluator.py` 通过 NT 消息总线派发两份策略，并用原生订单接受、撤销和成交回调验证场次归属。
+收到终场比分时仍保留订阅。收到 `PairEvicted` 后验证盘口和两条比分回调按所属 pair 和场次释放。
 
 | 编号 | 前置和输入 | 步骤 | 验收 |
 |---|---|---|---|
@@ -649,6 +653,10 @@ result / fire 分支输出 INFO 级低噪声日志,用于 skip=true NT-node smok
 
 ## strategy-4.39：score_selection 比分方向过滤（#368）
 
+- 已注册 OE 腿原始赛事名包含 `Next` 时（例如 `ATP nExTGen Finals`），给比分门输入 `4-0` 至 `4-3` 及 `3-3`（含括号小分）。
+  验收比分筛选计入完整盘、盘间不把终局盘分当当前局分，显式关闭抢七比较时跳过 `3-3`。
+  输入下一盘 `0-0` 验收发球方轮换，输入只有普通 `S2` 阶段的 `3-3` 验收抢七撤单及连续触发不记入抢七。
+  OE 赛事名为常规 ATP 时，即使 PM 腿赛事名含 `Next Gen`，普通 `3-3` 也不进入抢七。
 - 支持 `selected_candidate`、`candidates`、legs-only 三种输入；候选池输入逐 candidate 筛腿、
   淘汰空 candidate、保留元数据和撤单 candidate，不提前选择。
 - PairRegistry 返回的字符串 instrument ID 必须先转换为 `InstrumentId` 再查询严格的 NT Cache；
@@ -1279,32 +1287,22 @@ PRE/IN_PLAY/POST；OE/SE IN_PLAY 可在 PMS 首帧前阻止 first_price，但 ph
 `::test_submit_writes_empty_order_score_when_snapshot_is_missing`，以及
 `test_evaluator.py::test_submitter_tags_latest_sports_score_at_order_creation`。
 
-## scenarios/pre_rebate:真实配置端到端场景(#453–#460,`scenarios/pre_rebate/test_pre_rebate_scenarios.py`)
+## scenarios/pre_rebate：本地配置执行计划回归
 
-> **当前状态（2026-10-28）**：本地 `arb_config.json` 已从本节原有 lower-tier/regular 双分支基线
-> 继续演进，旧断言中仍有 17 项与当前运营配置不一致；新增的 WTA + `start_price_gate` 两个参数化
-> 真实链路用例已通过。旧用例在逐项按当前补偿树重新确认前不得作为“全量配置回归已通过”的依据。
+`scenarios/pre_rebate/test_pre_rebate_scenarios.py` 通过正式配置装载器读取
+本地 `arb_config.json` 中的 Tennis binding，并使用 `evaluate_tree_to_plan`
+验证最终执行计划。配置缺失时整组跳过。用例只在本地构造状态并求值。
 
-通过正式 `load_arb_config → to_strategy_registry` 链加载本地真实 `arb_config.json` 的
-`pre_rebate` 策略(当前 `sport:Tennis` binding),对 registry 解析出的
-arbitrage/compensation 两棵树逐分支构造
-上下文。除断言 Check 的 `legs/cancel_pair_orders` 外,还顺序执行命中叶子的全部 Action,断言
-最终 `execution_plan`、订单 metadata、limit/spread 后价格及运行时 TP/SL 盘数门槛。不启动
-TradingNode,不进入 Risk / Execution / barrier。`arb_config.json` 被 `.gitignore` 忽略,
-缺失时整组 skip,因此这组是本地配置回归而非脱离配置文件即可运行的 CI fixture。
+| 场景 | 输入 | 预期执行计划 |
+|---|---|---|
+| ATP / WTA 赛前入场 | 有 PM 首次报价 | 两类赛事都没有赛前入场计划 |
+| ATP 赛中盘口 | 跨 venue 有效报价、局分打平，有或无活动 `start_game` 单 | 记录连续触发。无活动单时生成一张 `atp_place_bid`，有活动单时拦截 |
+| WTA 赛中比分 | 当前盘有效触发历史，比分打平，变化开赛价、发接球方或盘号 | 只有开赛价、接发方和盘号都符合的用例生成 PM BUY 计划 |
+| 取消赛前普通挂单 | 进入赛中，比分仍是 0-0 | 立即生成指定订单的撤单计划 |
+| ATP 撤单 | `atp_place_ask` 比较方向性价差，`atp_place_bid` 比较平均返水率 | 价差到达 0.01 或平均返水率小于 0 时，按对应 magic 定向撤单 |
+| WTA 撤单 | 普通单后比赛推进一局，或止盈平仓单价格漂移 | 普通单按局分漂移撤单，止盈撤单只推进 TP 盘数门槛 |
+| 赛前处理既有订单或仓位 | 最低 ask 反转、有待提交的同 magic 平仓单 | 反转时撤单。平仓走 ask 加配置 spread，同 magic 活动单阻止重复提交 |
+| WTA 止盈平仓 | 切换联赛、盘号和已完成盘胜负 | 按配置筛选比分，订单计划保留原仓位 ID |
 
-- **套利树**:低级别赛前按较低 PM ask 的 `0.8x` 生成最终 BUY 计划;非低级别赛前无分支;
-  无 one-side 机会不命中。低级别与非低级别赛中均以两个不同比分的同方向 observation 驱动
-  完整链 `one_side_rebate → trend → consecutive → score/current-set → venue_replace →
-  share_limit → candi_select → commission → place_bets`,分别验证 maker `limit+spread` 与直接
-  下单价格、`set_exempt=3`、commission 越界阻断,以及 start_game open order 在两级赛事中的
-  差异化 current-order gate。
-- **2026-10-28 当前配置增量**：新增 WTA score 场景，通过正式 loader 验证 OE 原始赛事名门控，
-  并分别以 no 为 start-price 最大/非最大方，证明完整 score action 链只在前者生成订单计划。
-- **补偿树撤单**:覆盖 pre-game/in-game、普通单/针对仓位订单、低级别/非低级别分支;
-  对配置的 `0.05/0.14/0.01` price-drift 做命中边界和边界下方反例。针对仓位的 in-game
-  SL 恢复单撤销后执行 `advance_min_sl_set`，并验证后续同盘 SL 恢复单由运行时 `min_sl_set` 再次撤销且不污染 TP。
-  `pre_game_reverse` 同样执行到最终 cancel execution plan。
-- **补偿树平仓**:覆盖低级别 pre-game position 的赛前及赛中平仓、in-game position 平仓;
-  验证 `SELL@bid` 经各分支 `limit/spread` 后的最终价格、recovery intent、比分落后时 Action
-  清腿不下单,以及非低级别仓位不存在补偿分支。
+旧的低级别赛前入场、赛中分级 maker/直接入场、独立止损和平仓默认分支属于历史配置。
+`pre_game_order`、commission、start-game 订单豁免、方向性价差及 TP/SL 状态的通用行为由组件单测验证。

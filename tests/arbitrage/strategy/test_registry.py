@@ -3,9 +3,13 @@
 对应用例:strategy-4.framework.reg.{1-4}
 """
 
+import pytest
 
+from src.arbitrage.matching.events import MatchOutcome
+from src.arbitrage.strategy import registry as registry_module
 from src.arbitrage.strategy.bool_expr import AndExpr
 from src.arbitrage.strategy.condition import Condition
+from src.arbitrage.strategy.registry import BindingDecision
 from src.arbitrage.strategy.registry import Strategy
 from src.arbitrage.strategy.registry import StrategyRegistry
 
@@ -83,3 +87,52 @@ def test_unregister_removes_mount():
     assert r.get_for("match_X", "EPL", "Soccer") is sport_s
     r.unregister_sport("Soccer")
     assert r.get_for("match_X", "EPL", "Soccer") is None
+
+
+def test_snapshot_is_shared_until_active_selection_changes(monkeypatch):
+    registry = StrategyRegistry()
+    scope = "sport:Tennis"
+    first = _stub_strategy(scope)
+    second = _stub_strategy(scope)
+    first.metadata["id"] = "first"
+    second.metadata["id"] = "second"
+    registry.add_definition(first)
+    registry.add_definition(second)
+    registry.register_sport("Tennis", first)
+    decisions = []
+
+    def decide(result, active, data, params):
+        count = data["count"] + 1
+        decisions.append(count)
+        return ("second" if count == 2 else active), {"count": count}
+
+    monkeypatch.setitem(
+        registry_module._DECISIONS,
+        "snapshot_test",
+        BindingDecision(lambda params, ids: {"count": 0}, decide),
+    )
+    empty = registry.selection_snapshot()
+    registry.configure_decision(scope, "first", {"type": "snapshot_test"})
+    original = registry.selection_snapshot()
+    assert empty == {}
+    assert original == {scope: "first"}
+    assert registry.selection_snapshot() is original
+    with pytest.raises(TypeError):
+        original[scope] = "second"
+
+    errors = []
+    registry.apply_result(MatchOutcome(1, "home", "FLASHSCORE", 1, (("p", "ATP", "Tennis"),)), errors.append)
+    assert registry.selection_snapshot() is original
+
+    registry.apply_result(MatchOutcome(2, "home", "FLASHSCORE", 2, (("q", "ATP", "Tennis"),)), errors.append)
+    assert registry._selection_snapshot == {scope: "second"}
+    updated = registry.selection_snapshot()
+    assert updated == {scope: "second"}
+    assert registry.get_for("p", "ATP", "Tennis", snapshot=original) is first
+    assert registry.get_for("p", "ATP", "Tennis", snapshot=updated) is second
+    assert decisions == [1, 2]
+    assert not errors
+
+    registry.unregister_sport("Tennis")
+    assert registry.selection_snapshot() == {}
+    assert updated == {scope: "second"}

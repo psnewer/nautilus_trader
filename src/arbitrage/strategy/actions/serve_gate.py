@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 
+from src.arbitrage.common.tennis_score import SHORT_SET_GAMES
+from src.arbitrage.common.tennis_score import STANDARD_SET_GAMES
+from src.arbitrage.common.tennis_score import tennis_set_complete
+from src.arbitrage.common.tennis_score import tennis_tiebreak_at
 from src.arbitrage.strategy.actions.score_selection import _SCORE_PART
 from src.arbitrage.strategy.actions.score_selection import _pair_roles
 from src.arbitrage.strategy.actions.score_selection import _side_role
-from src.arbitrage.strategy.actions.score_selection import _unit_is_complete
 from src.arbitrage.strategy.condition import Action
 from src.arbitrage.strategy.condition import EvalContext
 
@@ -117,10 +120,15 @@ def _current_server_role(ctx: EvalContext) -> str | None:
     if state is None or bool(getattr(state, "ended", False)):
         return None
     first_serve = str(getattr(state, "first_serve", "") or "").lower()
-    return server_role_at_score(first_serve, getattr(state, "score", ""))
+    return server_role_at_score(first_serve, getattr(state, "score", ""), set_games=ctx.set_games)
 
 
-def server_role_at_score(first_serve: str, score) -> str | None:
+def server_role_at_score(
+    first_serve: str,
+    score,
+    *,
+    set_games: int = STANDARD_SET_GAMES,
+) -> str | None:
     """按首局发球方与指定比分推导该比分对应的发球方。"""
     first_serve = str(first_serve or "").lower()
     if first_serve not in {"home", "away"}:
@@ -128,10 +136,12 @@ def server_role_at_score(first_serve: str, score) -> str | None:
     score = _parse_score(score)
     if score is None:
         return None
-    current_unit = score[-1]
-    if current_unit[2] is not None or current_unit[3] is not None or current_unit[:2] == (6, 6):
+    left, right, tie_left, tie_right = score[-1]
+    if tie_left is not None or tie_right is not None or left == right == tennis_tiebreak_at(set_games):
         return None
-    if any(not _unit_is_complete(unit) for unit in score[:-1]):
+    if set_games == SHORT_SET_GAMES and tennis_set_complete(left, right, set_games):
+        return None
+    if any(not tennis_set_complete(left, right, set_games) for left, right, _, _ in score[:-1]):
         return None
     completed_games = sum(left + right for left, right, _, _ in score)
     return first_serve if completed_games % 2 == 0 else _opposite(first_serve)

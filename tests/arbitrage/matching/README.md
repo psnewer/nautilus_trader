@@ -58,6 +58,8 @@
   路径取得 event ID 后，只有外部比分与 Store 当前比分最多相差一局才写入首局发球方；`AB=2`
   在已有 sports 订阅时同时把统一 phase 推进为 IN_PLAY，并在 `first_serve` 写入后按既有
   phase/score 两通道各通知一次；无订阅赛事不存不推。
+  增加已匹配 OE 短盘赛事的 `3-3`、`4-3` 和 `2-1` 输入，验收前两种快照跳过首局发球方写入，
+  常规局仍正常推断，阶段通知正常发布。
 - `test_flashscore_finished_event_evicts_pair_without_saved_event_id`：在已有和暂无 PMS 比分两种条件下，先刷新空 feed 和 `AB=3, AC=36` 中断记录，确认无阶段变化或清理。再输入已确认的终场记录，验证成功映射到 `game_id`、推进 POST、发布 phase/score 通知以及触发 eviction，并核对已有 PMS 比分历史。
 - `test_flashscore_timer_callback_submits_refresh_to_injected_loop`：在调用线程没有 running loop 的
   条件下走真实 `_on_alert` 路径，确认 Flashscore refresh 被提交到注入的 kernel loop 并实际进入。
@@ -68,7 +70,9 @@
 
 ## 用例(摘要)
 
-### matching-game-result：比赛结果通知（设计验收，待实现）
+### matching-game-result：比赛结果通知（离线验收）
+
+`test_actor.py` 复用真实 Flashscore 解析器及 NT MessageBus，覆盖中断、先终场后补胜方、结果先于清理及重复快照。
 
 | 编号 | 前置和输入 | 步骤 | 验收 |
 |---|---|---|---|

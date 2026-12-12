@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from nautilus_trader.model.identifiers import InstrumentId
 from src.arbitrage.strategy.actions.consecutive_trigger_gate import ConsecutiveTriggerGateAction
 from src.arbitrage.strategy.consecutive_triggers import ConsecutiveTriggerStore
 from tests.arbitrage.strategy._live_state import live_context
@@ -174,6 +175,18 @@ def test_tie_break_score_fails_closed_without_record(score):
 
     assert current.scratch["candidates"] == []
     assert store.history("p", "pre_rebate") == ()
+
+
+def test_next_gen_tiebreak_is_excluded_from_trigger_history():
+    ctx = _ctx(score="3-3(2-1)")
+    oe = InstrumentId.from_str("O.ORBITEXCH")
+    ctx.cache._instruments[str(oe)] = SimpleNamespace(competition_name="ATP Next Gen Finals")
+    ctx.pair_registry.register("p", ["A.POLYMARKET", str(oe)], game_id=7)
+
+    _run(ctx, required_hits=1)
+
+    assert ctx.scratch["candidates"] == []
+    assert ctx.consecutive_trigger_store.history("p", "pre_rebate") == ()
 
 
 @pytest.mark.parametrize("score", ["", "bad score"])

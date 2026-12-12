@@ -9,7 +9,7 @@
 
 ArbConfig schema(msgspec)+ JSON loader + env 凭证注入。
 
-- ✅ `test_loader.py`(57):JSON 解析 / 默认值 / config 包导出当前 schema 类型 / `arb_config.example.json` 不写 `data_sources` 但获得 PMSPORTS 默认值 / 未知字段统一 schema mismatch(含旧 `risk.share/max_leg_share/fx`、`risk.global_sl`、risk 健康/override 死字段、OE/SE 旧执行/浏览器/API 死字段、execution 旧 session/staleness 字段、PM 旧地址字段、旧 `strategy.signals`、无效顶层 enabled 开关) / 凭证 env 注入 / #276 代理不从 env 注入(JSON-only、三 venue 对称 `proxy_url`,未配置=None=直连) / env 缺失保 None / 凭证-JSON ConfigWarning / 错误路径(文件不存在 / 无效 JSON / schema 不匹配 / `venues` 或单 venue section 显式非 object)
+- ✅ `test_loader.py`(57):JSON 解析 / 默认值 / config 包导出当前 schema 类型 / 省略 `data_sources` 时通过临时配置验证 PMSPORTS 默认值 / 未知字段统一 schema mismatch(含旧 `risk.share/max_leg_share/fx`、`risk.global_sl`、risk 健康/override 死字段、OE/SE 旧执行/浏览器/API 死字段、execution 旧 session/staleness 字段、PM 旧地址字段、旧 `strategy.signals`、无效顶层 enabled 开关) / 凭证 env 注入 / #276 代理不从 env 注入(JSON-only、三 venue 对称 `proxy_url`,未配置=None=直连) / env 缺失保 None / 凭证-JSON ConfigWarning / 错误路径(文件不存在 / 无效 JSON / schema 不匹配 / `venues` 或单 venue section 显式非 object)
   - `matching.competition_group_by_sport` 为默认空字典；显式配置可解析，省略时兼容旧配置。
 
 ## Slice 4 落地(2026-05-28 #43)

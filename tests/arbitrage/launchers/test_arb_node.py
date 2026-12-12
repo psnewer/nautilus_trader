@@ -873,6 +873,15 @@ def _add_actors_setup(monkeypatch, *, pm_provider=None, oe_provider=None):
     )
 
 
+_BOUND_STRATEGIES = {
+    "strategies": {"a": {"arbitrage_tree": {}}, "b": {"arbitrage_tree": {}}},
+    "bindings": [
+        {"scope": "sport:Tennis", "strategy_id": "a"},
+        {"scope": "competition:ATP", "strategy_id": "b"},
+    ],
+}
+
+
 def test_add_actors_registers_matching_actor_and_evaluator_strategy(monkeypatch):
     """#58(slice A):InstrumentRefresher 退役(发现迁 DataClient 原生 _update_instruments)→
     add_actors 装 MarketMatchingActor + StrategyEvaluator Strategy。"""
@@ -881,10 +890,10 @@ def test_add_actors_registers_matching_actor_and_evaluator_strategy(monkeypatch)
     node = MagicMock()
     node.kernel.portfolio = MagicMock(name="portfolio")
 
-    arb_node.add_actors(node, _cfg(), pair_registry=PairRegistry())
+    arb_node.add_actors(node, _cfg(strategy=_BOUND_STRATEGIES), pair_registry=PairRegistry())
 
-    assert node.trader.add_actor.call_count == 1
-    assert node.trader.add_strategy.call_count == 1
+    assert node.trader.add_actor.call_count == 2
+    assert node.trader.add_strategy.call_count == 2
 
 
 def test_add_actors_injects_trading_node_loop_into_matching_actor(monkeypatch):
@@ -897,7 +906,7 @@ def test_add_actors_injects_trading_node_loop_into_matching_actor(monkeypatch):
 
     arb_node.add_actors(node, _cfg(), pair_registry=PairRegistry())
 
-    matching_actor = node.trader.add_actor.call_args.args[0]
+    matching_actor = node.trader.add_actor.call_args_list[0].args[0]
     assert matching_actor._loop is node_loop
 
 
@@ -909,8 +918,8 @@ def test_add_actors_skips_web_gateway_when_disabled(monkeypatch):
 
     arb_node.add_actors(node, _cfg(), pair_registry=PairRegistry())
 
-    assert node.trader.add_actor.call_count == 1
-    assert node.trader.add_strategy.call_count == 1
+    assert node.trader.add_actor.call_count == 2
+    node.trader.add_strategy.assert_not_called()
 
 
 def test_add_actors_wires_web_gateway_when_enabled(monkeypatch):
@@ -924,8 +933,8 @@ def test_add_actors_wires_web_gateway_when_enabled(monkeypatch):
 
     arb_node.add_actors(node, _cfg(web={"enabled": True}), pair_registry=PairRegistry())
 
-    assert node.trader.add_actor.call_count == 2
-    assert node.trader.add_strategy.call_count == 1
+    assert node.trader.add_actor.call_count == 3
+    node.trader.add_strategy.assert_not_called()
     web_actor = node.trader.add_actor.call_args_list[-1].args[0]
     assert isinstance(web_actor, WebGatewayActor)
     assert web_actor._risk_engine is risk_sentinel
@@ -937,7 +946,7 @@ def test_add_actors_strategy_evaluator_receives_portfolio_from_kernel(monkeypatc
     portfolio_sentinel = MagicMock(name="portfolio_sentinel")
     node.kernel.portfolio = portfolio_sentinel
 
-    arb_node.add_actors(node, _cfg(), pair_registry=PairRegistry())
+    arb_node.add_actors(node, _cfg(strategy=_BOUND_STRATEGIES), pair_registry=PairRegistry())
 
     strategy_evaluator = node.trader.add_strategy.call_args.args[0]
     assert strategy_evaluator._portfolio is portfolio_sentinel
@@ -989,7 +998,7 @@ def test_add_actors_wires_strategy_evaluator_with_real_is_pair_executing(monkeyp
     pm_client = MagicMock(); pm_client._pair_execution_active = lambda pair_id, resolve: state["active"]
     node.kernel.exec_engine._clients = {"PM": pm_client}
 
-    arb_node.add_actors(node, _cfg(), pair_registry=PairRegistry())
+    arb_node.add_actors(node, _cfg(strategy=_BOUND_STRATEGIES), pair_registry=PairRegistry())
 
     strategy_evaluator = node.trader.add_strategy.call_args.args[0]
     assert strategy_evaluator._is_pair_executing("ATP|A|B") is True

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 
+from src.arbitrage.common.tennis_score import tennis_tiebreak_at
 from src.arbitrage.strategy.actions.score_selection import _SCORE_PART
 
 
@@ -69,9 +70,9 @@ def score_key(score: str) -> tuple[tuple[int, int, int | None, int | None], ...]
     return tuple(result) or None
 
 
-def tie_break_in_progress(value) -> bool:
+def tie_break_in_progress(value, set_games: int) -> bool:
     left, right, _, _ = value[-1]
-    return left == right == 6
+    return left == right == tennis_tiebreak_at(set_games)
 
 
 def same_set(previous_score, current_score) -> bool:

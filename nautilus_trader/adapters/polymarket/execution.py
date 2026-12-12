@@ -17,9 +17,11 @@ import asyncio
 import json
 from collections import OrderedDict
 from collections import defaultdict
+from contextvars import ContextVar
 from decimal import Decimal
 from decimal import InvalidOperation
 from typing import Any
+from typing import cast
 
 import msgspec
 from py_clob_client_v2 import BalanceAllowanceParams
@@ -30,6 +32,7 @@ from py_clob_client_v2 import OrderArgs
 from py_clob_client_v2 import OrderMarketCancelParams
 from py_clob_client_v2 import OrderPayload
 from py_clob_client_v2 import PartialCreateOrderOptions
+from py_clob_client_v2 import TickSize
 from py_clob_client_v2 import TradeParams
 from py_clob_client_v2.clob_types import AssetType
 from py_clob_client_v2.clob_types import OrderType as PolyOrderType
@@ -145,6 +148,31 @@ def _parse_position_avg_price(position: dict[str, Any]) -> Decimal | None:
         return Decimal(str(avg_price))
     except (InvalidOperation, ValueError):
         return None
+
+
+_SIGNING_TICK: ContextVar[tuple[str, TickSize] | None] = ContextVar(
+    "polymarket_signing_tick", default=None,
+)
+
+
+def polymarket_signing_tick(asset_id: str) -> TickSize | None:
+    current = _SIGNING_TICK.get()
+    return current[1] if current is not None and current[0] == asset_id else None
+
+
+async def sign_polymarket_order(create_order, order_args, instrument, **kwargs):
+    """将本次订单在 NT Cache 读取的步长传给 SDK 构单线程。"""
+    increment = getattr(instrument, "price_increment", None)
+    tick = None
+    if increment is not None:
+        asset_id = order_args.position_id or order_args.token_id
+        tick_size = cast(TickSize, format(Decimal(str(increment)).normalize(), "f"))
+        tick = (asset_id, tick_size)
+    token = _SIGNING_TICK.set(tick)
+    try:
+        return await asyncio.to_thread(create_order, order_args, **kwargs)
+    finally:
+        _SIGNING_TICK.reset(token)
 
 
 def polymarket_order_asset(instrument_id, instrument) -> dict[str, str]:
@@ -1610,9 +1638,10 @@ class PolymarketExecutionClient(LiveExecutionClient):
                 neg_risk = self._get_neg_risk_for_instrument(instrument)
                 options = PartialCreateOrderOptions(neg_risk=neg_risk)
 
-                signed_order = await asyncio.to_thread(
+                signed_order = await sign_polymarket_order(
                     self._http_client.create_order,
                     order_args,
+                    instrument,
                     options=options,
                 )
 
@@ -1798,9 +1827,10 @@ class PolymarketExecutionClient(LiveExecutionClient):
         neg_risk = self._get_neg_risk_for_instrument(instrument)
         options = PartialCreateOrderOptions(neg_risk=neg_risk)
         signing_start = self._clock.timestamp()
-        signed_order = await asyncio.to_thread(
+        signed_order = await sign_polymarket_order(
             self._http_client.create_market_order,
             market_order_args,
+            instrument,
             options=options,
         )
         interval = self._clock.timestamp() - signing_start
@@ -1864,9 +1894,10 @@ class PolymarketExecutionClient(LiveExecutionClient):
         neg_risk = self._get_neg_risk_for_instrument(instrument)
         options = PartialCreateOrderOptions(neg_risk=neg_risk)
         signing_start = self._clock.timestamp()
-        signed_order = await asyncio.to_thread(
+        signed_order = await sign_polymarket_order(
             self._http_client.create_order,
             order_args,
+            instrument,
             options=options,
         )
         interval = self._clock.timestamp() - signing_start

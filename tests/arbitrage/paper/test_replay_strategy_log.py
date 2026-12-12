@@ -179,3 +179,67 @@ async def test_recovery_order_keeps_production_profit_gate_exception() -> None:
         assert reason == ""
     finally:
         await paper.close()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_replay_orders_frames_across_matches_before_applying_result(tmp_path, monkeypatch):
+    from scripts.arbitrage_audit.replay_strategy_log import _load_match_outcomes
+    from scripts.arbitrage_audit.replay_strategy_log import _replay_dynamic
+    from src.arbitrage.strategy import registry as registry_module
+    from src.arbitrage.strategy.bool_expr import AndExpr
+    from src.arbitrage.strategy.bool_expr import OrExpr
+    from src.arbitrage.strategy.condition import Action
+    from src.arbitrage.strategy.condition import Condition
+    from src.arbitrage.strategy.registry import BindingDecision
+    from src.arbitrage.strategy.registry import Strategy
+    from src.arbitrage.strategy.registry import StrategyRegistry
+
+    log = tmp_path / "nohup.out"
+    line = (
+        "2026-12-12T09:00:00.000000002Z [INFO] Match outcome confirmed: game=999 "
+        "winner=away source=FLASHSCORE event_id=e1 scopes=(('finished', 'ATP', 'Tennis'),)\n"
+    )
+    log.write_text(line + line)
+    outcomes = _load_match_outcomes(log)
+    assert len(outcomes) == 1
+    timestamp = outcomes[0].ts_event
+    seen = []
+
+    class RecordStrategy(Action):
+        def __init__(self, label):
+            self.label = label
+
+        async def execute(self, ctx):
+            seen.append((ctx.pair_id, self.label))
+
+    registry = StrategyRegistry()
+    for label in ("old", "new"):
+        definition = Strategy(
+            "sport:Tennis", Condition(self_hits=AndExpr(), actions=[RecordStrategy(label)]),
+            Condition(self_hits=OrExpr()),
+            metadata={"id": label},
+        )
+        registry.add_definition(definition)
+        if label == "old":
+            registry.register_sport("Tennis", definition)
+    monkeypatch.setitem(
+        registry_module._DECISIONS, "switch",
+        BindingDecision(lambda params, ids: {}, lambda result, active, data, params: ("new", data)),
+    )
+    registry.configure_decision("sport:Tennis", "old", {"type": "switch"})
+
+    config = {"arbitrage": {"share": 5.0, "max_leg_share": 5.0, "fx": 1.0}}
+    inputs = {
+        "Tennis|A|B": (
+            "Tennis|A|B", 100, {timestamp + 1: ("MatchedPair", "[]")},
+            [], [], [], [], set(), {}, config, "ATP",
+        ),
+        "Tennis|C|D": (
+            "Tennis|C|D", 200, {timestamp - 1: ("MatchedPair", "[]")},
+            [], [], [], [], set(), {}, config, "ATP",
+        ),
+    }
+    results = await _replay_dynamic(inputs, registry, outcomes)
+
+    assert set(results) == set(inputs)
+    assert seen == [("Tennis|C|D", "old"), ("Tennis|A|B", "new")]

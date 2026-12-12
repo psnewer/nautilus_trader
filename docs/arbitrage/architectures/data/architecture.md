@@ -52,6 +52,7 @@ flowchart LR
   详见 [`../paper/architecture.md`](../paper/architecture.md)。v2 SDK 的进程级共享 HTTP
   client 保留真实 PM proxy 作为默认 transport，仅对 loopback URL 挂直连 transport，
   因而同进程的 PM DataClient 不会被 paper ExecClient 改成 localhost 或绕过既有代理。
+- PM 收到 `tick_size_change` 时更新对应 instrument 的 `price_increment` 和价格精度，再按新步长处理盘口。执行侧对这份 Cache 数据的消费见 [执行 §3.1](../execution/architecture.md)。
 - PM HTTP/CLOB client 由 `get_polymarket_http_client()` 统一构造为 `py_clob_client_v2.ClobClient`(#97)。#98 起该 factory 同时把 `venues.polymarket.proxy_url` 接到 v2 SDK 的共享 HTTP transport,确保 PM Data/Provider 的 CLOB REST 读取与 PM WS 使用同一显式路由;#276 起无论显式与否均 `trust_env=False`(未配置=直连,不读进程代理;曾因 arb_factories 覆写工厂漏传 `proxy_url` 致 CLOB REST 直连超时,已修并由 factory 测试钉住)。共享 `HTTPTransport(retries=1)` 只重试一次连接建立错误(`ConnectError` / `ConnectTimeout`),Data/Provider 与 Execution CLOB 请求共用;上层业务 retry 仍归 Execution config。DataClient 不执行 geoblock 拦截;geoblock 只约束 PM Execution 真下单 preflight。DataClient 行为不变:仍只使用该 client 的 market/public/provider 能力,行情输出仍为 NT 标准 `OrderBookDelta(s)`。
 - Gamma discovery(PM `ArbPolymarketInstrumentProvider` 与 PMSPORTS `PolymarketSportsInstrumentProvider`)与 CLOB 同路由(#274):两 provider 的普通请求统一走 `common/gamma_markets.fetch_gamma_json`，series events 统一走 `fetch_gamma_events_keyset` 的20条游标分页；底层均为 factory 注入的 NT pyo3 `HttpClient(timeout_secs=30, proxy_url=venues.polymarket.proxy_url)`(PMSPORTS 侧 proxy 经 dispatcher `to_sports_data_client_config` 传入;#276 crate 补丁后 `proxy_url=None` 强制直连不读 env)。不再各自裸建 `httpx.AsyncClient`。discovery 失败仍 fail-soft：keyset 任意页失败则该 series 本轮返回0，不发布部分结果，下轮周期发现再试，cache 保留 last-good。
 

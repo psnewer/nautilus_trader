@@ -7,8 +7,11 @@ import pytest
 
 from nautilus_trader.model.identifiers import InstrumentId
 from src.arbitrage.strategy.actions.candi_select import CandiSelectAction
+from src.arbitrage.strategy.actions.current_set_game_selection import CurrentSetGameSelectionAction
 from src.arbitrage.strategy.actions.score_selection import ScoreSelectionAction
 from src.arbitrage.strategy.actions.score_selection import _compare_score
+from src.arbitrage.strategy.actions.serve_gate import server_role_at_score
+from src.arbitrage.strategy.actions.set_selection import SetSelectionAction
 from tests.arbitrage.strategy._live_state import live_context
 
 
@@ -34,14 +37,18 @@ def _run(coro):
         asyncio.set_event_loop(asyncio.new_event_loop())
 
 
-def _ctx(score="6-4, 2-3", *, constraints=None):
+def _ctx(score="6-4, 2-3", *, constraints=None, oe_competition=None):
+    infos = dict(_INFOS)
+    if oe_competition is not None:
+        infos["O.ORBITEXCH"] = {}
     ctx = live_context(
-        infos=_INFOS,
-        instrument_ids=list(_INFOS),
+        infos=infos,
         sports_store=_SportsStore(score),
         constraints=constraints,
     )
-    ctx.pair_registry.register(ctx.pair_id, list(_INFOS), game_id=42)
+    ctx.pair_registry.register(ctx.pair_id, list(infos), game_id=42)
+    if oe_competition is not None:
+        ctx.cache.instrument(InstrumentId.from_str("O.ORBITEXCH")).competition_name = oe_competition
     legs = [
         {"instrument_id": "H.POLYMARKET", "side": "BUY", "claim": "yes"},
         {"instrument_id": "A.POLYMARKET", "side": "BUY", "claim": "no"},
@@ -51,6 +58,44 @@ def _ctx(score="6-4, 2-3", *, constraints=None):
     ctx.scratch["selected_candidate"] = {"candidate_id": "chosen", "rate": 0.1, "legs": legs}
     ctx.scratch["legs"] = legs
     return ctx
+
+
+@pytest.mark.parametrize("winning_score", ["4-0", "4-1", "4-2", "4-3(8-6)"])
+def test_next_gen_score_gates_recognize_completed_short_sets(winning_score):
+    competition = "ATP nExTGen Finals - Jeddah"
+    score = f"1-4, {winning_score}"
+    for action in (ScoreSelectionAction(standing="draw"), SetSelectionAction(standing="draw")):
+        ctx = _ctx(score, oe_competition=competition)
+        _run(action.execute(ctx))
+        assert len(ctx.scratch["legs"]) == 4
+
+    ctx = _ctx(score, oe_competition=competition)
+    _run(CurrentSetGameSelectionAction(standing="win|draw|lose").execute(ctx))
+    assert ctx.scratch["legs"] == []
+
+
+@pytest.mark.parametrize("score", ["3-3", "3-3(7-8)"])
+@pytest.mark.parametrize("action_type", [ScoreSelectionAction, CurrentSetGameSelectionAction])
+def test_next_gen_tiebreak_uses_existing_action_switch(score, action_type):
+    ctx = _ctx(score, oe_competition="ATP - Next Gen Finals")
+    _run(action_type(standing="draw", tie_break=True).execute(ctx))
+    assert len(ctx.scratch["legs"]) == 4
+
+    ctx = _ctx(score, oe_competition="ATP - Next Gen Finals")
+    _run(action_type(standing="draw", tie_break=False).execute(ctx))
+    assert ctx.scratch["legs"] == []
+
+    ctx = _ctx(score, oe_competition="ATP Main Tour")
+    ctx.cache.instrument(InstrumentId.from_str("H.POLYMARKET")).competition_name = "Next Gen"
+    _run(action_type(standing="draw", tie_break=False).execute(ctx))
+    assert len(ctx.scratch["legs"]) == 4
+
+
+def test_next_gen_serve_after_short_set_and_during_tiebreak():
+    ctx = _ctx(oe_competition="Next Gen ATP Finals")
+    assert server_role_at_score("home", "4-3(8-6)", set_games=ctx.set_games) is None
+    assert server_role_at_score("home", "4-3(8-6), 0-0", set_games=ctx.set_games) == "away"
+    assert server_role_at_score("home", "4-3(8-6), 3-3", set_games=ctx.set_games) is None
 
 
 def test_win_draw_combination_keeps_winning_instrument_for_both_order_sides():

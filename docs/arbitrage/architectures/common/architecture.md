@@ -154,6 +154,13 @@ candidate 差分与等待新帧语义见 matching §4.2.1，OE 页动作见 data
 只有明确的 `inPlay=false` 或 PMS PRE 才构成赛前证据。完整多源生产、生命周期与消费契约见
 `_cross-cutting/sports-event-anchor.md`；common 只拥有 codec 与单调写入 API。
 
+### 3.4 网球计分规则
+
+`tennis_score.py` 从 PairRegistry 的可交易腿定位 OE instrument，读取其原始 `competition_name`。
+名称不区分大小写地包含 `Next` 时，每盘先到 4 局者赢盘，`3-3` 进入抢七，盘分可为 `4-0` 至
+`4-3` 或反向比分。其他赛事和缺少 OE 元数据的 pair 使用常规六局制，`6-6` 进入抢七。
+赛制由赛事名自动判定，无配置字段。Strategy 与 Matching 共用这套完整盘和抢七判定。
+
 ## 4. 控制台命令(`control.py`,#119)
 
 `src/arbitrage/common/control.py` = Web 控制台 → 组件的运行时控制命令(topic 常量 + frozen dataclass):

@@ -22,6 +22,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from hashlib import sha256
 from pathlib import Path
 
 from py_clob_client_v2 import BalanceAllowanceParams
@@ -73,6 +74,7 @@ from src.arbitrage.config.dispatcher import to_web_gateway_config
 from src.arbitrage.matching.actor import MarketMatchingActor
 from src.arbitrage.matching.actor import _RuntimeDeps as MatchingDeps
 from src.arbitrage.strategy.actor import StrategyEvaluator
+from src.arbitrage.strategy.router import StrategyRouter
 from src.arbitrage.strategy.actor import _RuntimeDeps as StrategyDeps
 from src.arbitrage.web.actor import WebGatewayActor
 from src.arbitrage.web.actor import WebGatewayDeps
@@ -382,21 +384,36 @@ def add_actors(
         ),
     )
 
-    # StrategyEvaluator:消费 MatchedPair / OrderBookDeltas + 评估 Strategy 树
-    node.trader.add_strategy(
-        StrategyEvaluator(
-            config=to_strategy_evaluator_config(cfg),
+    registry = to_strategy_registry(cfg)
+    strategy_config = to_strategy_evaluator_config(cfg)
+    router = StrategyRouter(
+        pair_registry,
+        registry,
+        to_arbitrage_params(cfg),
+        log_evaluations=strategy_config.log_evaluations,
+    )
+    node.trader.add_actor(router)
+    for strategy_id, definition in sorted(registry.definitions().items()):
+        order_id_tag = sha256(strategy_id.encode()).hexdigest()[:16]
+        evaluator = StrategyEvaluator(
+            config=type(strategy_config)(
+                strategy_id=strategy_config.strategy_id,
+                order_id_tag=order_id_tag,
+                log_evaluations=strategy_config.log_evaluations,
+            ),
             deps=StrategyDeps(
                 pair_registry=pair_registry,
-                strategy_registry=to_strategy_registry(cfg),
+                strategy_registry=registry,
                 portfolio=node.kernel.portfolio,
                 is_pair_executing=_make_is_pair_executing(node, pair_registry),  # §7.5(#316):桥到 exec client per-pair session
                 loop=loop,
-                arbitrage_params=to_arbitrage_params(cfg),  # Web Arbitrage 运行时默认 share/max_leg_share/fx
+                router=router,
+                definition=definition,
                 pair_inflight=pair_inflight,        # §7:per-pair 评估串行(#261:execution 不再共享)
             ),
-        ),
-    )
+        )
+        node.trader.add_strategy(evaluator)
+        router.add_evaluator(strategy_id, evaluator)
 
     # WebGatewayActor(Step 7):只读监控网关。默认关闭 → enabled=false 时根本不构造/不占端口。
     if cfg.web.enabled:

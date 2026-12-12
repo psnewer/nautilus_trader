@@ -6,12 +6,12 @@ import logging
 
 from src.arbitrage.common.opportunity import order_origin
 from src.arbitrage.common.opportunity import order_score
+from src.arbitrage.common.tennis_score import tennis_set_complete
 from src.arbitrage.strategy.actions.score_selection import _SCORE_PART
 from src.arbitrage.strategy.actions.score_selection import ScoreSelectionAction
 from src.arbitrage.strategy.actions.score_selection import _pair_roles
 from src.arbitrage.strategy.actions.score_selection import _should_keep
 from src.arbitrage.strategy.actions.score_selection import _side_role
-from src.arbitrage.strategy.actions.score_selection import _unit_is_complete
 from src.arbitrage.strategy.checks.quote_legs import pair_instrument_ids
 from src.arbitrage.strategy.checks.quote_legs import pair_positions
 from src.arbitrage.strategy.condition import EvalContext
@@ -55,20 +55,16 @@ class SetSelectionAction(ScoreSelectionAction):
         if not matches or any(match is None for match in matches):
             return {}
         parsed = [
-            (
-                int(match.group(1)),
-                int(match.group(2)),
-                int(match.group(3)) if match.group(3) is not None else None,
-                int(match.group(4)) if match.group(4) is not None else None,
-            )
+            (int(match.group(1)), int(match.group(2)))
             for match in matches
             if match is not None
         ]
-        completed = parsed if _unit_is_complete(parsed[-1]) else parsed[:-1]
-        if any(not _unit_is_complete(unit) for unit in completed):
+        set_games = ctx.set_games
+        completed = parsed if tennis_set_complete(*parsed[-1], set_games) else parsed[:-1]
+        if any(not tennis_set_complete(left, right, set_games) for left, right in completed):
             return {}
-        home_sets = sum(left > right for left, right, _, _ in completed)
-        away_sets = sum(left < right for left, right, _, _ in completed)
+        home_sets = sum(left > right for left, right in completed)
+        away_sets = sum(left < right for left, right in completed)
         if home_sets > away_sets:
             return {"home": "win", "away": "lose"}
         if home_sets < away_sets:

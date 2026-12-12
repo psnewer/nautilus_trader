@@ -125,7 +125,9 @@ def test_tick_size_change_rebuilds_local_book_precision(event_loop) -> None:
         name="TEST-POLYMARKET",
     )
 
-    instrument_old = _make_binary_option("0.01")
+    instrument_old = _make_binary_option(
+        "0.01", InstrumentId.from_str("0xMARKET-0xASSET.POLYMARKET"),
+    )
     client._cache.add_instrument(instrument_old)
     client._add_subscription_quote_ticks(instrument_old.id)
 
@@ -160,6 +162,7 @@ def test_tick_size_change_rebuilds_local_book_precision(event_loop) -> None:
 
     cached_instrument = client._cache.instrument(instrument_id)
     assert cached_instrument is not None
+    assert cached_instrument.price_increment == Price.from_str("0.001")
     assert cached_instrument.price_precision == 3
 
     rebuilt_book = client._local_books[instrument_id]
@@ -214,6 +217,7 @@ def _make_client_for_auto_load(
     client._ws_client = MagicMock()
     client._ws_client.is_connected = MagicMock(return_value=True)
     client._ws_client.subscribe = AsyncMock()
+    client._ws_client.disconnect = AsyncMock()
     client._ws_client.add_subscription = MagicMock()
 
     return client, provider

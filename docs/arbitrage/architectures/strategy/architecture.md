@@ -9,7 +9,8 @@
 
 | 件 | 基类 / 角色 | 职责 |
 |---|---|---|
-| `StrategyEvaluator` | NT `Strategy` | 唯一运行时策略:行情事件驱动 arb+comp 树；订单完整成交或部分成交后的撤单/过期驱动可选 `order_filled_tree`；PMS phase 仅维护状态、开赛价与 ended 回收；所有订单经原生 `submit_order` |
+| `StrategyRouter` | NT `Actor` | 维护公共订阅和价格状态，按场次与绑定派发评估，消费比赛结果 |
+| `StrategyEvaluator` | NT `Strategy` | 每份可选配置一个实例。评估其条件树，经原生 API 提交和撤单，处理实例所属订单与仓位回报 |
 | `StrategyRegistry` | 普通类 | 按 scope 索引策略;`get_for(pair_id) → Strategy or None`,按**挂载存在锁定**:具体比赛挂了就锁定本 scope,即使没命中也**不降级**(Q21-a) |
 | `Strategy` | 领域 dataclass | `{ scope_key, arbitrage_tree, compensation_tree, order_filled_tree?, metadata }`；仅是配置树，不逐个注册为 NT Strategy |
 | `Condition` | dataclass | `{ self_hits: BoolExpr, sub_conditions: list[Condition], checktion: CheckExpr, actions: list[Action] }` |
@@ -35,14 +36,15 @@ flowchart TB
     OBK[OrderBookDelta]
     MP[MatchedPair]
     TERM[OrderFilled / OrderCanceled / OrderExpired]
-    EXT["PMS phase<br/>状态/生命周期"]
+    EXT["比分 / 阶段"]
+    OUT["已确认比赛结果"]
   end
-  OBK & MP --> EVA[StrategyEvaluator<br/>NT Strategy]
-  TERM -->|含最终成交量| FILL[order_filled_tree]
-  EXT -.不触发 evaluate.-> LIFE[开赛价采集 / ended 回收]
-  EVA -->|查 pair_id| PR[(PairRegistry)]
-  EVA -->|按 scope 优先级| SR[(StrategyRegistry)]
-  SR -->|Strategy or None| EVA
+  OBK & MP & EXT --> ROUTER[StrategyRouter<br/>NT Actor]
+  OUT --> ROUTER
+  TERM -->|所属实例 / 最终成交量| FILL[order_filled_tree]
+  ROUTER -->|查 pair_id| PR[(PairRegistry)]
+  ROUTER -->|按 scope 优先级选策| SR[(StrategyRegistry)]
+  ROUTER -->|MessageBus.send| EVA[选中的 StrategyEvaluator]
   EVA -->|Q19 mutex 检查| EXEC{execution_active?}
   EXEC -->|是 跳过本轮| END[end]
   EXEC -->|否| BASE[记录 pair order/position digests]
@@ -174,7 +176,7 @@ class StrategyRegistry:
         return self._by_sport.get(sport)
 ```
 
-#### 3.3.1 动态策略绑定（设计草案，2026-12-11，待确认）
+#### 3.3.1 动态策略绑定（2026-12-12，已实现）
 
 `StrategyRegistry` 按规范化的 `scope` 持有每条绑定。本设计延伸现有优先级 `pair > competition > sport`。每轮评估在调度时读取该场适用的绑定和策略实例。
 
@@ -195,13 +197,14 @@ class StrategyRegistry:
 ```
 
 - `strategy_id` 是启动策略。省略 `decision` 即为固定绑定。配置了 `decision` 时，`type` 查已注册的函数，`params` 由该函数定义和校验。装载时检查重复 scope、未知函数、参数和引用的策略 ID。
-- 路由 Actor 订阅独立的 [比赛结果事件](../matching/architecture.md#451-比赛结果通知设计草案2026-12-11待确认)，在结果回调中同步交给 `StrategyRegistry`。Registry 调用匹配绑定内的 `decision`。函数接口为 `decide(result, current_strategy_id, data, params) -> (next_strategy_id, next_data)`。函数读取本绑定的数据快照并返回整组新状态。返回当前策略 ID 可以只更新统计。行情和比分回调只读取当前选择。
+- 路由 Actor 订阅独立的 [比赛结果事件](../matching/architecture.md#451-比赛结果通知2026-12-12已实现)，在结果回调中同步交给 `StrategyRegistry`。Registry 调用匹配绑定内的 `decision`。函数接口为 `decide(result, current_strategy_id, data, params) -> (next_strategy_id, next_data)`。函数读取本绑定的数据快照并返回整组新状态。返回当前策略 ID 可以只更新统计。行情和比分回调只读取当前选择。
 - 同一结果交给每条匹配的动态绑定。比如 ATP 的一场比赛可以分别更新 `competition:ATP` 和 `sport:Tennis` 的统计。Registry 在处理当前结果时合并同场多个 pair 命中的相同 scope，每条绑定执行一次。源事件按 `game_id` 去重由 Matching 负责。
 - Registry 校验返回的策略 ID 和数据后，一次替换活动策略和私有数据。函数异常或返回无效时保留旧值，记录 scope、game_id 和错误原因，其余绑定继续处理。
+- 各轮评估共享 Registry 的只读选策快照。新增或移除动态绑定时直接更新快照。同场结果处理完所有匹配绑定后，如果有活动策略变化，立即更新一次快照。只更新统计时继续复用当前快照，已持有的快照保留原选择。
 
 **绑定状态的分配和回收**
 
-- Registry 在配置校验通过、装载动态 binding 时，为该 scope 分配一份进程内状态。初值为配置中的 `strategy_id` 和由决策函数初始化的私有 `data`。不同 scope 即使配置同一个函数，也各自初始化。固定绑定直接使用配置中的策略 ID。
+- Registry 在配置校验通过、装载动态 binding 时，为该 scope 分配一份进程内状态。初值为配置中的 `strategy_id` 和由 `initialize(params, strategy_ids) -> dict` 初始化的私有 `data`。函数在装载配置前通过 `register_binding_decision` 注册。不同 scope 即使配置同一个函数，也各自初始化。固定绑定直接使用配置中的策略 ID。
 - 每场 eviction 释放该场的路由状态。绑定的活动策略和私有统计继续跨场保留。私有数据的窗口或清理方式由决策函数定义。
 - 移除绑定或销毁 Registry 时，释放对应运行状态。重启后按配置重新初始化。
 
@@ -209,12 +212,12 @@ class StrategyRegistry:
 
 - 当前无挂单且从未持仓的比赛，从下一次评估调度开始读取新选择。已调度的一轮保留其策略快照。
 - 本场出现有效挂单或首次形成仓位时，按 `game_id` 保存当时的绑定选策快照。有挂单期间继续使用该快照。所有挂单未成交即撤销、拒绝或过期，且本场从未持仓时，释放快照，下一轮恢复读取 binding。只要本场曾经持仓，快照就保留到赛事清理，即使仓位已经平掉。
-- 同场多个市场按各自的 scope 优先级在这份快照中查找。新计划在提交边界检查当前场次归属，避免在已有挂单或持仓历史的场次混用策略。已有挂单的成交终态树、撤单及仓位补偿按本场保留的策略处理。
-- 运行时从已知活动挂单和仓位历史恢复状态。已有数据缺少原配置策略 ID 时，在首次换策前记录当前可解析的策略作为接手起点。跨重启精确恢复历史策略需要保存场次快照，存储方案待确认。
+- 同场多个市场按各自的 scope 优先级在这份快照中查找。新计划在执行前检查场次归属。发送后、交易所回报前临时保留快照约束后续提交，首次确认有挂单或成交后才用于路由。全部失败或取消且从未持仓时释放。已有挂单的成交终态树、撤单及仓位补偿按本场保留的策略处理。
+- 首次匹配时从 NT Cache 中可归属到现有实例的活动挂单和仓位恢复场次状态。完整场次快照仅保存在进程内。
 
-#### 3.3.2 使用 NT 原生实例的事件路由方案（设计草案，2026-12-11，待确认）
+#### 3.3.2 使用 NT 原生实例的事件路由（2026-12-12，已实现）
 
-从现有单实例 `StrategyEvaluator` 拆出一层公共路由。所有配置策略沿用同一个 NT Strategy 实现类。每个可选的配置 `strategy_id` 由启动器创建一个常驻实例，加载对应的套利、补偿和成交终态树。实例有独立的 NT `StrategyId` 和 `OrderFactory`，可服务多场比赛。
+从现有单实例 `StrategyEvaluator` 拆出一层公共路由。所有配置策略沿用同一个 NT Strategy 实现类。每个可选的配置 `strategy_id` 由启动器创建一个常驻实例，加载对应的套利、补偿和成交终态树，调用 `Trader.add_strategy` 注册。实例有独立的 NT `StrategyId` 和 `OrderFactory`，可服务多场比赛。配置 ID 的 SHA-256 前 16 位用作订单 ID tag，配置顺序调整不影响原生 ID。
 
 | 组件 | 从现有路径承接的职责 |
 |---|---|
@@ -244,18 +247,15 @@ NT 仓位从开仓成交继承 `strategy_id`。订单与仓位回报沿 NT 原�
 
 1. 抽出公共路由和价格维护，先保留单个固定策略作为接收方。逐条对照盘口和比分回调、归一化后的执行计划及订阅回收。
 2. 启动器按配置策略 ID 装配多个原生实例，固定 binding 通过端点选择实例。验证评估只派发一次，订单与仓位回报进入所属实例，并沿用共享执行约束。
-3. 接入已确认比赛结果、`decision`、场次策略保留和延迟 eviction。动态策略回放按全日志时间推进 binding 状态，固定绑定回放仍可沿用逐场独立评估。
+3. 接入已确认比赛结果、`decision`、场次策略保留和延迟 eviction。动态回放按全日志时间推进 binding 状态，读取 `Match outcome confirmed` 记录，需提供评估场次的 game_id。固定绑定回放仍可逐场独立评估。
 
-### 3.4 `StrategyEvaluator`(NT `Strategy`,唯一运行时策略)
+### 3.4 `StrategyEvaluator` 原生策略实例
 
 运行时算法 `evaluate_tree_to_plan` 是 `condition.py` 的模块级异步函数；同步 `evaluate_tree`
 保留为结构求值兼容入口。两者与运行时 Strategy 解耦，Strategy 只做 orchestration：
 open-order baseline / 两树 gather / plan 选择 / fire。
 
-`strategy.enabled=false` 不卸载本 Strategy。原因是本 Strategy 还承担 `MatchedPair` 后
-`_ensure_obd_subscribed` 的 OBD 订阅桥职责;卸载会让 PM/OE 盘口不进入 cache。禁用策略时,
-配置 dispatcher 返回空 `StrategyRegistry`,Evaluator 仍订阅 OBD,但 `_route_eval` 查不到策略后 no-op,
-因此不会评估条件树或触发 Action/submit。
+禁用策略时，配置装载返回空 Registry。路由 Actor 继续维护公共盘口和比分订阅，启动器只为已装载的配置策略定义注册实例。
 
 ```python
 # condition.py(运行时入口；只生成计划，不提交或撤单)
@@ -284,23 +284,8 @@ async def evaluate_tree_to_plan(cond: Condition, ctx: EvalContext) -> EvalResult
 
 # actor.py
 class StrategyEvaluator(NTStrategy):
-    def __init__(self, config, deps): ...   # deps: pair_registry / strategy_registry / portfolio /
-                                            #       is_execution_active / loop
-
     def on_start(self):
-        # slice 10d(#52):msgbus 直订 — NT `subscribe_data` 强制 SubscribeData cmd 路由(需 client_id/instrument_id);
-        # MatchedPair 是组件间事件(MarketMatchingActor publish),走 msgbus broker。
-        self._msgbus.subscribe(topic=f"data.{MatchedPair.__name__}", handler=self.on_data)
-        # OrderBookDeltas 是 venue/instrument-tied,**slice 10d MVP 不预订**(MatchedPair 触发足以验全链路);
-        # MatchedPair fire 后按 per-iid 订阅；概率校验通路按 matching 的 managed handoff 契约
-        # 使用 managed=False，关闭校验时使用 managed=True 首次建立 book。
-        # 只订 tradable_instrument_ids;PMSPORTS 等 non-tradable anchor 不订,旧 PM/OE 字段不作为 fallback。
-        # SportsGameUpdate 按场只订 score；比分或 phase 变化均由该通道触发一次(§3.8.1)
-
-    def on_data(self, data):
-        # 1. _extract_evaluation_target(data) → (pair_id, sport, competition);MatchedPair 直读,
-        #    其它 event 经 PairRegistry + instrument.info 反查
-        # 2. 查 StrategyRegistry,有则 _create_task(self._evaluate_and_fire(strategy, pair_id))
+        self._msgbus.register(endpoint=self.evaluation_endpoint, handler=self._dispatch_eval)
 
     async def _evaluate_and_fire(self, strategy, pair_id):
         if self._is_pair_executing(pair_id): return    # §7.5(#316):本 pair 让路
@@ -341,14 +326,14 @@ class StrategyEvaluator(NTStrategy):
 - `on_order_canceled` / `on_order_expired`：只有终态订单的累计 `filled_qty > 0` 才触发，覆盖
   “先部分成交，后撤单/过期”的最终仓位。
 - 同一 pair 生命周期内，同一 `client_order_id` 最多调度一次，避免完整成交后迟到撤单等重复
-  终态再次执行树；pair ended 回收时一并删除去重集合。
+  终态再次执行树；收到 PairEvicted 后一并删除去重集合。
 
 NT ExecutionEngine 在发布订单事件给 Strategy 前已把 Order event 应用到订单 Cache，并已更新或
 创建对应 Position；PositionOpened/Changed/Closed 的回调消息可以稍后发布，但树从 Cache 读取到的
 订单与持仓已经是本次成交后的状态。
 
 终态树直接创建自己的 evaluate task，不读取行情 `_pair_inflight`，也不因当前 pair 处于 execution
-而跳过。任务计数只用于 ended 生命周期延迟回收 `PairPriceStore`，不承担门控。
+而跳过。任务计数用于 eviction 后延迟回收 `PairPriceStore`，不承担门控。
 其 `EvalContext` 额外提供：
 
 - `event_name`：真实终态事件类名（`OrderFilled` / `OrderCanceled` / `OrderExpired`）。
@@ -445,7 +430,8 @@ instrument id 排序，缺 book 或单侧顶价时写 `None`。这里只记录�
 
 | 类 | 接收 | 发布 |
 |---|---|---|
-| `StrategyEvaluator` | 行情机会:`OrderBookDeltas` / `MatchedPair` / score `SportsGameUpdate`；订单终态:`OrderFilled` / `OrderCanceled` / `OrderExpired`；状态通知:NT per-(game,phase) `SportsGameUpdate` | `submit_order` / `cancel_order`（经统一计划出口与 Risk/barrier）|
+| `StrategyRouter` | `MarketOrderBookDeltas`、`MatchedPair`、score `SportsGameUpdate`、`MatchOutcome`、`PairEvicted` | 定向评估请求 |
+| `StrategyEvaluator` | 定向评估请求、NT 原生订单与仓位回调 | `submit_order` / `cancel_order`（经统一计划出口与 Risk/barrier）|
 | `Action` 类 | (无订阅) | `submit_order` / `cancel_order`(NT 标准 client 接口)|
 
 ### 3.7 StateQuery/Check/Action 类型注册 + JSON loader
@@ -490,6 +476,11 @@ Condition 树,Q21 框架的"参数 first-class"特性配合 registry 实现了�
 
 具体策略需要 Check 算 derived 数据交给 Action 下单；状态查询则必须读取状态自然归属方的当前数据，
 不在 Strategy 内复制一套跨轮状态。
+
+比分门共用 common §3.4 的赛事计分规则。同一轮首次读取比分规则时由 `EvalContext` 解析，后续比分门复用。
+适用范围包括 `score_selection`、`set_selection`、`current_set_game_selection`、`serve_gate`、
+`consecutive_trigger_gate` 和 `order_cancel`。下文的普通赛制比分示例在短盘中按对应局数执行。
+两种赛制均沿用配置中的 `tie_break` 语义。短盘刚结束且下一盘比分尚未到达时，当前盘局分和常规局发球方均不可判定。
 
 | 数据类型 | 例子 | 落点 | 隔离 |
 |---|---|---|---|
@@ -625,24 +616,21 @@ share，decimal venue qty 继续由 Venue Registry 反算，不能直接把 shar
    `game_id_for_pair(pair_id)` 反查(matching 注册先于发布,同步时序安全),
    `subscribe_data(...SCORE...)`；同时自记 `game→OBD 腿` 映射。无 gid 的 pair 静默跳过。
    同一 score topic 的同步回调按优先级执行。`priority=5` 先维护开赛价（§3.8.2），
-   `priority=0` 的 `on_data` 随后处理生命周期和评估派发。释放该场订阅时解除两条回调。
+   `priority=0` 的 `on_data` 随后按场派发评估。释放该场订阅时解除两条回调。
 2. **score 触发、配置选叶**:比分或 phase 变化由 score 通道各发布一次，按 game 扇出该场全部 pair 并以
    `event_name=SportsGameUpdate` 评估套利/补偿两棵树；具体 sibling 是否消费由 `event` Check 决定。
-   首帧（包括从空状态到 `0-0`）发布一次；Strategy 不记录上次路由比分。ended 只做清理、不评估。
+   首帧（包括从空状态到 `0-0`）发布一次；Strategy 不记录上次路由比分。终场 score 帧跳过评估派发。
 3. **事件 payload 只负责状态与生命周期定位**。PMS processor 已先写详细状态与聚合 phase；需要比赛
    阶段的 `StateQuery` 经 `ctx.pair_registry` 定位 game_id，再从 `SportsPhaseStore` 查询当前
    `PRE/IN_PLAY/POST`。`SportsGameStateStore` 保留 PMS 最新完整比分/period 等详细状态及逐次不同比分
    历史；`latest_score` 从历史推断最后得分方，其它比分 Action 继续只读最新帧。
-4. **ended 释放**:ended 事件不评估策略，直接退订本场 sports 与该场各 pair 腿的 OBD
-   (自记映射,不依赖 registry)→ 与 matching 侧退订汇合归零 → NT 收尾 + 内存回收
-   (Store 条目、managed book;见 data §3.4.1)；若该 pair 已有评估 task，则沿用 pending-cleanup
-   在 task 完成后删除价格与 runtime 状态。
+4. **确认结果后释放**。Matching 发布确认结果并移除 pair 后通知路由 Actor。盘口订阅随使用它的最后一个 pair 释放，比分订阅随该场的最后一个 pair 释放。每个 pair 的价格和策略状态在相关任务全部完成后回收。
 5. Strategy 不冻结 sports state。PMS score 是独立评估触发源；OE/SE `inPlay` 仍只更新状态。
    每轮评估从 Store 读取最新 phase/score。
 
 #### 3.8.2 PM 初始/开赛/极值价格采集(#323/#341/#364/#367/#404/#513,已落地 · 离线已验证 · live-unvalidated · as-of 2026-11-28)
 
-`StrategyEvaluator` 组合 PM OBD、PMS phase 与 PairRegistry，把 market-level pair 的
+`StrategyRouter` 组合 PM OBD、PMS phase 与 PairRegistry，把 market-level pair 的
 `first_price/start_price/up_price/down_price` 写入 Cache-backed `PairPriceStore`（Store schema/API 见 common §3.1）。
 一个 3-way event 仍是 home/draw/away 三个 binary pair，每个 pair 按自身 `yes/no` outcomes
 独立保存，不聚合成 event 级价格。
@@ -698,7 +686,7 @@ done-callback 才 `delete(pair_id)` 并清 game 索引。无策略且没有在�
 
 #### 3.8.3 Pair 动态趋势基准(#356,已落地 · 离线已验证 · live-unvalidated · as-of 2026-08-21)
 
-`StrategyEvaluator` 在每个 tradable venue 的 market OBD 回调中，从 live Cache 读取该 pair 全部报价，按
+`StrategyRouter` 在每个 tradable venue 的 market OBD 回调中，从 live Cache 读取该 pair 全部报价，按
 canonical outcome 分组。每个 outcome 使用与 `mean_rebate` 相同的最优价口径：取所有 venue 中最低
 best-ask 隐含概率，相同概率按 `venue_preference_rank` 稳定排序。PM/OE/SE OrderBook 的 ask 已统一为
 隐含概率，读取侧不得二次换算。
@@ -722,7 +710,7 @@ fail-closed 全删。`trend_gate(complement=true)` 在 flat 推断后检查二�
 内部 `_last_best_ask`，在 market 批次中比较所有变化 instrument 的前后 best ask；
 它不计算趋势、也不向策略暴露。`evaluate_on_depth_change=false` 时仅至少
 一腿真实变价的 market 帧派发，首帧/同价深度帧/无效行情不派发；`true`
-时所有 market OBD 均可派发。ended 退订时清理 `_last_best_ask`，PairPriceStore
+时所有 market OBD 均可派发。确认结果后退订时清理 `_last_best_ask`，PairPriceStore
 仍按 §3.8.2 的 pending-cleanup 时序整组删除。
 
 Pair 价格内存更新使用同一 market topic 上 `priority=5` 的同步 MessageBus
@@ -974,20 +962,20 @@ mock fill 更新 portfolio。限制:skip 模式立即全成,不产生 open order
 cancel-only 主流程由 `tests/arbitrage/e2e/test_mean_rebate_cancel_only.py` 离线覆盖。
 同次 smoke 暴露 OBD 高频下同一机会可重复 fire/重复 mock submit,需后续单独补 strategy 执行保护。
 
-**`StrategyId` 固定为 `"ARB-EVAL-001"`**:`StrategyEvaluatorConfig` 使用
-`strategy_id="ARB-EVAL"` + `order_id_tag="001"`，由 NT `Strategy` 生成最终 ID。所有 evaluator
-订单的 `order.strategy_id` 与 `SubmitOrder.strategy_id` 均来自该注册策略，不再手写 literal。
+订单和 `SubmitOrder` 的 `strategy_id` 取所属原生实例的 ID，实例 ID 的分配见 §3.3.2。
 
 ### 3.10 pre_rebate 策略配置形态(#326/#341/#361/#370/#375/#376/#413/#418/#420/#422/#434/#436/#437/#438/#439/#453/#454/#455/#456/#457/#458/#468,已落地 · 离线已验证 · live-unvalidated · as-of 2026-10-16)
 
-> **2026-10-29 当前运营配置增量**：`arbitrage_tree` 最外层改为
+> **2026-12-12 更新**。本地配置已按 ATP 盘口和 WTA 比分分别路由赛中入场，补偿路径见策略测试 README 的本地配置回归。以下保留历史配置。
+>
+> **2026-10-29 运营配置增量**：`arbitrage_tree` 最外层改为
 > `competition(is=["wta"])`，所以赛前与赛中套利均只对 PM 原始 competition 精确等于 `wta` 的 pair
 > 生效；`compensation_tree` 不加该赛事门，继续管理所有既有订单和仓位。赛中 score 叶以
 > 删除 `latest_consecutive_trigger/latest_score`，由 action 链首位的
 > `trigger_count(history_key="pre_rebate_original_leg")` 按当前盘去重触发次数选择唯一最多 outcome
 > 并从当前报价产腿，再经过比分筛选与 `start_price_gate → venue_replace`。详细组件语义见本节用户域子类表；验收见
 > `tests/arbitrage/strategy/README.md` 的 `strategy-4.pre_rebate.6b`。下方 #434 的双层级分支表保留为
-> 当时基线，不再代表当前本地运营配置；判断当前接线以本段和 `arb_config.json` 为准。
+> 当时基线。当前接线以 `arb_config.json` 为准。
 
 **意图**:低级别赛事(`lower_tier`)赛前按当前较低 PM ask 偏移挂单、随最低价方向反转,并在
 开赛后按比分推进或 ask 上行撤销赛前挂单;非低级别赛事不做赛前投机挂单,只保留赛前返水补救
