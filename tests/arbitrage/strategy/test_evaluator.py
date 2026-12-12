@@ -1219,6 +1219,16 @@ def _store_sports_update(actor, update):
     )
 
 
+def _publish_sports_score(actor, update):
+    from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_SCORE
+    from nautilus_trader.adapters.polymarket.sports import sports_data_type
+
+    actor.msgbus.publish(
+        topic=f"data.{sports_data_type(update.game_id, SPORTS_CHANNEL_SCORE).topic}",
+        msg=update,
+    )
+
+
 def test_sports_score_update_triggers_each_registered_pair_once():
     """strategy-4.sports.2:比分变化按 game 扇出同场全部 pair。"""
     actor, store, pair_reg, strat_reg, loop, _ = _harness()
@@ -1307,6 +1317,9 @@ def test_matched_pair_subscribes_only_score_channel():
 def test_ended_releases_sports_and_obd_subscriptions(monkeypatch):
     """strategy-4.sports.6:ended 分发完毕后释放本场全部订阅(sports + 各腿 OBD)→
     与 matching 侧退订汇合归零,触发 NT 收尾 + 内存回收。"""
+    from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_SCORE
+    from nautilus_trader.adapters.polymarket.sports import sports_data_type
+
     actor, store, pair_reg, strat_reg, loop, _ = _harness()
     a1 = _RecordingAction("m1")
     strat_reg.register_pair("m1", _strategy(True, False, arb_action=a1))
@@ -1324,15 +1337,18 @@ def test_ended_releases_sports_and_obd_subscriptions(monkeypatch):
         ("POLYMARKET", "0xcond"), ("ORBITEXCH", "1-123"),
     }
     assert set(actor._market_obd_subscribed) == actor._game_market_obd[888]
+    score_topic = f"data.{sports_data_type(888, SPORTS_CHANNEL_SCORE).topic}"
+    assert sorted(sub.priority for sub in actor.msgbus.subscriptions(score_topic)) == [0, 5]
     calls_before_ended = a1.calls
 
-    actor.on_data(_sports_update(888, live=False, ended=True))
+    _publish_sports_score(actor, _sports_update(888, live=False, ended=True))
     _run(_drain(loop))
 
     assert a1.calls == calls_before_ended
     assert 888 not in actor._sports_subscribed
     assert 888 not in actor._game_market_obd
     assert actor._market_obd_subscribed == {}
+    assert actor.msgbus.subscriptions(score_topic) == []
 
 
 # ── PairPriceStore:PM 初始/开赛价格快照──────────────────────────────
@@ -1475,11 +1491,12 @@ def test_start_price_not_captured_without_witnessed_first_price():
     # late-join 护栏:没采到 first_price → 收到 live phase 也不采 start_price,保持为空。
     # 本用例不发送明确 PRE 状态，因此没有见证 first_price。
     actor, _, pair_reg, _, loop, _ = _harness()
+    actor.start()
     _wire_pair_price_books(actor, pair_reg, yes_ask=0.48, no_ask=0.50)
 
     update = _sports_update(888, live=True, ended=False)
     _store_sports_update(actor, update)
-    actor.on_data(update)
+    _publish_sports_score(actor, update)
     _run(_drain(loop))
 
     state = actor._get_pair_price_store().get("match_X")
@@ -1493,6 +1510,7 @@ def test_start_price_retries_after_dirty_live_snapshot_until_clean_obd():
     from tests.arbitrage.matching.test_actor import _add_order_book
 
     actor, _, pair_reg, _, loop, _ = _harness()
+    actor.start()
     yes, no = _wire_pair_price_books(actor, pair_reg, yes_ask=0.44, no_ask=0.56)
     _store_sports_update(actor, _sports_update(888, live=False, ended=False))
     actor.on_order_book_deltas(_obd(str(yes.id)))
@@ -1503,7 +1521,7 @@ def test_start_price_retries_after_dirty_live_snapshot_until_clean_obd():
     _add_order_book(actor.cache, no.id, 0.7)
     update = _sports_update(888, live=True, ended=False)
     _store_sports_update(actor, update)
-    actor.on_data(update)
+    _publish_sports_score(actor, update)
     _run(_drain(loop))
     assert actor._get_pair_price_store().get("match_X").start_price == {}
 
@@ -1519,6 +1537,7 @@ def test_start_price_retries_after_dirty_live_snapshot_until_clean_obd():
 @pytest.mark.parametrize(("yes_ask", "no_ask"), [(0.48, 0.50), (0.51, 0.51)])
 def test_start_price_accepts_clean_sum_boundaries(yes_ask, no_ask):
     actor, _, pair_reg, _, loop, _ = _harness()
+    actor.start()
     yes, no = _wire_pair_price_books(actor, pair_reg, yes_ask=0.44, no_ask=0.56)
     _store_sports_update(actor, _sports_update(888, live=False, ended=False))
     actor.on_order_book_deltas(_obd(str(yes.id)))
@@ -1530,7 +1549,7 @@ def test_start_price_accepts_clean_sum_boundaries(yes_ask, no_ask):
     _add_order_book(actor.cache, no.id, no_ask)
     update = _sports_update(888, live=True, ended=False)
     _store_sports_update(actor, update)
-    actor.on_data(update)
+    _publish_sports_score(actor, update)
     _run(_drain(loop))
 
     assert actor._get_pair_price_store().get("match_X").start_price == {
@@ -1540,9 +1559,12 @@ def test_start_price_accepts_clean_sum_boundaries(yes_ask, no_ask):
 
 
 def test_nonzero_current_set_draw_updates_start_price_only_on_score_event():
+    from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_SCORE
+    from nautilus_trader.adapters.polymarket.sports import sports_data_type
     from tests.arbitrage.matching.test_actor import _add_order_book
 
     actor, _, pair_reg, _, loop, _ = _harness()
+    actor.start()
     yes, no = _wire_pair_price_books(actor, pair_reg, yes_ask=0.44, no_ask=0.56)
     _store_sports_update(actor, _sports_update(888, live=False, ended=False))
     actor.on_order_book_deltas(_obd(str(yes.id)))
@@ -1552,7 +1574,7 @@ def test_nonzero_current_set_draw_updates_start_price_only_on_score_event():
     _add_order_book(actor.cache, no.id, 0.50)
     live = _sports_update(888, live=True, ended=False, score="0-0")
     _store_sports_update(actor, live)
-    actor.on_data(live)
+    _publish_sports_score(actor, live)
     _run(_drain(loop))
     assert actor._get_pair_price_store().get("match_X").start_price == {
         "yes": 0.48,
@@ -1563,7 +1585,7 @@ def test_nonzero_current_set_draw_updates_start_price_only_on_score_event():
     _add_order_book(actor.cache, no.id, 0.45)
     zero_draw = _sports_update(888, ts=2, live=True, ended=False, score="0-0")
     _store_sports_update(actor, zero_draw)
-    actor.on_data(zero_draw)
+    _publish_sports_score(actor, zero_draw)
     _run(_drain(loop))
     assert actor._get_pair_price_store().get("match_X").start_price == {
         "yes": 0.48,
@@ -1579,7 +1601,7 @@ def test_nonzero_current_set_draw_updates_start_price_only_on_score_event():
 
     leading = _sports_update(888, ts=3, live=True, ended=False, score="1-0")
     _store_sports_update(actor, leading)
-    actor.on_data(leading)
+    _publish_sports_score(actor, leading)
     _run(_drain(loop))
     assert actor._get_pair_price_store().get("match_X").start_price == {
         "yes": 0.48,
@@ -1588,8 +1610,17 @@ def test_nonzero_current_set_draw_updates_start_price_only_on_score_event():
 
     draw = _sports_update(888, ts=4, live=True, ended=False, score="1-1")
     _store_sports_update(actor, draw)
-    actor.on_data(draw)
+    observed_start_prices = []
+    price_store = actor._get_pair_price_store()
+
+    def observe_after_preprocessing(_update):
+        observed_start_prices.append(price_store.get("match_X").start_price)
+
+    score_topic = f"data.{sports_data_type(888, SPORTS_CHANNEL_SCORE).topic}"
+    actor.msgbus.subscribe(score_topic, observe_after_preprocessing, priority=1)
+    _publish_sports_score(actor, draw)
     _run(_drain(loop))
+    assert observed_start_prices == [{"yes": 0.55, "no": 0.45}]
     assert actor._get_pair_price_store().get("match_X").start_price == {
         "yes": 0.55,
         "no": 0.45,
@@ -1605,7 +1636,7 @@ def test_nonzero_current_set_draw_updates_start_price_only_on_score_event():
         score="1-1",
     )
     _store_sports_update(actor, same_score_phase_update)
-    actor.on_data(same_score_phase_update)
+    _publish_sports_score(actor, same_score_phase_update)
     _run(_drain(loop))
     assert actor._get_pair_price_store().get("match_X").start_price == {
         "yes": 0.55,
@@ -1617,6 +1648,7 @@ def test_nonzero_draw_does_not_update_start_price_from_dirty_pm_vector():
     from tests.arbitrage.matching.test_actor import _add_order_book
 
     actor, _, pair_reg, _, loop, _ = _harness()
+    actor.start()
     yes, no = _wire_pair_price_books(actor, pair_reg, yes_ask=0.44, no_ask=0.56)
     _store_sports_update(actor, _sports_update(888, live=False, ended=False))
     actor.on_order_book_deltas(_obd(str(yes.id)))
@@ -1626,14 +1658,14 @@ def test_nonzero_draw_does_not_update_start_price_from_dirty_pm_vector():
     _add_order_book(actor.cache, no.id, 0.50)
     live = _sports_update(888, live=True, ended=False, score="0-0")
     _store_sports_update(actor, live)
-    actor.on_data(live)
+    _publish_sports_score(actor, live)
     _run(_drain(loop))
 
     _add_order_book(actor.cache, yes.id, 0.70)
     _add_order_book(actor.cache, no.id, 0.60)
     draw = _sports_update(888, ts=2, live=True, ended=False, score="2-2")
     _store_sports_update(actor, draw)
-    actor.on_data(draw)
+    _publish_sports_score(actor, draw)
     _run(_drain(loop))
 
     assert actor._get_pair_price_store().get("match_X").start_price == {

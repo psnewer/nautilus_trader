@@ -403,6 +403,18 @@ Flashscore live record 的 `WC` 是当前局发球方（`1=home`、`2=away`）�
 本轮反推值、Store 已保存值与校验结果；Store 已有 `first_serve` 时本轮只观测、不覆盖。
 AB=2 的有效 `first_serve` 写入先于本轮阶段通知，使 Strategy 被 score 通道唤醒时已可读取最新附件。
 
+#### 4.5.1 比赛结果通知（设计草案，2026-12-11，待确认）
+
+Matching 在清理 pair 前保存结果路由所需的 `game_id`、各 pair 的 scope 信息，以及已匹配的赛事标识。归一化结果包含 `game_id`、`winner=home|away`、来源、观察时间和用于绑定匹配的 `pair_id/competition/sport` 快照。策略消费事件中的 scope 快照，清理后仍可定位绑定。
+
+结果的发布条件是已确认终场且胜方明确。Flashscore 使用 §4.5 已校验的终场细分状态，结合有效的 `AZ=1/2` 与已同向映射的 `AE/AF` 得到胜方。PMS 的 `ended=true` 提供终场证据，残缺比分和退赛时的领先比分均跳过胜方推断。比赛结果描述赛事胜方，PM 最终市场兑付保留在结算路径中。
+
+**确认终场和胜方后清理。** 两项证据可以来自不同轮询或不同数据源。收到可信终场即把统一 phase 推进到 `POST`。策略自行根据 phase 判断是否下单。Matching 保留 pair 登记、Flashscore 赛事映射和按场订阅，继续等待胜方。后续 Flashscore 刷新仍会匹配已进入 `POST` 的赛事并识别补齐的胜方。
+
+两项证据齐全后，Matching 按 `game_id` 确认一次结果，经独立 topic 同步发布。比赛结果回调返回后，Matching 再执行既有 eviction。发布和清理由同一完成路径串行保证。重复终场、重复快照和同场多个市场合并为一个结果，来源冲突留日志。长期缺失胜方或取消赛事的处置作为单独规则待定。
+
+消费者与绑定状态见 [Strategy §3.3.1](../strategy/architecture.md#331-动态策略绑定设计草案2026-12-11待确认)。
+
 ---
 
 ## 5. 与横切的咬合

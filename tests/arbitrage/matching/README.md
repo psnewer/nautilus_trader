@@ -68,6 +68,14 @@
 
 ## 用例(摘要)
 
+### matching-game-result：比赛结果通知（设计验收，待实现）
+
+| 编号 | 前置和输入 | 步骤 | 验收 |
+|---|---|---|---|
+| result-1 | 同一赛事映射到多个 pair，Flashscore 退赛记录带有效 `AZ` | 轮询并重复送入该记录 | 按映射方向识别胜方，只发布一次带全部 scope 信息的比赛结果 |
+| result-2 | 已映射赛事收到 PMS 终场，随后 Flashscore 才给出胜方 | 先处理终场，再执行数轮 Flashscore 刷新，最后输入有效胜方 | 收到终场即写 POST，继续追踪并保留 pair 与订阅。胜方到达后独立结果 topic 只发布一次，结果回调返回后才 eviction。下单条件由策略处理 |
+| result-3 | 只有赛中比分、只有终场证据，或雨中断记录带比分 | 依次送入记录 | 三种输入均不发布比赛结果 |
+
 ### matching-1.x: EventNormalizer 单 venue 归一化
 
 当前用例直接覆盖 `src/arbitrage/matching/normalizer.py` 与 `engine.py`；迁移前 services 测试已删除。

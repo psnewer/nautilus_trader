@@ -47,6 +47,29 @@ strategy_registry.register_sport("Soccer", dbg if debug_cfg.enabled else prod)
 
 ## 预期用例(摘要)
 
+### strategy-dynamic-binding：动态绑定（设计验收，待实现）
+
+| 编号 | 前置和输入 | 步骤 | 验收 |
+|---|---|---|---|
+| binding-1 | 固定绑定、动态绑定及 pair/competition/sport 三层覆盖 | 加载配置并分别调度行情评估和终场结果 | 固定绑定沿用原策略。动态绑定初始取 `strategy_id`，按 scope 优先级选策 |
+| binding-2 | 同一比赛匹配两条动态绑定，一条 binding 覆盖多个市场 | 发布一个含多个 pair 的已确认结果 | 每条匹配绑定各调用一次并独立更新。下一轮评估读取更新后的活动策略 |
+| binding-3 | 函数抛异常或返回未知策略，另一条匹配绑定能成功 | 发布结果并继续调度评估 | 失败绑定保留原策略和私有数据，记录失败。另一条绑定照常提交新状态 |
+| binding-4 | 同一 scope 有四场，分别有活动挂单、曾持仓且已平仓、只有未成交的终态订单、从无订单及仓位 | 更新活动策略并调度各场下一轮评估，再未成交撤掉第一场的全部挂单 | 起初前两场沿用原策略，后两场读取新策略。第一场撤完且从未持仓后，下一轮也读取新策略 |
+| binding-5 | 两条动态绑定配置同一函数，各自有私有统计 | 清理一场比赛，移除其中一条绑定，再重建 Registry | 场次清理保留两条绑定的统计。移除绑定只释放对应状态。Registry 重建后各绑定从配置初始化 |
+| binding-6 | 同一场有旧策略和新策略的评估交错 | 让其中一轮先形成有效挂单，再让另一轮到达提交边界 | 提交边界沿用有效挂单对应的场次策略，不混用两套策略 |
+
+### strategy-native-routing：NT 实例路由方案（候选设计验收，待实现）
+
+| 编号 | 前置和输入 | 步骤 | 验收 |
+|---|---|---|---|
+| native-route-1 | 两个原生策略实例服务同一赛事类别，有挂单的比赛 A 和无挂单且从未持仓的比赛 B | 终场结果切换活动策略，然后分别发 A、B 的行情事件 | A 只进入原实例，B 只进入新实例，且同一轮只发生一次评估 |
+| native-route-2 | 原实例已有挂单，binding 已切换 | 让旧单成交并产生仓位事件 | 仓位的 `strategy_id` 与开仓成交一致，订单和仓位回报都交给原实例，场次历史由路由 Actor 更新 |
+| native-route-3 | 已匹配的 PRE 场次，首个合格 PM 双边盘口的顶价与上一帧相同，且本轮不派发评估 | 通过同一 market topic 发布盘口，随后切换 binding 并派发下一次评估 | 高优先级回调先写入一次 `first_price`，默认优先级回调按同价跳过评估。新实例从同一 `PairPriceStore` 读到已采价格 |
+| native-route-4 | 已采 `first_price`，比分将从赛前进入赛中，随后当前盘打回非零平局 | 写入 Store 后，通过同一场的 score topic 依次发布赛中和打平通知，最后释放订阅 | `priority=5` 先完成 `start_price` 的首次采集与平局刷新，`priority=0` 再派发评估。每轮只有选中实例收到请求，退订时两个回调均解除 |
+| native-route-5 | 固定 binding 指向同一套策略配置 | 将相同盘口与比分事件分别输入原入口和拆分后的路由入口 | 触发时点、归一化执行计划和订阅回收一致 |
+| native-route-6 | 旧实例已取得某 pair 的盘口评估门控，该 pair 尚无挂单或持仓历史 | 同 scope 切换 binding，再发布该 pair 的盘口事件，待旧评估完成后重试 | 新实例先遵守同一个门控，旧任务完成后下一帧能进入新实例 |
+| native-route-7 | 固定策略与相同盘口、配置、挂单及仓位 | 用原入口和拆分后的路由入口走离线提交及撤单 | 核对方向、outcome、价格、数量取整、TIF、post-only、标签、平仓目标和撤单范围。原生 ID 按所属实例生成，风控及 barrier 行为一致 |
+
 ### strategy-4.1: ArbitrageStrategy 订阅 MatchedPair → 自动调 subscribe_order_book_deltas
 ### strategy-4.2: 套利决策算法等价于原 orchestrator 的逻辑
 ### strategy-4.3: 深度缩放 `_adjust_share_by_liquidity` 从 cache.order_book 读
@@ -1101,6 +1124,7 @@ Strategy 的 debug 是**配置 vs 配置**(prod Strategy / dbg Strategy 同 scop
 **用例**:`test_ended_releases_sports_and_obd_subscriptions`。
 **期望/验收**:ended 不触发评估，直接退订本场 sports 与自记的各 pair 腿 OBD；与 matching 侧
 退订汇合归零 → NT 收尾 + 内存回收(Store 条目、managed book)。
+通过实际 score topic 发布 ended，验证 `priority=5` 与 `priority=0` 两条比分回调均已解除。
 
 ### strategy-4.sports.7:PM first/start/extreme price Cache
 
@@ -1112,6 +1136,8 @@ Strategy 的 debug 是**配置 vs 配置**(prod Strategy / dbg Strategy 同 scop
 `test_nonzero_current_set_draw_updates_start_price_only_on_score_event`、
 `test_nonzero_draw_does_not_update_start_price_from_dirty_pm_vector`、
 `test_ended_deletes_pair_prices_after_last_evaluation_finishes`。
+
+**比分预处理时序**：已有 `first_price` 时，把赛中比分写入 Store 并通过实际 score topic 发布非零平局。验收中间优先级的观察回调已读到刷新后的 `start_price`。
 
 **期望/验收**:
 - MatchedPair 按 outcomes 幂等初始化独立 `outcomes` 清单及 `first_price={}`、`start_price={}`、`up_price={}`、`down_price={}`、`trend_price={}`；旧 schema 的全 `0.6` start 向量读取时迁移为空；

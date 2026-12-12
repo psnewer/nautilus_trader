@@ -301,9 +301,8 @@ class StrategyEvaluator(Strategy):
             self._initialize_pair_prices(data)
             self._ensure_obd_subscribed(data)
             self._ensure_sports_subscribed(data)
-        # 2. sports score 通道在比分或 phase 变化时到达：维护开赛价/生命周期并按 game 扇出评估。
+        # 2. score 预处理已完成，在默认优先级处理生命周期并按 game 派发评估。
         if isinstance(data, SportsGameUpdate):
-            self._capture_start_prices(data)
             self._handle_sports_lifecycle(data)
             if not data.ended:
                 self._route_sports_score_update(data)
@@ -492,15 +491,21 @@ class StrategyEvaluator(Strategy):
             return
         if gid in self._sports_subscribed:
             return
+        score_type = sports_data_type(gid, SPORTS_CHANNEL_SCORE)
+        topic = f"data.{score_type.topic}"
         self._sports_subscribed.add(gid)
         try:
-            # score 通道在比分或 phase 变化时各发布一次，同时承载评估与 ended 生命周期。
-            self.subscribe_data(
-                sports_data_type(gid, SPORTS_CHANNEL_SCORE),
-                client_id=ClientId(SPORTS_CLIENT),
+            self._msgbus.subscribe(
+                topic=topic,
+                handler=self._capture_start_prices,
+                priority=5,
             )
+            self.subscribe_data(score_type, client_id=ClientId(SPORTS_CLIENT))
         except Exception as e:  # noqa: BLE001 — 订阅失败不挡 OBD 主链路;同场下个 MatchedPair 重试
             self._sports_subscribed.discard(gid)
+            for handler in (self._capture_start_prices, self.handle_data):
+                if self._msgbus.is_subscribed(topic, handler):
+                    self._msgbus.unsubscribe(topic=topic, handler=handler)
             self._log.warning(f"sports subscribe game {gid} failed: {e!r}")
 
     def _release_game_subscriptions(self, game_id: int) -> None:
@@ -508,11 +513,13 @@ class StrategyEvaluator(Strategy):
         归零,NT 收尾 + 内存回收:sports Store 条目、OBD managed book)。"""
         if game_id in self._sports_subscribed:
             self._sports_subscribed.discard(game_id)
+            score_type = sports_data_type(game_id, SPORTS_CHANNEL_SCORE)
             try:
-                self.unsubscribe_data(
-                    sports_data_type(game_id, SPORTS_CHANNEL_SCORE),
-                    client_id=ClientId(SPORTS_CLIENT),
+                self._msgbus.unsubscribe(
+                    topic=f"data.{score_type.topic}",
+                    handler=self._capture_start_prices,
                 )
+                self.unsubscribe_data(score_type, client_id=ClientId(SPORTS_CLIENT))
             except Exception as e:  # noqa: BLE001
                 self._log.warning(
                     f"sports unsubscribe game {game_id} channel {SPORTS_CHANNEL_SCORE} failed: {e!r}",
@@ -723,6 +730,9 @@ class StrategyEvaluator(Strategy):
             store.update_trend(pair_id, prices)
 
     def _capture_start_prices(self, update: SportsGameUpdate) -> None:
+        """在比分评估派发前同步维护开赛价。"""
+        if not self.is_running:
+            return
         phase_store = self._get_phase_store()
         phase_state = phase_store.get(update.game_id) if phase_store is not None else None
         if phase_state is None or phase_state.phase != PHASE_IN_PLAY:
