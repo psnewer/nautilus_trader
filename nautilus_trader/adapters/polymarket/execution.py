@@ -349,9 +349,9 @@ class PolymarketExecutionClient(LiveExecutionClient):
         self._fill_tracker = OrderFillTracker()
 
         # Hot caches
-        self._processed_fills: OrderedDict[tuple[TradeId, VenueOrderId], None] = OrderedDict()
-        self._processed_trades: OrderedDict[TradeId, PolymarketTradeStatus] = OrderedDict()
-        self._finalized_trades: OrderedDict[TradeId, None] = OrderedDict()
+        self._processed_fills: OrderedDict[tuple[str, VenueOrderId], None] = OrderedDict()
+        self._processed_trades: OrderedDict[str, PolymarketTradeStatus] = OrderedDict()
+        self._finalized_trades: OrderedDict[str, None] = OrderedDict()
         self._accepted_emitted: OrderedDict[ClientOrderId, None] = OrderedDict()
         self._ack_events_order: dict[VenueOrderId, asyncio.Event] = {}
         self._ack_events_trade: dict[VenueOrderId, asyncio.Event] = {}
@@ -2221,7 +2221,7 @@ class PolymarketExecutionClient(LiveExecutionClient):
                 self._ack_events_trade.pop(venue_order_id, None)
 
         # Process only this specific order, not the entire trade message
-        trade_id = TradeId(msg.id)
+        trade_id = msg.id
         order_id = venue_order_id.value
         self._handle_user_trade_in_ws_trade_msg(
             msg,
@@ -2317,7 +2317,7 @@ class PolymarketExecutionClient(LiveExecutionClient):
 
     def _record_processed_trade(
         self,
-        trade_id: TradeId,
+        trade_id: str,
         status: PolymarketTradeStatus,
     ) -> None:
         if status in POLYMARKET_FINALIZED_TRADE_STATUSES:
@@ -2350,7 +2350,7 @@ class PolymarketExecutionClient(LiveExecutionClient):
 
     def _record_processed_fill(
         self,
-        trade_id: TradeId,
+        trade_id: str,
         venue_order_id: VenueOrderId,
     ) -> None:
         fill_key = (trade_id, venue_order_id)
@@ -2403,7 +2403,7 @@ class PolymarketExecutionClient(LiveExecutionClient):
     def _handle_ws_trade_msg(self, msg: PolymarketUserTrade, wait_for_ack: bool):
         self._log.debug(f"Handling trade message, {wait_for_ack=}")
 
-        trade_id = TradeId(msg.id)
+        trade_id = msg.id
         trade_str = f"Trade {trade_id}"
         log_msg = f"{trade_str} {msg.status.value}: {msg}"
 
@@ -2443,7 +2443,7 @@ class PolymarketExecutionClient(LiveExecutionClient):
     def _handle_user_trade_in_ws_trade_msg(  # noqa: C901
         self,
         msg: PolymarketUserTrade,
-        trade_id: TradeId,
+        trade_id: str,
         wait_for_ack: bool,
         order_id: str,
     ):

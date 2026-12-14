@@ -146,6 +146,7 @@ class LiveExecutionEngine(ExecutionEngine):
 
         # Reconciliation
         self._recon_check_retries: Counter[ClientOrderId] = Counter()
+        self._inflight_check_attempts: Counter[ClientOrderId] = Counter()
         self._ts_last_query: dict[ClientOrderId, int] = {}
         self._order_local_activity_ns: dict[ClientOrderId, int] = {}
         self._position_local_activity_ns: dict[InstrumentId, int] = {}
@@ -720,7 +721,7 @@ class LiveExecutionEngine(ExecutionEngine):
         # Query and potentially resolve each inconsistent order
         for order in delayed_orders:
             if not order.is_inflight:
-                self._clear_recon_tracking(order.client_order_id, drop_last_query=False)
+                self._inflight_check_attempts.pop(order.client_order_id, None)
                 continue
 
             last_query_ts = self._ts_last_query.get(order.client_order_id)
@@ -730,7 +731,7 @@ class LiveExecutionEngine(ExecutionEngine):
                 )
                 continue
 
-            retries = self._recon_check_retries[order.client_order_id]
+            retries = self._inflight_check_attempts[order.client_order_id]
             if retries >= self.inflight_check_max_retries:
                 backlog = self.evt_qsize()
                 if backlog > 0:
@@ -759,14 +760,14 @@ class LiveExecutionEngine(ExecutionEngine):
                 )
                 self._execute_command(query)
                 self._ts_last_query[order.client_order_id] = query_ts
-                self._recon_check_retries[order.client_order_id] = retries + 1
+                self._inflight_check_attempts[order.client_order_id] = retries + 1
 
     def _resolve_inflight_order(self, order: Order) -> None:
         if not order.is_inflight:
             self._log.debug(
                 f"Skipping inflight resolution for {order.client_order_id!r} - current status {order.status_string()}",
             )
-            self._clear_recon_tracking(order.client_order_id)
+            self._clear_inflight_tracking(order.client_order_id)
             self._order_local_activity_ns.pop(order.client_order_id, None)
             return
 
@@ -790,7 +791,7 @@ class LiveExecutionEngine(ExecutionEngine):
         else:
             raise RuntimeError(f"Invalid status for in-flight order, was '{order.status_string()}'")
 
-        self._clear_recon_tracking(order.client_order_id)
+        self._clear_inflight_tracking(order.client_order_id)
         self._order_local_activity_ns.pop(order.client_order_id, None)
 
     async def _check_positions_consistency(self) -> None:
@@ -1427,7 +1428,6 @@ class LiveExecutionEngine(ExecutionEngine):
                     f"Order {client_order_id!r} not found at venue after {retries} retries, performing single-order query",
                     LogColor.YELLOW,
                 )
-                self._clear_recon_tracking(client_order_id, drop_last_query=False)
                 await self._resolve_order_not_found_at_venue(order)
                 targeted_queries_count += 1
 
@@ -1539,7 +1539,7 @@ class LiveExecutionEngine(ExecutionEngine):
             self._log.debug(
                 f"Deferring resolution for {order.client_order_id!r} - still inflight state {order.status_string()}",
             )
-            self._clear_recon_tracking(order.client_order_id, drop_last_query=False)
+            # 订单仍在途，保留已经累计的周期查单缺失次数。
             self._ts_last_query[order.client_order_id] = ts_now
             return
 
@@ -3690,16 +3690,13 @@ class LiveExecutionEngine(ExecutionEngine):
 
     # -- INTERNAL ----------------------------------------------------------------------------------
 
-    def _clear_recon_tracking(
-        self,
-        client_order_id: ClientOrderId,
-        *,
-        drop_last_query: bool = True,
-    ) -> None:
+    def _clear_recon_tracking(self, client_order_id: ClientOrderId) -> None:
         self._recon_check_retries.pop(client_order_id, None)
+        self._clear_inflight_tracking(client_order_id)
 
-        if drop_last_query:
-            self._ts_last_query.pop(client_order_id, None)
+    def _clear_inflight_tracking(self, client_order_id: ClientOrderId) -> None:
+        self._inflight_check_attempts.pop(client_order_id, None)
+        self._ts_last_query.pop(client_order_id, None)
 
     def _handle_event_with_tracking(self, event: OrderEvent) -> None:
         # Handle an order event with activity tracking, recording fills in cache and
@@ -3727,6 +3724,8 @@ class LiveExecutionEngine(ExecutionEngine):
             self._order_local_activity_ns.pop(order.client_order_id, None)
             self._inferred_fill_ts.pop(order.client_order_id, None)
             self._fill_application_audit.pop(order.client_order_id, None)
+        elif order and not order.is_inflight:
+            self._clear_inflight_tracking(order.client_order_id)
 
     def _record_local_activity(self, event: OrderEvent | None) -> None:
         if event is None:

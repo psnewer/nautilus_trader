@@ -136,6 +136,8 @@ per-instrument OBD。
 
 ### pm-adapter-5.1: 上游 ExecutionClient 下单 + 事件回写
 
+**长成交 ID 回归**。使用已关联原单的离线 USER WS 成交，分别输入 UUID 和 66 字符成交 ID，依次处理 MATCHED、MINED、CONFIRMED。验收原单只应用一次成交，长 ID 在完整成交 ID 或场馆订单 ID 变化时得到不同的 NT 成交标识。REST 查单响应省略 `associate_trades` 时仍能生成订单状态回报。对应 `test_execution.py` 和 `test_parsing.py` 的 Polymarket 集成用例。
+
 **前置**: 测试网或 paper trading 账户
 **输入**: NT `Strategy.submit_order(...)` 一笔限价单
 **步骤**:

@@ -112,7 +112,6 @@ class ArbLiveExecutionEngine(LiveExecutionEngine):
         )
         self._log.debug(f"Generated {cancel_rejected}")
         self._handle_event_with_tracking(cancel_rejected)
-        self._clear_recon_tracking(order.client_order_id)
         self._order_local_activity_ns.pop(order.client_order_id, None)
 
     async def _query_order_status_reports(self):

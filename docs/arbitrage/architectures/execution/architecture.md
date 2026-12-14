@@ -85,6 +85,8 @@ OE/SE 的初始业务状态 waiter 都必须在首次导航/登录之前建立�
 
 ### 3.1 PM ExecutionClient(`adapters/polymarket/execution.py` 薄子类)
 
+**PM 成交标识与查单响应**。USER WS 成交状态和去重使用完整的场馆成交 ID。WS 与 REST 生成 NT 成交回报时共用 `make_composite_trade_id`。36 字符以内沿用已有成交标识格式，长 ID 由完整成交 ID 与场馆订单 ID 生成固定长度摘要。原订单仍按场馆订单 ID 关联。REST 查单响应允许省略 `associate_trades`，成交数量仍从 `size_matched` 读取。
+
 上游 `PolymarketExecutionClient` **已实现**(直接用):`_submit_order`/`_cancel_order`/`_modify_order`(`py_clob_client_v2` 签名 + CLOB L2)、`generate_order_*`(WS USER channel 回写)、`_update_account_state`、`generate_order_status_reports`/`generate_position_status_reports`。
 
 **最小下单边界(#346，修订 #344)**:ExecutionClient 不重做 Strategy/Risk 的最小量门控。PM `minimum_order_size` 经 `BinaryOption.min_quantity` 约束 BUY/SELL 两侧；Strategy 按最终转换后的 instrument/side/quantity 前置过滤，NT Risk 兜底。下单网格仍由 §4.7 的 `order_size_increment` 处理。venue 返回的业务拒绝继续走标准 `OrderRejected`，execution 层不维护第二套最小值常量。
@@ -598,6 +600,7 @@ OE/SE 的 reload-then-report 从发起 reload 起计时，页面导航与等待�
   `PENDING_CANCEL` 对齐为 `OrderCancelRejected(reason=UNKNOWN)`,由 NT FSM 恢复撤单前的
   `ACCEPTED/PARTIALLY_FILLED`，而不是沿用 NT 默认的本地 `OrderCanceled`。这样未知撤单不会
   从 open-order 集合消失，strategy 后续仍可再次触发 cancel-only。
+- **在途检查与周期查单各自计数**。在途 `QueryOrder` 及撤单超时只读写在途计数。周期查单只在成功返回但缺少该单的批次累计缺失次数；达到阈值时，若原单仍在撤单中且单查没有有效报告，本轮推迟终态处理并保留已累计次数。交易所报告确认该单或本地订单进入终态后清理缺失计数。
 - **PM 已卡在飞时序**:`ArbPolymarketExecutionClient._query_order` 按 POST 前缓存的 order hash
   执行一次且仅一次 `get_order`(该路径不使用 PM RetryManager)。失败/空响应/查不到/解析失败
   不发 report；成功则用 `_send_order_status_report(report)` 进入 NT 通用

@@ -105,10 +105,14 @@ def make_composite_trade_id(trade_id: str, venue_order_id: VenueOrderId) -> Trad
     trade_id for each fill by combining the original trade ID with part of the
     venue order ID.
 
-    Format: {trade_id[:27]}-{venue_order_id[-8:]} = 36 chars (TradeId max length)
+    36 字符以内的成交 ID 沿用原有格式以兼容历史成交去重键。
+    更长的成交 ID 使用完整成交 ID 和完整订单 ID 生成 36 字符摘要。
 
     """
-    return TradeId(f"{trade_id[:27]}-{str(venue_order_id)[-8:]}")
+    if len(trade_id) <= 36:
+        return TradeId(f"{trade_id[:27]}-{str(venue_order_id)[-8:]}")
+    key = f"{trade_id}\x1f{venue_order_id}".encode()
+    return TradeId(hashlib.blake2b(key, digest_size=18).hexdigest())
 
 
 def validate_ethereum_address(address: str) -> None:

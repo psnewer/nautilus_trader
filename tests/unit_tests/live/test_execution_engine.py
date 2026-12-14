@@ -902,7 +902,7 @@ class TestLiveExecutionEngine:
         self.cache.update_order(order)
 
         # Set retry count to max so next check will resolve
-        self.exec_engine._recon_check_retries[order.client_order_id] = (
+        self.exec_engine._inflight_check_attempts[order.client_order_id] = (
             self.exec_engine.inflight_check_max_retries
         )
 
@@ -916,7 +916,7 @@ class TestLiveExecutionEngine:
         # Assert - order should be resolved as REJECTED
         assert order.status == OrderStatus.REJECTED
         assert not order.is_inflight
-        assert order.client_order_id not in self.exec_engine._recon_check_retries
+        assert order.client_order_id not in self.exec_engine._inflight_check_attempts
 
         # Cleanup
         self.exec_engine.stop()

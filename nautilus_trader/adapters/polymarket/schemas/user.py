@@ -281,7 +281,6 @@ class PolymarketOpenOrder(msgspec.Struct, frozen=True):
 
     """
 
-    associate_trades: list[str] | None
     id: str
     status: PolymarketOrderStatus
     market: str
@@ -296,6 +295,7 @@ class PolymarketOpenOrder(msgspec.Struct, frozen=True):
     expiration: str | None
     order_type: PolymarketOrderType  # time in force
     created_at: int
+    associate_trades: list[str] | None = None
 
     def get_venue_order_id(self) -> VenueOrderId:
         return VenueOrderId(self.id)

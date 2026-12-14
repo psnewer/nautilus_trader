@@ -491,7 +491,8 @@ class TestPolymarketExecutionClient:
         assert venue_order_id not in self.exec_client._ack_events_order
 
     @pytest.mark.asyncio
-    async def test_wait_for_ack_trade_success(self):
+    @pytest.mark.parametrize("hashed_id", [False, True])
+    async def test_wait_for_ack_trade_success(self, hashed_id):
         """
         Test successful trade acknowledgment flow.
         """
@@ -502,6 +503,9 @@ class TestPolymarketExecutionClient:
         )
 
         msg = msgspec.json.decode(raw_message)
+        if hashed_id:
+            msg["id"] = "0x" + "cd" * 32
+        msg["status"] = "CONFIRMED"
         msg = self.exec_client._decoder_user_msg.decode(msgspec.json.encode(msg))
 
         # Use a maker order ID from the message (not taker_order_id)
@@ -517,6 +521,7 @@ class TestPolymarketExecutionClient:
         # Assert - should complete and generate order filled event
         # Check that the order is still in cache and trade was processed
         assert self.cache.venue_order_id(client_order_id) == venue_order_id
+        assert len(self.cache.order(client_order_id).trade_ids) == 1
 
     @pytest.mark.asyncio
     async def test_wait_for_ack_trade_timeout(self):
@@ -1687,7 +1692,7 @@ class TestPolymarketExecutionClient:
 
         """
         # Arrange
-        confirmed_trade_id = TradeId("confirmed_trade")
+        confirmed_trade_id = "confirmed_trade"
 
         # Act
         self.exec_client._record_processed_trade(
@@ -1713,17 +1718,17 @@ class TestPolymarketExecutionClient:
 
         # Act
         for i in range(test_limit):
-            trade_id = TradeId(f"trade_{i}")
+            trade_id = f"trade_{i}"
             self.exec_client._record_processed_trade(trade_id, PolymarketTradeStatus.MATCHED)
 
-        overflow_trade_id = TradeId(f"trade_{test_limit}")
+        overflow_trade_id = f"trade_{test_limit}"
         self.exec_client._record_processed_trade(overflow_trade_id, PolymarketTradeStatus.MATCHED)
 
         # Assert
         assert len(self.exec_client._processed_trades) == test_limit
-        assert TradeId("trade_0") not in self.exec_client._processed_trades
+        assert "trade_0" not in self.exec_client._processed_trades
         assert overflow_trade_id in self.exec_client._processed_trades
-        assert TradeId("trade_1") in self.exec_client._processed_trades
+        assert "trade_1" in self.exec_client._processed_trades
 
     def test_finalized_trades_limit_enforced(self, monkeypatch):
         """
@@ -1739,26 +1744,27 @@ class TestPolymarketExecutionClient:
 
         # Act
         for i in range(test_limit):
-            trade_id = TradeId(f"trade_{i}")
+            trade_id = f"trade_{i}"
             self.exec_client._record_processed_trade(trade_id, PolymarketTradeStatus.CONFIRMED)
 
-        overflow_trade_id = TradeId(f"trade_{test_limit}")
+        overflow_trade_id = f"trade_{test_limit}"
         self.exec_client._record_processed_trade(overflow_trade_id, PolymarketTradeStatus.CONFIRMED)
 
         # Assert
         assert len(self.exec_client._finalized_trades) == test_limit
-        assert TradeId("trade_0") not in self.exec_client._finalized_trades
+        assert "trade_0" not in self.exec_client._finalized_trades
         assert overflow_trade_id in self.exec_client._finalized_trades
-        assert TradeId("trade_1") in self.exec_client._finalized_trades
+        assert "trade_1" in self.exec_client._finalized_trades
 
-    def test_trade_status_transition_deduplication(self):
+    @pytest.mark.parametrize("hashed_id", [False, True])
+    def test_trade_status_transition_deduplication(self, hashed_id):
         """
         Test MATCHED → MINED → CONFIRMED transition with proper deduplication.
 
         Verifies that when a trade transitions from MATCHED to MINED/CONFIRMED:
-        - The initial MATCHED trade creates a fill
-        - The MINED update triggers account refresh but no duplicate fill
-        - The CONFIRMED update is skipped (no duplicate fill or account refresh)
+        - MATCHED and MINED track the original trade ID without booking a fill
+        - CONFIRMED books one fill against the original order
+        - A subsequent CONFIRMED is ignored
 
         """
         # Arrange
@@ -1768,7 +1774,9 @@ class TestPolymarketExecutionClient:
         )
 
         msg_data = msgspec.json.decode(raw_message)
-        trade_id = TradeId(msg_data["id"])
+        if hashed_id:
+            msg_data["id"] = "0x" + "ab" * 32
+        trade_id = msg_data["id"]
 
         client_order_id, venue_order_id = self._setup_test_order_with_venue_id(
             "0xab679e56242324e15e59cfd488cd0f12e4fd71b153b9bfb57518898b9983145e",
@@ -1780,54 +1788,43 @@ class TestPolymarketExecutionClient:
         matched_message = msgspec.json.encode(msg_data)
         msg = self.exec_client._decoder_user_msg.decode(matched_message)
 
-        with patch.object(
-            self.exec_client,
-            "_update_account_state",
-            new_callable=AsyncMock,
-        ) as update_mock:
-            self.exec_client._handle_ws_trade_msg(msg, wait_for_ack=False)
+        self.exec_client._handle_ws_trade_msg(msg, wait_for_ack=False)
 
-            # Assert - MATCHED creates fill, stored in _processed_trades, no account update
-            assert trade_id in self.exec_client._processed_trades
-            assert self.exec_client._processed_trades[trade_id] == PolymarketTradeStatus.MATCHED
-            assert trade_id not in self.exec_client._finalized_trades
-            update_mock.assert_not_called()
+        # MATCHED 只记录交易状态。
+        assert trade_id in self.exec_client._processed_trades
+        assert self.exec_client._processed_trades[trade_id] == PolymarketTradeStatus.MATCHED
+        assert trade_id not in self.exec_client._finalized_trades
 
-            order = self.cache.order(client_order_id)
-            initial_fill_count = len(order.events)
+        order = self.cache.order(client_order_id)
+        assert not order.trade_ids
 
-            # Act - Send MINED status (same trade ID)
-            msg_data["status"] = "MINED"
-            mined_message = msgspec.json.encode(msg_data)
-            msg = self.exec_client._decoder_user_msg.decode(mined_message)
+        # Act - Send MINED status (same trade ID)
+        msg_data["status"] = "MINED"
+        mined_message = msgspec.json.encode(msg_data)
+        msg = self.exec_client._decoder_user_msg.decode(mined_message)
 
-            self.exec_client._handle_ws_trade_msg(msg, wait_for_ack=False)
+        self.exec_client._handle_ws_trade_msg(msg, wait_for_ack=False)
 
-            # Assert - MINED triggers account update, moves to _finalized_trades, no duplicate fill
-            assert trade_id in self.exec_client._finalized_trades
-            assert trade_id not in self.exec_client._processed_trades
-            update_mock.assert_called_once()
+        assert self.exec_client._processed_trades[trade_id] == PolymarketTradeStatus.MINED
+        assert not order.trade_ids
 
-            order = self.cache.order(client_order_id)
-            assert len(order.events) == initial_fill_count, "No duplicate fill should be created"
+        # Act - Send CONFIRMED status (same trade ID)
+        msg_data["status"] = "CONFIRMED"
+        confirmed_message = msgspec.json.encode(msg_data)
+        msg = self.exec_client._decoder_user_msg.decode(confirmed_message)
 
-            update_mock.reset_mock()
+        self.exec_client._handle_ws_trade_msg(msg, wait_for_ack=False)
 
-            # Act - Send CONFIRMED status (same trade ID)
-            msg_data["status"] = "CONFIRMED"
-            confirmed_message = msgspec.json.encode(msg_data)
-            msg = self.exec_client._decoder_user_msg.decode(confirmed_message)
+        # CONFIRMED 把成交写回原单。重复消息应保持原有成交数量。
+        assert trade_id in self.exec_client._finalized_trades
+        assert trade_id not in self.exec_client._processed_trades
+        assert len(order.trade_ids) == 1
+        assert order.filled_qty > 0
 
-            self.exec_client._handle_ws_trade_msg(msg, wait_for_ack=False)
-
-            # Assert - CONFIRMED is skipped (already in _finalized_trades)
-            assert trade_id in self.exec_client._finalized_trades
-            update_mock.assert_not_called()
-
-            order = self.cache.order(client_order_id)
-            assert len(order.events) == initial_fill_count, (
-                "No duplicate fill from replayed CONFIRMED"
-            )
+        filled_qty = order.filled_qty
+        self.exec_client._handle_ws_trade_msg(msg, wait_for_ack=False)
+        assert len(order.trade_ids) == 1
+        assert order.filled_qty == filled_qty
 
     def test_replayed_finalized_trade_is_ignored(self):
         """
@@ -1845,7 +1842,7 @@ class TestPolymarketExecutionClient:
 
         msg_data = msgspec.json.decode(raw_message)
         msg_data["status"] = "CONFIRMED"
-        trade_id = TradeId(msg_data["id"])
+        trade_id = msg_data["id"]
 
         client_order_id, venue_order_id = self._setup_test_order_with_venue_id(
             "0xab679e56242324e15e59cfd488cd0f12e4fd71b153b9bfb57518898b9983145e",
@@ -2210,7 +2207,7 @@ class TestPolymarketExecutionClient:
 
         msg = msgspec.json.decode(raw_message)
         msg = self.exec_client._decoder_user_msg.decode(msgspec.json.encode(msg))
-        trade_id = TradeId(msg.id)
+        trade_id = msg.id
 
         first_client_order_id, first_venue_order_id = self._setup_test_order_with_venue_id(
             "0x67b598cab933c71389176573822be763192a35a8c37e49999a11d611a5882e7d",

@@ -33,6 +33,7 @@ from nautilus_trader.adapters.polymarket.common.parsing import calculate_commiss
 from nautilus_trader.adapters.polymarket.common.parsing import determine_order_side
 from nautilus_trader.adapters.polymarket.common.parsing import determine_trade_id
 from nautilus_trader.adapters.polymarket.common.parsing import extract_fee_rates
+from nautilus_trader.adapters.polymarket.common.parsing import make_composite_trade_id
 from nautilus_trader.adapters.polymarket.common.parsing import parse_polymarket_instrument
 from nautilus_trader.adapters.polymarket.schemas.book import PolymarketBookLevel
 from nautilus_trader.adapters.polymarket.schemas.book import PolymarketBookSnapshot
@@ -61,6 +62,7 @@ from nautilus_trader.model.enums import OmsType
 from nautilus_trader.model.enums import OrderSide
 from nautilus_trader.model.enums import RecordFlag
 from nautilus_trader.model.identifiers import AccountId
+from nautilus_trader.model.identifiers import VenueOrderId
 from nautilus_trader.model.instruments import BinaryOption
 from nautilus_trader.model.objects import Money
 from nautilus_trader.test_kit.providers import TestInstrumentProvider
@@ -1542,7 +1544,8 @@ def test_trade_report_get_asset_id_maker_returns_maker_order_asset_id() -> None:
     assert result != taker_asset_id
 
 
-def test_parse_open_order_to_order_status_report_ts_accepted():
+@pytest.mark.parametrize("include_trade_list", [True, False])
+def test_parse_open_order_to_order_status_report_ts_accepted(include_trade_list):
     # Arrange
     # created_at "1725842520" is in seconds (September 9, 2024)
     open_order = PolymarketOpenOrder(
@@ -1562,6 +1565,10 @@ def test_parse_open_order_to_order_status_report_ts_accepted():
         order_type=PolymarketOrderType.GTC,
         created_at=1725842520,
     )
+    payload = msgspec.to_builtins(open_order)
+    if not include_trade_list:
+        payload.pop("associate_trades")
+    open_order = msgspec.json.decode(msgspec.json.encode(payload), type=PolymarketOpenOrder)
     instrument = TestInstrumentProvider.binary_option()
     account_id = AccountId("POLYMARKET-001")
 
@@ -1576,6 +1583,20 @@ def test_parse_open_order_to_order_status_report_ts_accepted():
     # Assert - created_at in seconds should convert to nanoseconds
     assert report.ts_accepted == 1725842520000000000
     assert report.ts_last == 1725842520000000000
+
+
+def test_composite_trade_id_uses_full_long_ids():
+    trade_id = "0x" + "ab" * 32
+    venue_id = VenueOrderId("0x" + "cd" * 32)
+    composite = make_composite_trade_id(trade_id, venue_id)
+
+    assert len(composite.value) == 36
+    assert composite == make_composite_trade_id(trade_id, venue_id)
+    assert composite != make_composite_trade_id(trade_id[:-2] + "ff", venue_id)
+    assert composite != make_composite_trade_id(
+        trade_id,
+        VenueOrderId("0xff" + "cd" * 31),
+    )
 
 
 ASSET_ID_YES = "21742633143463906290569050155826241533067272736897614950488156847949938836455"

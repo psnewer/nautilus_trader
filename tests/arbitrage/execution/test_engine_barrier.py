@@ -10,6 +10,7 @@ from nautilus_trader.common.component import MessageBus
 from nautilus_trader.config import LiveExecEngineConfig
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.execution.messages import CancelOrder
+from nautilus_trader.execution.messages import QueryOrder
 from nautilus_trader.execution.messages import SubmitOrder
 from nautilus_trader.execution.reports import OrderStatusReport
 from nautilus_trader.live.execution_engine import LiveExecutionEngine
@@ -185,25 +186,47 @@ def test_submit_pipeline_trace_preserves_single_leg_dispatch():
     assert ctx.client.commands == [command]
 
 
-def test_pending_cancel_inflight_failure_rejects_cancel_and_restores_open_state():
+def test_pending_cancel_inflight_failure_preserves_missing_order_retries(monkeypatch):
     ctx = _Ctx()
     order = ctx.submit_cmd("pm:home:0", expected=("pm:home:0",)).order
     order.apply(TestEventStubs.order_submitted(order, ctx.client.account_id))
     order.apply(TestEventStubs.order_accepted(order, ctx.client.account_id))
-    order.apply(TestEventStubs.order_pending_cancel(order))
     ctx.cache.add_order(order)
-    ctx.engine._recon_check_retries[order.client_order_id] = 1
-    ctx.engine._ts_last_query[order.client_order_id] = ctx.clock.timestamp_ns() - 1
+    order.apply(TestEventStubs.order_pending_cancel(order))
+    ctx.cache.update_order(order)
+    order_id = order.client_order_id
+    queries = []
+    monkeypatch.setattr(ctx.engine, "_execute_command", queries.append)
+    ctx.engine.inflight_check_max_retries = 1
+    ctx.engine._recon_check_retries[order_id] = ctx.engine.open_check_missing_retries
 
-    ctx.engine._resolve_inflight_order(order)
+    ctx.loop.run_until_complete(ctx.engine._check_inflight_orders())
+    assert len(queries) == 1
+    assert isinstance(queries[0], QueryOrder)
+    assert queries[0].client_order_id == order_id
+    assert ctx.engine._recon_check_retries[order_id] == ctx.engine.open_check_missing_retries
+
+    ctx.loop.run_until_complete(ctx.engine._handle_missing_orders_at_venue({order_id}, set()))
+    assert order.status == OrderStatus.PENDING_CANCEL
+    assert ctx.engine._recon_check_retries[order_id] == ctx.engine.open_check_missing_retries
+
+    ctx.engine._ts_last_query[order_id] -= ctx.engine._inflight_check_threshold_ns
+    ctx.loop.run_until_complete(ctx.engine._check_inflight_orders())
 
     assert order.status == OrderStatus.ACCEPTED
     assert order.is_open
     assert isinstance(order.last_event, OrderCancelRejected)
     assert order.last_event.reason == "UNKNOWN"
     assert order.last_event.reconciliation is True
-    assert order.client_order_id not in ctx.engine._recon_check_retries
-    assert order.client_order_id not in ctx.engine._ts_last_query
+    assert ctx.engine._recon_check_retries[order_id] == ctx.engine.open_check_missing_retries
+    assert order_id not in ctx.engine._inflight_check_attempts
+    assert order_id not in ctx.engine._ts_last_query
+
+    monkeypatch.setattr(ctx.engine, "_open_check_threshold_ns", 0)
+    ctx.loop.run_until_complete(ctx.engine._handle_missing_orders_at_venue({order_id}, set()))
+    assert order.status == OrderStatus.REJECTED
+    assert order.last_event.reason == "ORDER_NOT_FOUND_AT_VENUE"
+    assert order_id not in ctx.engine._recon_check_retries
 
 
 def test_cancel_barrier_waits_until_all_commands_before_release():

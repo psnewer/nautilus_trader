@@ -673,7 +673,7 @@ async def test_check_inflight_orders_skips_when_recent_query_pending(
     exec_engine._execute_command = original_execute
 
     assert executed_commands == []
-    assert exec_engine._recon_check_retries.get(order.client_order_id, 0) == 0
+    assert exec_engine._inflight_check_attempts.get(order.client_order_id, 0) == 0
 
 
 @pytest.mark.asyncio
@@ -702,14 +702,14 @@ async def test_check_inflight_orders_respects_retry_limit(
     cache.update_order(order)
 
     # Set retry count to max
-    exec_engine._recon_check_retries[order.client_order_id] = 2
+    exec_engine._inflight_check_attempts[order.client_order_id] = 2
 
     # Act
     await exec_engine._check_inflight_orders()
 
     # Assert
     assert order.status == OrderStatus.REJECTED
-    assert order.client_order_id not in exec_engine._recon_check_retries
+    assert order.client_order_id not in exec_engine._inflight_check_attempts
 
 
 @pytest.mark.asyncio
@@ -739,14 +739,14 @@ async def test_check_inflight_orders_increments_retry_count(
 
     # Act
     await exec_engine._check_inflight_orders()
-    assert exec_engine._recon_check_retries[order.client_order_id] == 1
+    assert exec_engine._inflight_check_attempts[order.client_order_id] == 1
 
     exec_engine._ts_last_query[order.client_order_id] -= (
         exec_engine._inflight_check_threshold_ns + 1
     )
 
     await exec_engine._check_inflight_orders()
-    assert exec_engine._recon_check_retries[order.client_order_id] == 2
+    assert exec_engine._inflight_check_attempts[order.client_order_id] == 2
 
 
 @pytest.mark.asyncio
@@ -823,13 +823,15 @@ async def test_resolve_inflight_order_skips_when_status_updated(
     order.apply(accepted)
     cache.update_order(order)
 
-    exec_engine._recon_check_retries[order.client_order_id] = 3
+    exec_engine._inflight_check_attempts[order.client_order_id] = 3
+    exec_engine._recon_check_retries[order.client_order_id] = 2
     exec_engine._ts_last_query[order.client_order_id] = clock.timestamp_ns()
 
     exec_engine._resolve_inflight_order(order)
 
     assert order.status == OrderStatus.ACCEPTED
-    assert order.client_order_id not in exec_engine._recon_check_retries
+    assert order.client_order_id not in exec_engine._inflight_check_attempts
+    assert exec_engine._recon_check_retries[order.client_order_id] == 2
     assert order.client_order_id not in exec_engine._ts_last_query
 
 
@@ -1455,7 +1457,7 @@ async def test_inflight_and_open_order_combined_scenario(
     # Inflight order should be reconciled and accepted
     assert inflight_order.status == OrderStatus.ACCEPTED
     # Retry count is cleared after successful reconciliation
-    assert inflight_order.client_order_id not in exec_engine._recon_check_retries
+    assert inflight_order.client_order_id not in exec_engine._inflight_check_attempts
 
     # Open order check doesn't apply fills (only reconciles status)
     assert open_order.status == OrderStatus.ACCEPTED
@@ -1491,7 +1493,7 @@ async def test_order_transitions_from_inflight_to_open(
 
     # First check - while inflight
     await exec_engine._check_inflight_orders()
-    assert exec_engine._recon_check_retries[order.client_order_id] == 1
+    assert exec_engine._inflight_check_attempts[order.client_order_id] == 1
 
     # Now order gets accepted
     accepted = TestEventStubs.order_accepted(order, account_id=account_id)
@@ -1523,7 +1525,7 @@ async def test_order_transitions_from_inflight_to_open(
     await exec_engine._check_orders_consistency()
 
     # Assert
-    assert order.client_order_id not in exec_engine._recon_check_retries
+    assert order.client_order_id not in exec_engine._inflight_check_attempts
     assert order.status == OrderStatus.ACCEPTED
 
 
