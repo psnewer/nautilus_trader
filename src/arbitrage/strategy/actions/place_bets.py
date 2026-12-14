@@ -47,6 +47,7 @@ from src.arbitrage.strategy.execution_plan import PreparedOrder
 from src.arbitrage.strategy.leg_plan import as_instrument_id as _as_instrument_id
 from src.arbitrage.strategy.leg_plan import compute_leg_size as _compute_leg_size
 from src.arbitrage.strategy.leg_plan import instrument_constraints
+from src.arbitrage.strategy.leg_plan import position_tp_reverse_size
 from src.arbitrage.strategy.leg_plan import resolve_side_and_price as _resolve_side_and_price
 from src.arbitrage.strategy.queries.in_game import game_stage
 
@@ -140,8 +141,15 @@ class PlaceBetsAction(Action):
                     "missing executable price, abort opportunity",
                 )
                 return
-            # qty 按候选**最优价** `price` 计算(口径一致:share/payout 按最优赔率)。
-            size = _compute_leg_size(leg, venue, price, self._qty_overrides)
+            draft = {
+                "instrument_id": instrument_id,
+                "side": side,
+                "price": price,
+                "venue": str(venue).upper(),
+                "role": str(leg.get("claim") or leg.get("role") or idx),
+                "source_index": idx,
+            }
+            size = self._planned_leg_size(leg, draft, ctx.cache)
             if size is None:
                 _LOG.warning(
                     f"PlaceBets: pair={ctx.pair_id} leg={leg.get('instrument_id')} "
@@ -153,15 +161,7 @@ class PlaceBetsAction(Action):
                 f"role={leg.get('claim') or leg.get('role')} "
                 f"price={price} qty={size:.4f}",
             )
-            draft = {
-                "instrument_id": instrument_id,
-                "side": side,
-                "qty": size,
-                "price": price,
-                "venue": str(venue).upper(),
-                "role": str(leg.get("claim") or leg.get("role") or idx),
-                "source_index": idx,
-            }
+            draft["qty"] = size
             if leg.get("position_id") is not None:
                 draft["position_id"] = leg["position_id"]
             spread = 0.0 if self._limit else self._spread
@@ -212,6 +212,15 @@ class PlaceBetsAction(Action):
         if not prepared:
             return
         ctx.scratch["execution_plan"] = ExecutionPlan.submit(ctx.pair_id, prepared)
+
+    def _planned_leg_size(self, leg: dict, draft: dict, cache) -> float | None:
+        budget = leg.get("position_tp_reverse")
+        if budget is None:
+            return _compute_leg_size(leg, leg["venue"], draft["price"], self._qty_overrides)
+        # 用执行侧限价与 spread 重算风险金额。之后沿用互斥仓位减仓拆单。
+        price = _price_with_spread(draft, self._spread, cache) if self._spread else draft["price"]
+        size = position_tp_reverse_size(draft["venue"], draft["side"], price, budget)
+        return size[0] if size is not None else None
 
     def _prepare_cancel_request(self, ctx: EvalContext) -> bool:
         selected = ctx.scratch.get("selected_candidate") or {}

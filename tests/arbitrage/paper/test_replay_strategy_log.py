@@ -9,6 +9,7 @@ from scripts.arbitrage_audit.replay_strategy_log import _historical_trend_baseli
 from scripts.arbitrage_audit.replay_strategy_log import _Instrument
 from scripts.arbitrage_audit.replay_strategy_log import _paper_payload
 from scripts.arbitrage_audit.replay_strategy_log import _PaperReplay
+from scripts.arbitrage_audit.replay_strategy_log import _Portfolio
 from scripts.arbitrage_audit.replay_strategy_log import _parse_start_price_change
 from scripts.arbitrage_audit.replay_strategy_log import _trigger_ratio_at_order
 from src.arbitrage.strategy.consecutive_triggers import ConsecutiveTriggerStore
@@ -151,9 +152,12 @@ async def test_closed_profit_triggers_production_match_tp_gate() -> None:
         )
         assert sell["success"] is True
 
-        exposures = paper.outcome_exposures("Tennis|A|B")
+        portfolio = _Portfolio(paper)
+        exposures = portfolio.outcome_exposures("Tennis|A|B")
         assert exposures["yes"].net_profit == pytest.approx(2.626)
         assert exposures["no"].net_profit == pytest.approx(2.626)
+        open_only = portfolio.outcome_exposures("Tennis|A|B", include_realized_pnl=False)
+        assert all(exposure.net_profit == 0.0 for exposure in open_only.values())
 
         allowed, reason = paper.profit_gate_allows(
             [{"instrument_id": "pmno.POLYMARKET", "intent": "arbitrage"}],

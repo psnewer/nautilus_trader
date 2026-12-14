@@ -8,7 +8,7 @@ ShareLimitModification —— 在 strategy action 链中执行 share limit 缩�
   输出调整后的 candidate 数组,供后续 `CandiSelectAction` 选择。
 
 可选 `current_position_gate=True` 时,先按 Portfolio 跨 venue 聚合的当前持仓 outcome 筛腿。
-可选 `opposite_position=True` 时,候选腿的相反 outcome 必须已有正份数持仓。
+可选 `opposite_position={"enable": true}` 时,候选腿的相反 outcome 必须已有正份数持仓。
 可选 `current_order_gate={"enable": true}` 时,只要当前 pair 存在任意非终态订单就清空输出；
 `ignore_start_price=true` 时忽略 `arb:intent=start_game` 的已提交活动订单。
 
@@ -20,14 +20,26 @@ ShareLimitModification —— 在 strategy action 链中执行 share limit 缩�
 from __future__ import annotations
 
 import logging
+import math
 from copy import deepcopy
 
 from src.arbitrage.common.opportunity import order_intent
+from src.arbitrage.common.tennis_score import tennis_set_complete
+from src.arbitrage.common.tennis_score import tennis_tiebreak_at
 from src.arbitrage.common.venues import PositionOutcomeInvariantError
 from src.arbitrage.common.venues import is_decimal_odds_venue
+from src.arbitrage.common.venues import outcome_for_position
+from src.arbitrage.common.venues import venue_id_from_instrument_id
+from src.arbitrage.strategy.actions.same_set import _current_score_key
+from src.arbitrage.strategy.actions.same_set import _opening_score_key
+from src.arbitrage.strategy.checks.quote_legs import instrument_info
 from src.arbitrage.strategy.checks.quote_legs import pair_instrument_ids
+from src.arbitrage.strategy.checks.quote_legs import pair_positions
 from src.arbitrage.strategy.condition import Action
 from src.arbitrage.strategy.condition import EvalContext
+from src.arbitrage.strategy.leg_plan import object_value
+from src.arbitrage.strategy.leg_plan import position_tp_reverse_size
+from src.arbitrage.strategy.leg_plan import resolve_side_and_price
 
 
 _LOG = logging.getLogger(__name__)
@@ -41,28 +53,42 @@ class ShareLimitModification(Action):
         max_leg_share: float | None = None,
         current_position_gate: bool = False,
         current_order_gate: dict | None = None,
-        opposite_position: bool = False,
+        opposite_position: dict | bool = False,
     ) -> None:
         if not isinstance(current_position_gate, bool):
             raise ValueError("share_limit: current_position_gate must be a boolean")
-        if not isinstance(opposite_position, bool):
-            raise ValueError("share_limit: opposite_position must be a boolean")
+        position_gate = _normalize_opposite_position(opposite_position)
         order_gate = _normalize_current_order_gate(current_order_gate)
         self._max_leg_share = float(max_leg_share) if max_leg_share is not None else None
         self._current_position_gate = current_position_gate
-        self._opposite_position = opposite_position
+        self._opposite_position = position_gate["enable"]
+        self._opposite_position_different_game = position_gate["different_game"]
+        self._opposite_position_tp_reverse = self._opposite_position and position_gate["position_tp_reverse"]
+        self._opposite_position_tp = position_gate["position_tp"] or self._opposite_position_tp_reverse
         self._current_order_gate = order_gate["enable"]
         self._ignore_start_price_orders = order_gate["ignore_start_price"]
 
     async def execute(self, ctx: EvalContext) -> None:
-        if self._current_order_gate and not self._apply_current_order_gate(ctx):
+        if not self._apply_gates(ctx):
             return
-        if (
-            (self._current_position_gate or self._opposite_position)
-            and not self._apply_position_gates(ctx)
-        ):
-            return
+        if self._opposite_position_tp_reverse:
+            if ctx.scratch.get("candidates") or ctx.scratch.get("legs"):
+                self._apply_position_tp_reverse(ctx)
+        else:
+            self._apply_share_limit(ctx)
 
+    def _apply_gates(self, ctx: EvalContext) -> bool:
+        if self._current_order_gate and not self._apply_current_order_gate(ctx):
+            return False
+        if self._opposite_position_tp_reverse and "legs" not in ctx.scratch:
+            selected = ctx.scratch.get("selected_candidate")
+            if isinstance(selected, dict):
+                ctx.scratch["legs"] = selected.get("legs") or []
+        if self._current_position_gate or self._opposite_position:
+            return self._apply_position_gates(ctx)
+        return True
+
+    def _apply_share_limit(self, ctx: EvalContext) -> None:
         max_leg_share = self._configured_max_leg_share(ctx)
         if max_leg_share is None:
             return
@@ -201,6 +227,12 @@ class ShareLimitModification(Action):
                 for outcome, share in shares.items()
                 if float(share) > 0.0
             }
+            eligible_held_outcomes = current_outcomes
+            if current_outcomes and self._opposite_position:
+                if self._opposite_position_tp:
+                    eligible_held_outcomes &= _different_game_position_outcomes(ctx, position_tp=True)
+                elif self._opposite_position_different_game:
+                    eligible_held_outcomes &= _different_game_position_outcomes(ctx)
         except (AttributeError, TypeError, ValueError, PositionOutcomeInvariantError) as exc:
             _LOG.error(
                 f"ShareLimitModification[{gate_name}]: pair={ctx.pair_id} "
@@ -217,7 +249,7 @@ class ShareLimitModification(Action):
             opposite_outcomes = {
                 outcome
                 for outcome, opposite in (("yes", "no"), ("no", "yes"))
-                if opposite in current_outcomes
+                if opposite in eligible_held_outcomes
             }
             allowed_outcomes = (
                 current_outcomes & opposite_outcomes
@@ -289,6 +321,60 @@ class ShareLimitModification(Action):
             ctx.scratch["candidates"] = []
         else:
             ctx.scratch["legs"] = []
+
+    def _apply_position_tp_reverse(self, ctx: EvalContext) -> None:
+        try:
+            exposures = ctx.portfolio.outcome_exposures(ctx.pair_id)
+            yes = float(exposures["yes"].net_profit)
+            no = float(exposures["no"].net_profit)
+            if not (math.isfinite(yes) and math.isfinite(no)):
+                raise ValueError("outcome net profit must be finite")
+            if yes < 0 < no:
+                target, budget = "yes", no
+            elif no < 0 < yes:
+                target, budget = "no", yes
+            else:
+                self._clear_all_outputs(ctx)
+                return
+            self._resize_position_tp_reverse_outputs(ctx, target, budget)
+        except (AttributeError, KeyError, TypeError, ValueError, PositionOutcomeInvariantError) as exc:
+            _LOG.error(f"ShareLimitModification[position_tp_reverse]: pair={ctx.pair_id} {exc}")
+            self._clear_all_outputs(ctx)
+
+    def _resize_position_tp_reverse_outputs(self, ctx: EvalContext, target: str, budget: float) -> None:
+        scratch = ctx.scratch
+        if "candidates" in scratch:
+            candidates = []
+            for candidate in scratch["candidates"]:
+                legs = self._resize_position_tp_reverse_legs(candidate["legs"], target, budget)
+                if legs:
+                    candidates.append({**candidate, "legs": legs})
+            scratch["candidates"] = candidates
+        legs = self._resize_position_tp_reverse_legs(scratch.get("legs") or [], target, budget)
+        scratch["legs"] = legs
+        if isinstance(selected := scratch.get("selected_candidate"), dict):
+            scratch["selected_candidate"] = {**selected, "legs": legs}
+
+    def _resize_position_tp_reverse_legs(self, legs: list[dict], target: str, budget: float) -> list[dict]:
+        eligible = self._filter_current_outcome_legs(legs, {target})
+        if not eligible:
+            return []
+        leg_budget = budget / len(eligible)
+        adjusted = []
+        for leg in eligible:
+            venue = str(leg.get("venue") or "").upper()
+            side, price = resolve_side_and_price(leg, venue, {})
+            if price is None:
+                return []
+            size = position_tp_reverse_size(venue, side, price, leg_budget)
+            if size is None:
+                return []
+            qty, share, cost = size
+            adjusted.append({
+                **leg, "qty": qty, "share_if_wins": share, "cost": cost,
+                "position_tp_reverse": leg_budget,
+            })
+        return adjusted
 
     def _adjust_candidates(self, ctx: EvalContext) -> bool:
         if "candidates" not in ctx.scratch:
@@ -418,6 +504,89 @@ class ShareLimitModification(Action):
             return self._max_leg_share
         value = (ctx.strategy_defaults or {}).get("max_leg_share")
         return float(value) if value is not None else None
+
+
+def _different_game_position_outcomes(ctx: EvalContext, *, position_tp: bool = False) -> set[str]:
+    current_score = _current_score_key(ctx)
+    if current_score is None:
+        return set()
+    if position_tp:
+        game_id = ctx.pair_registry.game_id_for_pair(ctx.pair_id)
+        state = ctx.sports_store.get(game_id)
+        first_serve = str(getattr(state, "first_serve", "") or "").lower()
+        set_games = ctx.set_games
+        current_advantage = _score_advantage(current_score, set_games, first_serve)
+        if current_advantage is None:
+            return set()
+    outcomes = set()
+    for position in pair_positions(ctx):
+        opening_score = _opening_score_key(ctx, position)
+        if opening_score is None or opening_score == current_score:
+            continue
+        size = object_value(position.quantity)
+        if size is None:
+            continue
+        instrument_id = position.instrument_id
+        outcome = outcome_for_position(
+            venue_id_from_instrument_id(instrument_id),
+            ("yes", "no"),
+            selection_role=None,
+            claim=instrument_info(ctx, instrument_id).get("claim"),
+            position_side=position.side,
+            size=abs(size),
+        )
+        if outcome is None:
+            continue
+        if position_tp:
+            opening_advantage = _score_advantage(opening_score, set_games, first_serve)
+            # 二元网球的 YES 对应主方。经济方向已包含 OE SHORT 的反转。
+            direction = 1 if outcome == "yes" else -1
+            if opening_advantage is None or not any(
+                (current - opening) * direction > 0
+                for current, opening in zip(current_advantage, opening_advantage, strict=True)
+                if current is not None and opening is not None
+            ):
+                continue
+        outcomes.add(outcome)
+    return outcomes
+
+
+def _score_advantage(score, set_games: int, first_serve: str) -> tuple[int, int | None] | None:
+    """计算相对客方的主方净赢盘和净破发。"""
+    net_sets = net_breaks = total_games = 0
+    tiebreak = tennis_tiebreak_at(set_games)
+    for index, (home, away, _, _) in enumerate(score):
+        completed = tennis_set_complete(home, away, set_games)
+        if completed:
+            net_sets += 1 if home > away else -1
+        elif index < len(score) - 1:
+            return None
+        # 抢七决定局影响下一盘的发球顺序。净破发只统计普通局。
+        tiebreak_won_by_home = home == tiebreak + 1 and away == tiebreak
+        tiebreak_won_by_away = away == tiebreak + 1 and home == tiebreak
+        regular_games = home + away - int(tiebreak_won_by_home or tiebreak_won_by_away)
+        home_serves_first = (first_serve == "home") == (total_games % 2 == 0)
+        home_service_games = (regular_games + int(home_serves_first)) // 2
+        net_breaks += home - int(tiebreak_won_by_home) - home_service_games
+        total_games += home + away
+    return net_sets, net_breaks if first_serve in {"home", "away"} else None
+
+
+def _normalize_opposite_position(raw: dict | bool) -> dict[str, bool]:
+    if isinstance(raw, bool):
+        raw = {"enable": raw}
+    if not isinstance(raw, dict):
+        raise ValueError("share_limit: opposite_position must be a boolean or an object")
+    params = {"enable": False, "different_game": False, "position_tp": False, "position_tp_reverse": False}
+    unknown = set(raw) - params.keys()
+    if unknown:
+        raise ValueError(f"share_limit: opposite_position has unknown fields: {sorted(unknown)}")
+    for name in params:
+        value = raw.get(name, False)
+        if not isinstance(value, bool):
+            raise ValueError(f"share_limit: opposite_position.{name} must be a boolean")
+        params[name] = value
+    return params
 
 
 def _normalize_current_order_gate(raw: dict | None) -> dict[str, bool]:

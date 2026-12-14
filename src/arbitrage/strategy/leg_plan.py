@@ -8,7 +8,10 @@ leg_plan —— 语义 leg → (side, price, qty) 的基础解析 + instrument c
 
 from __future__ import annotations
 
+import math
+
 from src.arbitrage.common.venues import is_decimal_odds_venue
+from src.arbitrage.common.venues import leg_economics
 from src.arbitrage.common.venues import qty_from_share
 
 
@@ -111,6 +114,25 @@ def compute_leg_size(
     if leg_share is not None:
         return compute_size(venue, float(leg_share), price)
     return None
+
+
+def position_tp_reverse_size(
+    venue: str,
+    side: str,
+    price: float,
+    budget: float,
+) -> tuple[float, float, float] | None:
+    """返回亏损上限为 budget 的数量、赔付份数和成本。"""
+    decimal = is_decimal_odds_venue(venue)
+    if not math.isfinite(price) or not (price > 1 if decimal else 0 < price < 1):
+        return None
+    if side != "BUY" and not (decimal and side == "SELL"):
+        return None
+    unit = leg_economics(venue, price, 1.0, is_lay=side == "SELL")
+    qty = budget / unit.loss_if_loses
+    if not math.isfinite(qty) or qty <= 0:
+        return None
+    return qty, qty * unit.share_if_wins, qty * unit.loss_if_loses
 
 
 def instrument_constraints(cache, instrument_id) -> dict:

@@ -15,10 +15,12 @@ from src.arbitrage.common.venues import POLYMARKET
 from src.arbitrage.common.venues import leg_economics
 from src.arbitrage.common.venues import qty_from_share
 from src.arbitrage.strategy.checks.quote_legs import VALID_OUTCOMES
+from src.arbitrage.strategy.checks.quote_legs import pair_instrument_ids
 from src.arbitrage.strategy.checks.quote_legs import quote_legs_by_outcome
 from src.arbitrage.strategy.competition_tier import lower_tier_oe_competition
 from src.arbitrage.strategy.condition import Action
 from src.arbitrage.strategy.condition import EvalContext
+from src.arbitrage.strategy.leg_plan import object_value
 
 
 _LOG = logging.getLogger(__name__)
@@ -50,7 +52,10 @@ class VenueReplaceAction(Action):
     非 PM 腿仍默认替换为同 outcome PM 腿。
     `random_convert=P` 在上述处理完成后,对未命中 `convert` 的最终腿独立按概率 P
     再反转一次;缺失或 0 不增加随机反转,命中 `set_exempt` 时同样豁免。
-    缺 start_price 只是不触发动态反转,不阻止后续默认同方向替换。
+    `first_mayor_reverse=true` 时，在上述反转之后将从未持仓的 pair 的高价方向切到低价方向。
+    方向按双边 start_price 比较，下单价取目标方向的 PM 实时 ask。命中 `set_exempt` 时同样豁免。
+    `second_mayor=true` 时，曾持仓且当前空仓的 pair 只保留最终方向的 start_price 严格较高的买入腿。
+    缺 start_price 时跳过动态反转。若命中 second_mayor 仓位条件，则拦下买入。
     PM 是 probability venue,qty=share(不随价缩放);price/prob/cost 按所选价重算。
     """
 
@@ -64,6 +69,8 @@ class VenueReplaceAction(Action):
         tier_ignore: bool | None = None,
         set_exempt: int | None = None,
         random_convert: float | None = None,
+        first_mayor_reverse: bool = False,
+        second_mayor: bool = False,
     ) -> None:
         if pm_price is not None and not isinstance(pm_price, bool):
             raise ValueError("pm_price must be a boolean")
@@ -77,6 +84,10 @@ class VenueReplaceAction(Action):
             raise ValueError("attitude must be a boolean")
         if tier_ignore is not None and not isinstance(tier_ignore, bool):
             raise ValueError("tier_ignore must be a boolean")
+        if not isinstance(first_mayor_reverse, bool):
+            raise ValueError("first_mayor_reverse must be a boolean")
+        if not isinstance(second_mayor, bool):
+            raise ValueError("second_mayor must be a boolean")
         if set_exempt is not None and (
             isinstance(set_exempt, bool) or not isinstance(set_exempt, int) or set_exempt <= 0
         ):
@@ -97,6 +108,8 @@ class VenueReplaceAction(Action):
         self._attitude = bool(attitude)
         self._set_exempt = set_exempt
         self._random_convert = float(random_convert or 0.0)
+        self._first_mayor_reverse = first_mayor_reverse
+        self._second_mayor = second_mayor
 
     async def execute(self, ctx: EvalContext) -> None:
         if ctx.scratch.get("cancel_pair_orders"):
@@ -124,15 +137,27 @@ class VenueReplaceAction(Action):
         if set_exempt_hit:
             _LOG.info(
                 f"VenueReplace: pair={ctx.pair_id} set_exempt={self._set_exempt} hit; "
-                "skip convert/attitude/deviate_convert/random_convert",
+                "skip convert/attitude/deviate_convert/random_convert/first_mayor_reverse",
             )
 
         pm_legs = _polymarket_legs_by_outcome(ctx)
-        pm_bids, start_prices = _dynamic_inputs(
-            ctx,
-            pm_legs,
-            deviate_convert,
-            attitude,
+        first_reverse_enabled = self._first_mayor_reverse and not set_exempt_hit
+        use_dynamic_prices = deviate_convert or attitude
+        pm_bids = _polymarket_bids_by_outcome(ctx, pm_legs) if use_dynamic_prices else {}
+        start_prices = (
+            _start_prices(ctx)
+            if use_dynamic_prices or first_reverse_enabled or self._second_mayor
+            else {}
+        )
+        first_reverse_outcome = (
+            _first_reverse_outcome(ctx, pm_legs, start_prices)
+            if first_reverse_enabled
+            else None
+        )
+        allowed_buy_outcomes = (
+            _second_mayor_buy_outcomes(ctx, start_prices)
+            if self._second_mayor
+            else None
         )
 
         selected = ctx.scratch.get("selected_candidate")
@@ -150,6 +175,8 @@ class VenueReplaceAction(Action):
                 pm_bids,
                 start_prices,
                 random_convert,
+                first_reverse_outcome,
+                allowed_buy_outcomes,
             )
             if replaced is None:
                 ctx.scratch["selected_candidate"] = {}
@@ -171,6 +198,8 @@ class VenueReplaceAction(Action):
                 pm_bids,
                 start_prices,
                 random_convert,
+                first_reverse_outcome,
+                allowed_buy_outcomes,
             )
             return
 
@@ -188,6 +217,8 @@ class VenueReplaceAction(Action):
             pm_bids,
             start_prices,
             random_convert,
+            first_reverse_outcome,
+            allowed_buy_outcomes,
         )
         ctx.scratch["legs"] = replaced or []
 
@@ -202,6 +233,54 @@ def _polymarket_legs_by_outcome(ctx: EvalContext) -> dict[str, dict]:
                 key=lambda leg: (float(leg["prob"]), str(leg["instrument_id"])),
             )
     return result
+
+
+def _first_reverse_outcome(
+    ctx: EvalContext,
+    pm_legs: dict[str, dict],
+    start_prices: dict[str, float],
+) -> str | None:
+    outcome = _higher_start_price_outcome(start_prices)
+    if outcome is None or _opposite_outcome(outcome) not in pm_legs:
+        return None
+
+    instrument_ids = pair_instrument_ids(ctx)
+    if ctx.cache is None or not instrument_ids or _has_position_history(ctx, instrument_ids):
+        return None
+    return outcome
+
+
+def _second_mayor_buy_outcomes(ctx: EvalContext, start_prices: dict[str, float]) -> set[str] | None:
+    instrument_ids = pair_instrument_ids(ctx)
+    if ctx.cache is None or not instrument_ids:
+        return None
+    if any(ctx.cache.positions_open(instrument_id=instrument_id) for instrument_id in instrument_ids):
+        return None
+    if not _has_position_history(ctx, instrument_ids):
+        return None
+    outcome = _higher_start_price_outcome(start_prices)
+    return {outcome} if outcome is not None else set()
+
+
+def _higher_start_price_outcome(start_prices: dict[str, float]) -> str | None:
+    yes = _positive_float(start_prices.get("yes"))
+    no = _positive_float(start_prices.get("no"))
+    if yes is None or no is None or yes == no:
+        return None
+    return "yes" if yes > no else "no"
+
+
+def _has_position_history(ctx: EvalContext, instrument_ids: tuple[InstrumentId, ...]) -> bool:
+    for instrument_id in instrument_ids:
+        if ctx.cache.positions(instrument_id=instrument_id):
+            return True
+        # 成交记录也能识别已经平仓且仓位对象已清理的场次，回放使用同一路径。
+        if any(
+            (object_value(getattr(order, "filled_qty", None)) or 0) > 0
+            for order in ctx.cache.orders(instrument_id=instrument_id) or ()
+        ):
+            return True
+    return False
 
 
 def _clear_execution_candidates(ctx: EvalContext) -> None:
@@ -280,17 +359,6 @@ def _polymarket_bids_by_outcome(
     return result
 
 
-def _dynamic_inputs(
-    ctx: EvalContext,
-    pm_legs: dict[str, dict],
-    deviate_convert: bool,
-    attitude: bool,
-) -> tuple[dict[str, float], dict[str, float]]:
-    if not deviate_convert and not attitude:
-        return {}, {}
-    return _polymarket_bids_by_outcome(ctx, pm_legs), _start_prices(ctx)
-
-
 def _start_prices(ctx: EvalContext) -> dict[str, float]:
     state = PairPriceStore(ctx.cache).get(ctx.pair_id) if ctx.cache is not None else None
     return dict(state.start_price) if state is not None else {}
@@ -319,6 +387,8 @@ def _replace_candidate(
     pm_bids: dict[str, float],
     start_prices: dict[str, float],
     random_convert: float,
+    first_reverse_outcome: str | None,
+    allowed_buy_outcomes: set[str] | None,
 ) -> dict | None:
     if candidate.get("cancel_pair_orders"):
         return deepcopy(candidate)
@@ -333,6 +403,8 @@ def _replace_candidate(
         pm_bids,
         start_prices,
         random_convert,
+        first_reverse_outcome,
+        allowed_buy_outcomes,
     )
     if replaced_legs is None:
         return None
@@ -352,6 +424,8 @@ def _replace_candidates(
     pm_bids: dict[str, float],
     start_prices: dict[str, float],
     random_convert: float,
+    first_reverse_outcome: str | None,
+    allowed_buy_outcomes: set[str] | None,
 ) -> list[dict]:
     if not isinstance(candidates, list):
         _LOG.warning(f"VenueReplace: pair={pair_id} candidates is not list, clear")
@@ -371,6 +445,8 @@ def _replace_candidates(
             pm_bids,
             start_prices,
             random_convert,
+            first_reverse_outcome,
+            allowed_buy_outcomes,
         )
         if replaced is not None:
             result.append(replaced)
@@ -388,6 +464,8 @@ def _replace_legs(
     pm_bids: dict[str, float],
     start_prices: dict[str, float],
     random_convert: float,
+    first_reverse_outcome: str | None,
+    allowed_buy_outcomes: set[str] | None,
 ) -> list[dict] | None:
     if not legs:
         return None
@@ -419,7 +497,22 @@ def _replace_legs(
                 f"sample={sample} hit={random_flip} outcome={outcome}->{final_outcome}",
             )
             outcome = final_outcome
-        if venue == POLYMARKET and not existing_flip and not random_flip:
+        first_flip = first_reverse_outcome is not None and outcome == first_reverse_outcome
+        if first_flip:
+            outcome = _opposite_outcome(outcome)
+            _LOG.info(
+                f"VenueReplace first_mayor_reverse: pair={pair_id} "
+                f"outcome={first_reverse_outcome}->{outcome}",
+            )
+        keep_original = venue == POLYMARKET and not existing_flip and not random_flip and not first_flip
+        if (
+            allowed_buy_outcomes is not None
+            and outcome not in allowed_buy_outcomes
+            and (not keep_original or str(leg.get("side") or "BUY").upper() == "BUY")
+        ):
+            _LOG.info(f"VenueReplace second_mayor: pair={pair_id} drop buy outcome={outcome}")
+            continue
+        if keep_original:
             result.append(deepcopy(leg))
             continue
 
@@ -435,7 +528,7 @@ def _replace_legs(
         replacement = deepcopy(pm_leg)
         # use_pm_price=True(默认):用 PM 报价腿概率(PM 实时 ask);False:用原腿共享 `prob`。
         # PM 是 probability venue,price 即概率;qty=share(不缩放),cost=share×prob。
-        prob = _order_prob(leg, pm_leg, pair_id, use_pm_price or existing_flip or random_flip)
+        prob = _order_prob(leg, pm_leg, pair_id, use_pm_price or existing_flip or random_flip or first_flip)
         qty = qty_from_share(POLYMARKET, share, prob)
         replacement["price"] = prob
         replacement["prob"] = prob
@@ -443,7 +536,7 @@ def _replace_legs(
         replacement["share_if_wins"] = share
         replacement["cost"] = leg_economics(POLYMARKET, prob, qty).loss_if_loses
         result.append(replacement)
-    return result
+    return result or None
 
 
 def _should_dynamic_convert(

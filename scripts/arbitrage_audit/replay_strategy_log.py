@@ -321,7 +321,8 @@ class _Registry:
 
 
 class _Portfolio:
-    def __init__(self):
+    def __init__(self, paper: _PaperReplay):
+        self._paper = paper
         self._shares = {}
 
     def sync(self, cache: _Cache) -> None:
@@ -347,6 +348,9 @@ class _Portfolio:
             for (stored_venue, role), share in self._shares.items()
             if stored_venue == str(venue).lower()
         }
+
+    def outcome_exposures(self, pair_id: str, account_id=None, include_realized_pnl: bool = True):
+        return self._paper.outcome_exposures(pair_id, account_id, include_realized_pnl)
 
 
 def _load_pair_catalog(path: Path) -> dict[str, dict]:
@@ -710,7 +714,9 @@ class _PaperReplay:
         self._venue_order_by_client: dict[str, str] = {}
         self._opening_order_by_token: dict[str, str] = {}
 
-    def outcome_exposures(self, _pair_id: str, _account_id=None) -> dict[str, OutcomeExposure]:
+    def outcome_exposures(
+        self, _pair_id: str, _account_id=None, include_realized_pnl: bool = True,
+    ) -> dict[str, OutcomeExposure]:
         """按生产 Portfolio 公式从 paper 现金与当前 PM LONG 仓位重建 outcome exposure。"""
         positions = {
             str(row["token_id"]): row
@@ -725,7 +731,7 @@ class _PaperReplay:
             quantities[outcome] = quantity
             costs[outcome] = quantity * avg_price
         balance = self.store.balance_units() / 1_000_000
-        realized = balance - self._starting_balance + sum(costs.values())
+        realized = balance - self._starting_balance + sum(costs.values()) if include_realized_pnl else 0.0
         return {
             outcome: OutcomeExposure(
                 net_profit=(
@@ -995,6 +1001,7 @@ def _order_record(order: _Order) -> dict:
         "side": order.side,
         "limit_price": order.price,
         "quantity": order.quantity,
+        "filled_quantity": order.filled_qty,
         "origin": _tag_value(order, "origin"),
         "intent": _tag_value(order, "intent"),
         "magic": _tag_value(order, "magic"),
@@ -1200,13 +1207,13 @@ async def _replay_pair_frames(  # noqa: C901
         publish=lambda update, channel: published_sports.append((update, channel)),
         log=logging.getLogger("arb-replay-sports"),
     )
-    portfolio = _Portfolio()
     trigger_stores = defaultdict(ConsecutiveTriggerStore)
     position_stores = defaultdict(InGamePositionRuntimeStore)
     paper = _PaperReplay(
         pair,
         float(config.get("execution", {}).get("paper", {}).get("starting_balance", 10_000.0)),
     )
+    portfolio = _Portfolio(paper)
     price_store = PairPriceStore(cache)
     price_store.initialize(pair, ("yes", "no"))
     if strategy_registry is None:
@@ -1520,7 +1527,8 @@ def _write_xlsx(path: Path, rows: list[dict], metadata: dict) -> None:
                     order["outcome"],
                     order["side"],
                     order["limit_price"],
-                    order["quantity"],
+                    order.get("filled_quantity", order["quantity"])
+                    if order["status"] == "FILLED" else order["quantity"],
                     order["status"],
                     _format_time(order["submit_ts_ns"]),
                     order["submit_event"],

@@ -6,6 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 from src.arbitrage.common.venues import PositionOutcomeInvariantError
+from src.arbitrage.risk.portfolio import OutcomeExposure
+from src.arbitrage.strategy.actions.candi_select import CandiSelectAction
+from src.arbitrage.strategy.actions.place_bets import PlaceBetsAction
 from src.arbitrage.strategy.actions.share_limit import ShareLimitModification
 from src.arbitrage.strategy.condition import EvalContext
 from tests.arbitrage.strategy._live_state import live_context
@@ -336,6 +339,10 @@ def test_current_position_gate_requires_boolean_param():
         ({"yes": 20.0, "no": 15.0}, True, False, ["yes", "no"]),
         ({"yes": 20.0}, True, True, []),
         ({}, False, False, ["yes", "no"]),
+        ({"yes": 20.0}, {"enable": True}, False, ["no"]),
+        ({}, {"enable": False, "different_game": True}, False, ["yes", "no"]),
+        ({}, {"enable": False, "position_tp": True}, False, ["yes", "no"]),
+        ({}, {"enable": True, "position_tp": True}, False, []),
     ],
 )
 def test_opposite_position_filters_legs(positions, opposite_position, current_position_gate, kept):
@@ -374,6 +381,113 @@ def test_opposite_position_requires_boolean_param():
         ShareLimitModification(opposite_position="true")
 
 
+@pytest.mark.parametrize(
+    ("params", "message"),
+    [
+        ({"enable": "true"}, "opposite_position.enable"),
+        ({"enable": True, "different_game": 1}, "opposite_position.different_game"),
+        ({"enable": True, "position_tp": 1}, "opposite_position.position_tp"),
+        ({"enable": True, "position_tp_reverse": 1}, "opposite_position.position_tp_reverse"),
+        ({"unknown": True}, "unknown fields"),
+    ],
+)
+def test_opposite_position_validates_object_fields(params, message):
+    with pytest.raises(ValueError, match=message):
+        ShareLimitModification(opposite_position=params)
+
+
+@pytest.mark.parametrize(
+    ("opening_scores", "current_score", "position_side", "kept"),
+    [
+        (["4-3"], " 4 - 3 ", "LONG", []),
+        (["4-3"], "4-4", "LONG", ["no"]),
+        (["6-4, 0-0"], "4-6, 0-0", "LONG", ["no"]),
+        (["6-6(1-2)"], "6-6(2-2)", "LONG", ["no"]),
+        ([None], "4-4", "LONG", []),
+        (["4-3"], "", "LONG", []),
+        (["4-3"], "4-4", "SHORT", ["yes"]),
+        (["4-4", "4-3"], "4-4", "LONG", ["no"]),
+    ],
+)
+def test_opposite_position_different_game_checks_opening_order_score(
+    opening_scores, current_score, position_side, kept,
+):
+    orders = [
+        SimpleNamespace(client_order_id=f"open-{i}", tags=[f"arb:order_score={score}"] if score else [])
+        for i, score in enumerate(opening_scores)
+    ]
+    positions = [
+        SimpleNamespace(
+            id=f"pos-{i}", opening_order_id=order.client_order_id, instrument_id="Y.ORBITEXCH",
+            quantity=5.0, side=position_side,
+        )
+        for i, order in enumerate(orders)
+    ]
+    held = "yes" if position_side == "LONG" else "no"
+    ctx = live_context(
+        infos={"Y.ORBITEXCH": {"claim": "yes"}},
+        positions=positions,
+        orders=orders,
+        portfolio=_Portfolio(oe={held: 5.0 * len(positions)}),
+        sports_store=SimpleNamespace(get=lambda _: SimpleNamespace(score=current_score)),
+    )
+    ctx.pair_registry.register(ctx.pair_id, ["Y.ORBITEXCH"], game_id=42)
+    ctx.scratch["legs"] = [{"role": "yes"}, {"role": "no"}]
+
+    _run(ShareLimitModification(
+        opposite_position={"enable": True, "different_game": True},
+    ).execute(ctx))
+
+    assert [leg["role"] for leg in ctx.scratch["legs"]] == kept
+
+
+@pytest.mark.parametrize(
+    ("opening_score", "current_score", "first_serve", "side", "set_games", "different_game", "kept"),
+    [
+        ("2-2", "3-2", "home", "LONG", 6, False, []),
+        ("3-2", "4-2", "home", "LONG", 6, True, ["no"]),
+        ("4-2", "4-3", "home", "LONG", 6, True, []),
+        ("4-2", "4-3", "home", "SHORT", 6, False, ["yes"]),
+        ("2-2", "3-2", "away", "LONG", 6, False, ["no"]),
+        ("3-2", "4-2", "", "LONG", 6, False, []),
+        ("5-4", "6-4, 0-0", "", "LONG", 6, True, ["no"]),
+        ("6-6(2-2)", "6-6(4-2)", "home", "LONG", 6, False, []),
+        ("6-6(2-2)", "7-6(7-4), 0-0", "", "LONG", 6, False, ["no"]),
+        ("3-3(2-2)", "4-3(7-4), 0-0", "", "LONG", 4, False, ["no"]),
+        ("6-6(2-2)", "6-7(4-7), 1-0", "away", "LONG", 6, False, []),
+        ("6-6(2-2)", "6-7(4-7), 1-0", "home", "LONG", 6, False, ["no"]),
+        (None, "6-4, 0-0", "home", "LONG", 6, False, []),
+    ],
+)
+def test_opposite_position_tp_requires_an_improvement_for_the_held_side(
+    opening_score, current_score, first_serve, side, set_games, different_game, kept,
+):
+    order = SimpleNamespace(
+        client_order_id="opening",
+        tags=[f"arb:order_score={opening_score}"] if opening_score else [],
+    )
+    position = SimpleNamespace(
+        opening_order_id=order.client_order_id, instrument_id="Y.ORBITEXCH", quantity=5.0, side=side,
+    )
+    held = "yes" if side == "LONG" else "no"
+    ctx = live_context(
+        infos={"Y.ORBITEXCH": {"claim": "yes"}},
+        positions=[position],
+        orders=[order],
+        portfolio=_Portfolio(oe={held: 5.0}),
+        sports_store=SimpleNamespace(get=lambda _: SimpleNamespace(score=current_score, first_serve=first_serve)),
+    )
+    ctx.pair_registry.register(ctx.pair_id, ["Y.ORBITEXCH"], game_id=42)
+    ctx.__dict__["set_games"] = set_games
+    ctx.scratch["legs"] = [{"role": "yes"}, {"role": "no"}]
+
+    _run(ShareLimitModification(opposite_position={
+        "enable": True, "different_game": different_game, "position_tp": True,
+    }).execute(ctx))
+
+    assert [leg["role"] for leg in ctx.scratch["legs"]] == kept
+
+
 def test_opposite_position_removes_ineligible_selected_legs():
     ctx = EvalContext(pair_id="p", portfolio=_Portfolio(pm={"yes": 20.0}))
     selected = {"legs": [{"venue": "POLYMARKET", "role": "yes", "share_if_wins": 10.0}]}
@@ -384,6 +498,132 @@ def test_opposite_position_removes_ineligible_selected_legs():
     assert ctx.scratch["candidates"] == []
     assert ctx.scratch["selected_candidate"]["legs"] == []
     assert ctx.scratch["legs"] == []
+
+
+class _ExposurePortfolio(_Portfolio):
+    def __init__(self, profits, **positions):
+        super().__init__(**positions)
+        self._profits = profits
+
+    def outcome_exposures(self, pair_id):
+        return {role: OutcomeExposure(value, 0.0) for role, value in self._profits.items()}
+
+
+def _position_tp_reverse_context(portfolio, held="yes", current_score=None, **kwargs):
+    opening_score, improved_score = ("2-0", "4-0") if held == "yes" else ("4-2", "4-3")
+    instrument_id = f"{held.upper()}.ORBITEXCH"
+    order = SimpleNamespace(client_order_id="opening", tags=[f"arb:order_score={opening_score}"])
+    position = SimpleNamespace(
+        opening_order_id=order.client_order_id, instrument_id=instrument_id, quantity=5.0, side="LONG",
+    )
+    infos = {instrument_id: {"claim": held}, "N.POLYMARKET": {"claim": "no"}}
+    ctx = live_context(
+        infos=infos, positions=[position], orders=[order], portfolio=portfolio,
+        sports_store=SimpleNamespace(get=lambda _: SimpleNamespace(
+            score=improved_score if current_score is None else current_score, first_serve="home",
+        )),
+        **kwargs,
+    )
+    ctx.pair_registry.register(ctx.pair_id, list(infos), game_id=42)
+    return ctx
+
+
+def test_position_tp_reverse_skips_profit_check_after_break_advantage_is_lost(monkeypatch):
+    portfolio = _ExposurePortfolio({"yes": 2.7775, "no": -2.2725}, pm={"yes": 5.05})
+    monkeypatch.setattr(portfolio, "outcome_exposures", lambda _: pytest.fail("利润预算不应执行"))
+    ctx = _position_tp_reverse_context(portfolio, current_score="6-6(6-3)")
+    ctx.scratch["candidates"] = [{"legs": [{"venue": "POLYMARKET", "role": "no", "price": 0.53}]}]
+
+    _run(ShareLimitModification(opposite_position={
+        "enable": True, "different_game": True, "position_tp_reverse": True,
+    }).execute(ctx))
+
+    assert ctx.scratch["candidates"] == []
+
+
+@pytest.mark.parametrize("shape", ["legs", "selected_candidate", "candidates"])
+@pytest.mark.parametrize(("yes_profit", "no_profit", "expected"), [
+    (3.0, -2.0, 12.0),
+    (0.0, 0.0, None),
+    (3.0, 0.0, None),
+    (-1.0, -2.0, None),
+    (0.0, -2.0, None),
+])
+def test_position_tp_reverse_replaces_share_or_blocks_orders(shape, yes_profit, no_profit, expected):
+    ctx = _position_tp_reverse_context(_ExposurePortfolio(
+        {"yes": yes_profit, "no": no_profit}, oe={"yes": 10.0},
+    ))
+    leg = {"venue": "POLYMARKET", "role": "no", "price": 0.25, "qty": 5.0, "share_if_wins": 5.0}
+    if shape == "legs":
+        ctx.scratch[shape] = [leg]
+    elif shape == "selected_candidate":
+        ctx.scratch[shape] = {"legs": [leg]}
+    else:
+        ctx.scratch[shape] = [{"legs": [leg]}]
+
+    _run(ShareLimitModification(opposite_position={"enable": True, "position_tp_reverse": True}).execute(ctx))
+
+    if shape == "selected_candidate":
+        output = ctx.scratch[shape].get("legs", [])
+        assert output == ctx.scratch["legs"]
+    elif shape == "candidates":
+        output = [item for candidate in ctx.scratch[shape] for item in candidate["legs"]]
+    else:
+        output = ctx.scratch[shape]
+    if expected is None:
+        assert output == []
+    else:
+        result, = output
+        assert (result["qty"], result["share_if_wins"], result["cost"]) == (expected, expected, yes_profit)
+
+
+@pytest.mark.parametrize("max_share", [None, 1.0])
+def test_position_tp_reverse_uses_final_order_price_without_share_limit(max_share):
+    ctx = _position_tp_reverse_context(
+        _ExposurePortfolio({"yes": 3.0, "no": -2.0}, oe={"yes": 10.0}, pm={"no": 2.0}),
+        strategy_defaults={"max_leg_share": 1.0},
+    )
+    ctx.scratch["candidates"] = [{"legs": [{
+        "instrument_id": "N.POLYMARKET", "venue": "POLYMARKET", "role": "no",
+        "price": 0.25, "qty": 5.0, "share_if_wins": 5.0,
+    }]}]
+    _run(ShareLimitModification(
+        max_leg_share=max_share, opposite_position={"enable": True, "position_tp_reverse": True},
+    ).execute(ctx))
+    assert ctx.scratch["candidates"][0]["legs"][0]["share_if_wins"] == pytest.approx(12.0)
+    _run(CandiSelectAction().execute(ctx))
+    _run(PlaceBetsAction(spread=-0.05).execute(ctx))
+
+    order, = ctx.scratch["execution_plan"].orders
+    assert order.spec["price"] == pytest.approx(0.30)
+    assert order.spec["qty"] == pytest.approx(10.0)
+
+
+def test_position_tp_reverse_uses_oe_lay_liability_and_economic_opposite_direction():
+    ctx = _position_tp_reverse_context(_ExposurePortfolio({"yes": -2.0, "no": 6.0}, oe={"no": 10.0}), held="no")
+    ctx.scratch["legs"] = [{
+        "instrument_id": "Y.ORBITEXCH", "exec_instrument_id": "N.ORBITEXCH", "claim": "yes",
+        "venue": "ORBITEXCH", "lay_price": 2.5, "qty": 1.0, "share_if_wins": 2.5,
+    }]
+    _run(ShareLimitModification(opposite_position={"enable": True, "position_tp_reverse": True}).execute(ctx))
+    _run(PlaceBetsAction().execute(ctx))
+
+    leg, = ctx.scratch["legs"]
+    assert (leg["qty"], leg["share_if_wins"], leg["cost"]) == (4.0, 10.0, 6.0)
+    order, = ctx.scratch["execution_plan"].orders
+    assert (order.spec["side"], order.spec["qty"], order.spec["price"]) == ("SELL", 4.0, 2.5)
+
+
+def test_position_tp_reverse_uses_the_budget_once_for_a_multileg_candidate():
+    ctx = _position_tp_reverse_context(_ExposurePortfolio({"yes": 6.0, "no": -2.0}, oe={"yes": 10.0}))
+    ctx.scratch["candidates"] = [{"legs": [
+        {"role": "no", "venue": "POLYMARKET", "price": 0.25},
+        {"role": "no", "venue": "ORBITEXCH", "price": 2.0},
+    ]}]
+    _run(ShareLimitModification(opposite_position={"enable": True, "position_tp_reverse": True}).execute(ctx))
+
+    candidate, = ctx.scratch["candidates"]
+    assert [(leg["qty"], leg["cost"]) for leg in candidate["legs"]] == [(12.0, 3.0), (3.0, 3.0)]
 
 
 def test_current_order_gate_defaults_to_disabled():

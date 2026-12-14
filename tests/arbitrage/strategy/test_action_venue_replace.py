@@ -258,6 +258,152 @@ def test_invalid_random_convert_param_raises(value):
         VenueReplaceAction(random_convert=value)
 
 
+def test_first_mayor_reverse_requires_boolean():
+    with pytest.raises(ValueError, match="first_mayor_reverse must be a boolean"):
+        VenueReplaceAction(first_mayor_reverse="true")
+
+
+@pytest.mark.parametrize(
+    ("state", "start", "expected"),
+    [
+        ("never", (0.4, 0.6), ["yes", "no"]),
+        ("open", (0.4, 0.6), ["yes", "no"]),
+        ("closed_position", (0.4, 0.6), ["no"]),
+        ("closed_fill", (0.6, 0.4), ["yes"]),
+        ("closed_fill", (0.5, 0.5), []),
+        ("closed_fill", None, []),
+    ],
+)
+def test_second_mayor_filters_buys_only_after_holding_and_flat(state, start, expected):
+    ctx = _ctx(with_start=False)
+    if start is not None:
+        store = PairPriceStore(ctx.cache)
+        store.initialize(ctx.pair_id, ("yes", "no"))
+        store.capture_start(ctx.pair_id, dict(zip(("yes", "no"), start, strict=True)))
+    position = SimpleNamespace(instrument_id="Y.ORBITEXCH")
+    ctx.cache._positions = [position] if state == "open" else []
+    ctx.cache.positions = lambda *, instrument_id: (
+        [position] if state == "closed_position" and str(instrument_id) == position.instrument_id
+        else ctx.cache.positions_open(instrument_id=instrument_id)
+    )
+    ctx.cache._order_history = [
+        SimpleNamespace(instrument_id="Y.POLYMARKET", filled_qty=5.05 if state == "closed_fill" else 0),
+    ]
+    yes, mixed = _mixed_candidate()
+    no = mixed["legs"][1]
+    sell = {**yes, "side": "SELL"}
+    ctx.scratch["candidates"] = [
+        {"candidate_id": "yes", "legs": [yes]},
+        {"candidate_id": "no", "legs": [no]},
+        {"candidate_id": "sell", "legs": [sell]},
+    ]
+
+    _run(VenueReplaceAction(second_mayor=True).execute(ctx))
+
+    assert [c["candidate_id"] for c in ctx.scratch["candidates"]] == [*expected, "sell"]
+
+
+def test_second_mayor_filters_final_direction_and_prunes_selected_candidate():
+    ctx = _ctx()  # NO 的 start_price 更高
+    yes, _ = _mixed_candidate()
+    no = {**yes, "instrument_id": "N.POLYMARKET", "claim": "no", "role": "no"}
+    ctx.cache.positions = lambda **_: []
+    ctx.cache._order_history = [
+        SimpleNamespace(instrument_id="N.POLYMARKET", filled_qty=5.05),
+    ]
+    ctx.scratch.update(legs=[no], selected_candidate={"legs": [no]})
+
+    _run(VenueReplaceAction(convert=True, second_mayor=True).execute(ctx))
+
+    assert ctx.scratch["selected_candidate"] == {}
+    assert ctx.scratch["legs"] == []
+
+
+def test_second_mayor_requires_boolean():
+    with pytest.raises(ValueError, match="second_mayor must be a boolean"):
+        VenueReplaceAction(second_mayor="true")
+
+
+@pytest.mark.parametrize(
+    ("yes_ask", "no_ask", "start", "source", "expected"),
+    [
+        (0.75, 0.25, (0.4, 0.6), "yes", "yes"),
+        (0.75, 0.25, (0.4, 0.6), "no", "yes"),
+        (0.25, 0.75, (0.6, 0.4), "yes", "no"),
+        (0.50, 0.50, (0.4, 0.6), "no", "yes"),
+        (0.75, 0.25, (0.5, 0.5), "yes", "yes"),
+        (0.40, 0.55, None, "no", "no"),
+        (0.75, None, (0.6, 0.4), "yes", "yes"),
+    ],
+)
+def test_first_mayor_reverse_compares_start_prices_and_trades_at_live_ask(
+    yes_ask, no_ask, start, source, expected,
+):
+    if start is None:
+        ctx = _ctx(with_start=False)
+    else:
+        ctx = _dynamic_ctx(
+            yes_ask=yes_ask, no_ask=no_ask, yes_bid=None, no_bid=None,
+            start_yes=start[0], start_no=start[1],
+        )
+    ctx.cache.positions = lambda **_: []
+    yes, _ = _mixed_candidate()
+    if source == "no":
+        yes = {**yes, "instrument_id": "N.POLYMARKET", "claim": "no", "role": "no"}
+    selected = {"legs": [yes]}
+    ctx.scratch.update(legs=selected["legs"], selected_candidate=selected)
+
+    _run(VenueReplaceAction(pm_price=False, first_mayor_reverse=True).execute(ctx))
+
+    leg, = ctx.scratch["legs"]
+    assert ctx.scratch["selected_candidate"]["legs"] == [leg]
+    assert leg["claim"] == expected
+    if expected != source:
+        price = yes_ask if expected == "yes" else no_ask
+        assert (leg["price"], leg["qty"], leg["cost"]) == (price, 80.0, 80.0 * price)
+
+
+@pytest.mark.parametrize(
+    ("has_position_record", "filled_qty", "expected"),
+    [(True, 0.0, "no"), (False, 5.0, "no"), (False, 0.0, "yes")],
+)
+def test_first_mayor_reverse_uses_closed_positions_and_order_fills(
+    has_position_record, filled_qty, expected,
+):
+    ctx = _ctx()
+    ctx.cache.positions = lambda *, instrument_id: (
+        [SimpleNamespace(quantity=0)] if has_position_record and str(instrument_id) == "Y.ORBITEXCH"
+        else []
+    )
+    ctx.cache._order_history = [
+        SimpleNamespace(instrument_id="Y.POLYMARKET", status="CANCELED", filled_qty=filled_qty),
+    ]
+    _, candidate = _mixed_candidate()
+    candidate["legs"] = candidate["legs"][1:]
+    ctx.scratch["candidates"] = [candidate]
+
+    _run(VenueReplaceAction(first_mayor_reverse=True).execute(ctx))
+
+    leg, = ctx.scratch["candidates"][0]["legs"]
+    assert leg["claim"] == expected
+    assert leg["venue"] == "POLYMARKET"
+
+
+def test_first_mayor_reverse_runs_after_random_convert_and_respects_set_exempt():
+    ctx = _with_period(_ctx(), "S2")
+    yes, _ = _mixed_candidate()
+    ctx.cache.positions = lambda **_: []
+    ctx.scratch["legs"] = [yes]
+
+    _run(VenueReplaceAction(first_mayor_reverse=True, random_convert=1).execute(ctx))
+    assert ctx.scratch["legs"][0]["claim"] == "yes"
+
+    _, candidate = _mixed_candidate()
+    ctx.scratch["legs"] = candidate["legs"][1:]
+    _run(VenueReplaceAction(first_mayor_reverse=True, set_exempt=2).execute(ctx))
+    assert ctx.scratch["legs"][0]["claim"] == "no"
+
+
 def test_random_convert_zero_keeps_existing_behavior(monkeypatch):
     ctx = _ctx()
     pm_yes, _ = _mixed_candidate()
