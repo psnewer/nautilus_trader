@@ -70,6 +70,14 @@ def score_key(score: str) -> tuple[tuple[int, int, int | None, int | None], ...]
     return tuple(result) or None
 
 
+def is_nonzero_current_set_draw(score: str) -> bool:
+    parsed = score_key(score)
+    if parsed is None:
+        return False
+    left, right, _, _ = parsed[-1]
+    return left == right and left > 0
+
+
 def tie_break_in_progress(value, set_games: int) -> bool:
     left, right, _, _ = value[-1]
     return left == right == tennis_tiebreak_at(set_games)

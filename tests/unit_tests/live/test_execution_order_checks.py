@@ -1485,11 +1485,7 @@ async def test_order_transitions_from_inflight_to_open(
         account_id=account_id,
         ts_event=clock.timestamp_ns() - 1_000_000_000,
     )
-    order.apply(submitted_event)
-    exec_engine.process(submitted_event)
-
-    # Update cache to ensure inflight index is updated
-    cache.update_order(order)
+    exec_engine._handle_event_with_tracking(submitted_event)
 
     # First check - while inflight
     await exec_engine._check_inflight_orders()
@@ -1497,8 +1493,8 @@ async def test_order_transitions_from_inflight_to_open(
 
     # Now order gets accepted
     accepted = TestEventStubs.order_accepted(order, account_id=account_id)
-    order.apply(accepted)
-    exec_engine.process(accepted)
+    exec_engine._handle_event_with_tracking(accepted)
+    assert order.client_order_id not in exec_engine._inflight_check_attempts
 
     # Setup venue report for open check
     current_ns = exec_engine._clock.timestamp_ns()

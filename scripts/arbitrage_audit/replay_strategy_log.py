@@ -58,6 +58,7 @@ from src.arbitrage.strategy.checks.quote_legs import best_probabilities_by_outco
 from src.arbitrage.strategy.condition import EvalContext
 from src.arbitrage.strategy.condition import evaluate_tree_to_plan
 from src.arbitrage.strategy.consecutive_triggers import ConsecutiveTriggerStore
+from src.arbitrage.strategy.consecutive_triggers import is_nonzero_current_set_draw
 from src.arbitrage.strategy.consecutive_triggers import same_set
 from src.arbitrage.strategy.consecutive_triggers import score_key
 from src.arbitrage.strategy.in_game_positions import InGamePositionRuntimeStore
@@ -1226,6 +1227,7 @@ async def _replay_pair_frames(  # noqa: C901
     denials = []
     previous_books = None
     current_books = None
+    has_logged_draw_prices = any(update for _, update, _, _ in pair_start_prices)
 
     async def evaluate(timestamp: int, event: str, books, *, market_frame: bool) -> None:
         nonlocal previous_books
@@ -1418,7 +1420,29 @@ async def _replay_pair_frames(  # noqa: C901
         while published_sports:
             # Processor 负责准入、Store/PhaseStore 写入和通道变化判定;真正的策略调度
             # 以日志中随后出现的 Strategy evaluate scheduled 为锚,保持生产异步时序。
-            published_sports.pop(0)
+            published_update, channel = published_sports.pop(0)
+            if (
+                has_logged_draw_prices
+                or current_books is None
+                or channel != SPORTS_CHANNEL_SCORE
+                or not is_nonzero_current_set_draw(published_update.score)
+                or price_store.get(pair).first_price
+            ):
+                continue
+            phase_state = phase_store.get(game_id)
+            history = sports.score_history(game_id)
+            if (
+                phase_state is None
+                or phase_state.phase != "IN_PLAY"
+                or not history
+                or history[-1].ts_event != published_update.ts_event
+                or history[-1].score != published_update.score
+            ):
+                continue
+            # 用比分到达前最近的盘口重建旧日志缺失的平局价格。
+            pm_prices = _pm_ask_prices(current_books)
+            if pm_prices is not None and 0.98 <= sum(pm_prices.values()) <= 1.02:
+                price_store.update_start(pair, pm_prices)
     orders = cache.orders()
     positions = cache.positions_open()
     balance = paper.store.balance_units() / 1_000_000
@@ -1740,7 +1764,9 @@ async def _main(args) -> int:
             "排除 pair": len(all_pairs - set(evaluations)),
             "生成时间": datetime.now(timezone(timedelta(hours=8))).isoformat(),
             "历史 pair_in_flight": "复用" if args.use_historical_pair_in_flight else "忽略",
-            "start_price": "优先复用生产 Start price 状态日志;缺失时按行情与 phase 重建",
+            "start_price": (
+                "优先采用实盘价格记录。中途接入且无平局价格记录时用非零平局前最近的合格盘口重建。"
+            ),
         }
         _write_xlsx(args.xlsx, rows, metadata)
         print(f"Excel: {args.xlsx}")

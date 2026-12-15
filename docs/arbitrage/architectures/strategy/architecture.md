@@ -661,9 +661,9 @@ phase 切换时缺完整 PM 盘口或区间不通过则保持空值；有效 pha
 `SportsGameStateStore.score_history` 最后一条的 `score/ts_event` 判断本消息确实新追加了不同比分；
 仅当真实比分变化后的完整比分**当前盘局分相等且不为 `0-0`**（如 `1-1`、`2-2`，包括 `6-6`），
 才用该事件处理时 Cache 中同样完整且概率和位于
-`[0.98,1.02]` 的 PM best ask 向量整组覆盖 `start_price`；领先比分及 `0-0` 不覆盖，普通 OBD
+`[0.98,1.02]` 的 PM best ask 向量整组写入 `start_price`；领先比分及 `0-0` 不覆盖，普通 OBD
 和仅 phase 变化但比分未变的消息也不覆盖。OBD 只负责首次空值重试，不能持续覆盖。
-覆盖仍要求已有 `first_price` 且 phase 为 IN_PLAY。
+非零平局写入要求 phase 为 IN_PLAY；有无赛前 `first_price` 均可建立或更新该基准。
 `start_price` 不提供默认兜底；DashGate 等消费者在其为空时按缺数据处理，不得把占位价格用于策略判断。
 完整性校验使用独立的 `outcomes` 清单，不再借用 `start_price` 的键集合。首次写入打印
 `Start price captured: ...`；非零平局发生实际变更时打印 `Start price updated at draw: ...`；

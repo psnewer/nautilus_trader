@@ -1572,7 +1572,8 @@ def test_start_price_accepts_clean_sum_boundaries(yes_ask, no_ask):
     }
 
 
-def test_nonzero_current_set_draw_updates_start_price_only_on_score_event():
+@pytest.mark.parametrize("has_first_price", [True, False])
+def test_nonzero_current_set_draw_updates_start_price_only_on_score_event(has_first_price):
     from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_SCORE
     from nautilus_trader.adapters.polymarket.sports import sports_data_type
     from tests.arbitrage.matching.test_actor import _add_order_book
@@ -1580,20 +1581,19 @@ def test_nonzero_current_set_draw_updates_start_price_only_on_score_event():
     actor, router, pair_reg, _, loop, _ = _harness()
     router.start()
     yes, no = _wire_pair_price_books(router, pair_reg, yes_ask=0.44, no_ask=0.56)
-    _store_sports_update(actor, _sports_update(888, live=False, ended=False))
-    router.on_order_book_deltas(_obd(str(yes.id)))
-    _run(_drain(loop))
+    if has_first_price:
+        _store_sports_update(actor, _sports_update(888, live=False, ended=False))
+        router.on_order_book_deltas(_obd(str(yes.id)))
+        _run(_drain(loop))
 
     _add_order_book(actor.cache, yes.id, 0.48)
     _add_order_book(actor.cache, no.id, 0.50)
+    initial_start = {"yes": 0.48, "no": 0.50} if has_first_price else {}
     live = _sports_update(888, live=True, ended=False, score="0-0")
     _store_sports_update(actor, live)
     _publish_sports_score(actor, live)
     _run(_drain(loop))
-    assert router._get_pair_price_store().get("match_X").start_price == {
-        "yes": 0.48,
-        "no": 0.50,
-    }
+    assert router._get_pair_price_store().get("match_X").start_price == initial_start
 
     _add_order_book(actor.cache, yes.id, 0.55)
     _add_order_book(actor.cache, no.id, 0.45)
@@ -1601,26 +1601,17 @@ def test_nonzero_current_set_draw_updates_start_price_only_on_score_event():
     _store_sports_update(actor, zero_draw)
     _publish_sports_score(actor, zero_draw)
     _run(_drain(loop))
-    assert router._get_pair_price_store().get("match_X").start_price == {
-        "yes": 0.48,
-        "no": 0.50,
-    }
+    assert router._get_pair_price_store().get("match_X").start_price == initial_start
 
     router.on_order_book_deltas(_obd(str(yes.id)))
     _run(_drain(loop))
-    assert router._get_pair_price_store().get("match_X").start_price == {
-        "yes": 0.48,
-        "no": 0.50,
-    }
+    assert router._get_pair_price_store().get("match_X").start_price == initial_start
 
     leading = _sports_update(888, ts=3, live=True, ended=False, score="1-0")
     _store_sports_update(actor, leading)
     _publish_sports_score(actor, leading)
     _run(_drain(loop))
-    assert router._get_pair_price_store().get("match_X").start_price == {
-        "yes": 0.48,
-        "no": 0.50,
-    }
+    assert router._get_pair_price_store().get("match_X").start_price == initial_start
 
     draw = _sports_update(888, ts=4, live=True, ended=False, score="1-1")
     _store_sports_update(actor, draw)

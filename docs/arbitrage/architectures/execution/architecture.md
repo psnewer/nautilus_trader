@@ -601,6 +601,7 @@ OE/SE 的 reload-then-report 从发起 reload 起计时，页面导航与等待�
   `ACCEPTED/PARTIALLY_FILLED`，而不是沿用 NT 默认的本地 `OrderCanceled`。这样未知撤单不会
   从 open-order 集合消失，strategy 后续仍可再次触发 cancel-only。
 - **在途检查与周期查单各自计数**。在途 `QueryOrder` 及撤单超时只读写在途计数。周期查单只在成功返回但缺少该单的批次累计缺失次数；达到阈值时，若原单仍在撤单中且单查没有有效报告，本轮推迟终态处理并保留已累计次数。交易所报告确认该单或本地订单进入终态后清理缺失计数。
+- 单笔或批量状态回报确认订单存在时，保留在途查询次数和时间戳，直至订单退出在途状态。已查询一次且订单仍为 `PENDING_CANCEL` 时，等待阈值后走既有撤单超时流程。
 - **PM 已卡在飞时序**:`ArbPolymarketExecutionClient._query_order` 按 POST 前缓存的 order hash
   执行一次且仅一次 `get_order`(该路径不使用 PM RetryManager)。失败/空响应/查不到/解析失败
   不发 report；成功则用 `_send_order_status_report(report)` 进入 NT 通用

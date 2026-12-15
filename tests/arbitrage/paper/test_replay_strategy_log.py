@@ -11,6 +11,7 @@ from scripts.arbitrage_audit.replay_strategy_log import _paper_payload
 from scripts.arbitrage_audit.replay_strategy_log import _PaperReplay
 from scripts.arbitrage_audit.replay_strategy_log import _Portfolio
 from scripts.arbitrage_audit.replay_strategy_log import _parse_start_price_change
+from scripts.arbitrage_audit.replay_strategy_log import _replay_pair
 from scripts.arbitrage_audit.replay_strategy_log import _trigger_ratio_at_order
 from src.arbitrage.strategy.consecutive_triggers import ConsecutiveTriggerStore
 from src.arbitrage.strategy.consecutive_triggers import TriggerObservation
@@ -80,6 +81,39 @@ def test_parse_production_start_price_change_rejects_incomplete_prices() -> None
         "Start price captured: pair=Tennis|A|B game=123 source=PMSPORTS "
         "prices={'yes': 0.49}",
     ) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ask_no", "recorded_draw", "expected"),
+    [
+        (0.45, [], {"yes": 0.55, "no": 0.45}),
+        (0.65, [], {}),
+        (0.45, [(45, True, "PMSPORTS", {"yes": 0.49, "no": 0.52})], {"yes": 0.49, "no": 0.52}),
+    ],
+)
+async def test_replay_draw_can_set_start_price_without_pre_match_prices(
+    ask_no, recorded_draw, expected,
+) -> None:
+    books = repr([
+        {"venue": "POLYMARKET", "outcome": "yes", "best_bid": 0.54, "best_ask": 0.55},
+        {"venue": "POLYMARKET", "outcome": "no", "best_bid": ask_no - 0.01, "best_ask": ask_no},
+    ])
+    _, _, _, _, prices = await _replay_pair(
+        "Tennis|A|B",
+        123,
+        {25: ("MarketOrderBookDeltas", books)},
+        [(20, "1-0", "S1", "InProgress"), (40, "1-1", "S1", "InProgress")],
+        [(10, "IN_PLAY", "FLASHSCORE")],
+        [],
+        recorded_draw,
+        set(),
+        {},
+        {"strategy": {}, "arbitrage": {"share": 5.05, "max_leg_share": 10, "fx": 1}},
+        "atp",
+    )
+    assert prices.first_price == {}
+    assert prices.start_price == expected
 
 
 def test_replay_pm_instrument_uses_production_minimums() -> None:

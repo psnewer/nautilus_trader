@@ -1619,7 +1619,7 @@ class LiveExecutionEngine(ExecutionEngine):
         for report in all_order_reports:
             is_in_open_ids = report.client_order_id in open_order_ids
 
-            # Clear any retry counts for successfully queried orders
+            # 场馆已返回该订单，清理周期对账的缺失次数。
             if report.client_order_id:
                 self._clear_recon_tracking(report.client_order_id)
             elif report.venue_order_id:
@@ -3009,7 +3009,7 @@ class LiveExecutionEngine(ExecutionEngine):
 
         client_order_id = self._resolve_client_order_id(report)
 
-        # Reset retry count
+        # 回报确认订单存在。是否退出在途由应用订单事件后的状态决定。
         self._clear_recon_tracking(client_order_id)
 
         self._log.debug(f"Reconciling order for {client_order_id!r}", LogColor.MAGENTA)
@@ -3606,7 +3606,7 @@ class LiveExecutionEngine(ExecutionEngine):
         self._handle_event_with_tracking(rejected)
 
     def _generate_order_accepted(self, order: Order, report: OrderStatusReport) -> None:
-        # Clear any retry counts when order transitions to ACCEPTED
+        # 清理周期对账的缺失次数，在途追踪由订单事件处理。
         self._clear_recon_tracking(order.client_order_id)
 
         # Also try to clear by venue order ID mapping
@@ -3692,7 +3692,6 @@ class LiveExecutionEngine(ExecutionEngine):
 
     def _clear_recon_tracking(self, client_order_id: ClientOrderId) -> None:
         self._recon_check_retries.pop(client_order_id, None)
-        self._clear_inflight_tracking(client_order_id)
 
     def _clear_inflight_tracking(self, client_order_id: ClientOrderId) -> None:
         self._inflight_check_attempts.pop(client_order_id, None)
@@ -3719,13 +3718,14 @@ class LiveExecutionEngine(ExecutionEngine):
             return
 
         order = self._cache.order(event.client_order_id)
+        if order and not order.is_inflight:
+            self._clear_inflight_tracking(order.client_order_id)
+
         if order and order.is_closed:
             self._clear_recon_tracking(order.client_order_id)
             self._order_local_activity_ns.pop(order.client_order_id, None)
             self._inferred_fill_ts.pop(order.client_order_id, None)
             self._fill_application_audit.pop(order.client_order_id, None)
-        elif order and not order.is_inflight:
-            self._clear_inflight_tracking(order.client_order_id)
 
     def _record_local_activity(self, event: OrderEvent | None) -> None:
         if event is None:

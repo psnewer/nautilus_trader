@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from nautilus_trader.common.component import LiveClock
 from nautilus_trader.common.component import MessageBus
 from nautilus_trader.config import LiveExecEngineConfig
@@ -227,6 +229,74 @@ def test_pending_cancel_inflight_failure_preserves_missing_order_retries(monkeyp
     assert order.status == OrderStatus.REJECTED
     assert order.last_event.reason == "ORDER_NOT_FOUND_AT_VENUE"
     assert order_id not in ctx.engine._recon_check_retries
+
+
+@pytest.mark.parametrize("batch_report", [False, True])
+def test_pending_cancel_report_does_not_restart_inflight_check(monkeypatch, batch_report):
+    ctx = _Ctx()
+    order = ctx.submit_cmd("pm:home:0").order
+    order.apply(TestEventStubs.order_submitted(order, ctx.client.account_id))
+    order.apply(TestEventStubs.order_accepted(order, ctx.client.account_id))
+    order.apply(
+        TestEventStubs.order_filled(
+            order,
+            ctx.instrument,
+            last_qty=Quantity.from_int(9),
+            last_px=order.price,
+        ),
+    )
+    ctx.cache.add_order(order)
+    order.apply(TestEventStubs.order_pending_cancel(order))
+    ctx.cache.update_order(order)
+    order_id = order.client_order_id
+    ctx.engine.inflight_check_max_retries = 1
+    queries = []
+    monkeypatch.setattr(ctx.engine, "_execute_command", queries.append)
+
+    report = OrderStatusReport(
+        account_id=ctx.client.account_id,
+        instrument_id=order.instrument_id,
+        client_order_id=order_id,
+        venue_order_id=order.venue_order_id,
+        order_side=order.side,
+        order_type=order.order_type,
+        time_in_force=order.time_in_force,
+        order_status=OrderStatus.PARTIALLY_FILLED,
+        price=order.price,
+        quantity=order.quantity,
+        filled_qty=order.filled_qty,
+        report_id=UUID4(),
+        ts_accepted=0,
+        ts_last=0,
+        ts_init=0,
+    )
+
+    ctx.loop.run_until_complete(ctx.engine._check_inflight_orders())
+    assert len(queries) == 1
+    assert isinstance(queries[0], QueryOrder)
+    query_ts = ctx.engine._ts_last_query[order_id]
+    ctx.engine._recon_check_retries[order_id] = 2
+
+    if batch_report:
+        ctx.engine._reconcile_order_reports([report], {order_id})
+    else:
+        assert ctx.engine.reconcile_execution_report(report)
+
+    assert order.status == OrderStatus.PENDING_CANCEL
+    assert order_id not in ctx.engine._recon_check_retries
+    assert ctx.engine._inflight_check_attempts[order_id] == 1
+    assert ctx.engine._ts_last_query[order_id] == query_ts
+
+    ctx.engine._ts_last_query[order_id] -= ctx.engine._inflight_check_threshold_ns
+    ctx.loop.run_until_complete(ctx.engine._check_inflight_orders())
+
+    assert len(queries) == 1
+    assert order.status == OrderStatus.PARTIALLY_FILLED
+    assert order.filled_qty == report.filled_qty
+    assert isinstance(order.last_event, OrderCancelRejected)
+    assert order.last_event.reason == "UNKNOWN"
+    assert order_id not in ctx.engine._inflight_check_attempts
+    assert order_id not in ctx.engine._ts_last_query
 
 
 def test_cancel_barrier_waits_until_all_commands_before_release():

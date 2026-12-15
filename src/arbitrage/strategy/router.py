@@ -41,7 +41,7 @@ from src.arbitrage.matching.events import MatchedPair
 from src.arbitrage.matching.events import PairEvicted
 from src.arbitrage.strategy.checks.quote_legs import best_ask
 from src.arbitrage.strategy.checks.quote_legs import best_probabilities_by_outcome
-from src.arbitrage.strategy.consecutive_triggers import score_key
+from src.arbitrage.strategy.consecutive_triggers import is_nonzero_current_set_draw
 from src.arbitrage.strategy.registry import Strategy
 from src.arbitrage.strategy.registry import StrategyRegistry
 
@@ -600,13 +600,7 @@ class StrategyRouter(Actor):
         phase_state = phase_store.get(update.game_id) if phase_store is not None else None
         if phase_state is None or phase_state.phase != PHASE_IN_PLAY:
             return
-        parsed_score = score_key(update.score)
-        current_set_draw = (
-            self._is_score_change(update)
-            and parsed_score is not None
-            and parsed_score[-1][0] == parsed_score[-1][1]
-            and parsed_score[-1][0] > 0
-        )
+        current_set_draw = is_nonzero_current_set_draw(update.score) and self._is_score_change(update)
         for pair_id in sorted(self._price_pairs_by_game.get(int(update.game_id), set())):
             self._capture_start_price_for_pair(pair_id, update=current_set_draw)
 
@@ -626,8 +620,8 @@ class StrategyRouter(Actor):
             return
         store = self._get_pair_price_store()
         state = store.get(pair_id) if store is not None else None
-        # 仅已见证赛前盘口的 pair 才采 start_price；OE/SE 确认 IN_PLAY 后也沿用同一护栏。
-        if state is None or not state.first_price:
+        # 普通开赛采集要求赛前见证。非零平局可以独立建立基准。
+        if state is None or (not update and not state.first_price):
             return
         prices = self._pm_ask_prices(pair_id, state.outcomes)
         if prices is None or not 0.98 <= sum(prices.values()) <= 1.02:

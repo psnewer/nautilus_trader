@@ -1151,7 +1151,7 @@ Strategy 的 debug 是**配置 vs 配置**(prod Strategy / dbg Strategy 同 scop
 `test_nonzero_draw_does_not_update_start_price_from_dirty_pm_vector`、
 `test_ended_deletes_pair_prices_after_last_evaluation_finishes`。
 
-**比分预处理时序**：已有 `first_price` 时，把赛中比分写入 Store 并通过实际 score topic 发布非零平局。验收中间优先级的观察回调已读到刷新后的 `start_price`。
+**比分预处理时序**：分别在已采赛前价和中途接入两种情况下，把赛中比分写入 Store 并通过实际 score topic 发布非零平局。验收中间优先级的观察回调能读到更新或首次建立的 `start_price`。
 
 **期望/验收**:
 - MatchedPair 按 outcomes 幂等初始化独立 `outcomes` 清单及 `first_price={}`、`start_price={}`、`up_price={}`、`down_price={}`、`trend_price={}`；旧 schema 的全 `0.6` start 向量读取时迁移为空；
@@ -1161,8 +1161,8 @@ Strategy 的 debug 是**配置 vs 配置**(prod Strategy / dbg Strategy 同 scop
   不依赖 `first_price`/Sports PRE，非 PM 或不干净向量不更新；旧 Cache schema 缺极值字段按空兼容；
 - IN_PLAY phase 仅当该 pair 已在明确 PRE 下采到 `first_price`，且完整 PM ask 向量概率和位于
   闭区间 `[0.98,1.02]` 时首次写 start price；phase 切换瞬间不合格则保持为空，后续正常 OBD
-  继续幂等重试直到首次合格；没有赛前见证则始终为空；消息须在比分历史中形成新记录，且变化后
-  当前盘为非零平局，才用当时同样合格的完整 PM ask 向量覆盖 start price；`0-0`、领先比分、
+  继续幂等重试直到首次合格。消息在比分历史中形成新记录且变化后当前盘为非零平局时，
+  有无赛前见证均用当时合格的完整 PM ask 向量建立或更新 start price；`0-0`、领先比分、
   仅 phase 变化但比分未变的消息、普通 OBD 与脏向量均不覆盖；
   成功首次写入打印 `Start price captured`，非零平局实际改值打印 `Start price updated at draw`；
 - ended 调度后的异步评估运行期间记录仍存在，最后一个评估 task 完成后才删除 pair 记录和
