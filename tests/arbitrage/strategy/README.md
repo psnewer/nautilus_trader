@@ -1168,6 +1168,12 @@ Strategy 的 debug 是**配置 vs 配置**(prod Strategy / dbg Strategy 同 scop
 - ended 调度后的异步评估运行期间记录仍存在，最后一个评估 task 完成后才删除 pair 记录和
   game 索引。
 
+### strategy-4.sports.8 已赢局数门槛 `game_count`
+
+- 前置与输入。从 launcher 注册表加载 `{"type":"game_count","params":{"set":[1,3],"count":3}}`，为两个选手构造 BUY/SELL 候选腿。
+- 步骤与期望。第三盘比分为 `6-4, 4-6, 1-3` 时只保留客方腿，客方恰好达到 3 局。第二盘原样放通。抢七只比较局数，缺有效当前盘时拦截下单腿，撤单候选放通。
+- 验收。`test_action_game_count.py` 覆盖注册、盘号选择、门槛边界、三种候选输入和参数校验。
+
 ## strategy-4.30:one_side_rebate 近价挂单撤单补偿
 
 - `test_check_spread_cancel_recovery.py`:无挂单或概率差未达阈值不命中；逐张 open order 直接读取
