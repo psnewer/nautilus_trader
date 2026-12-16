@@ -37,6 +37,7 @@ from src.arbitrage.strategy.checks.quote_legs import pair_instrument_ids
 from src.arbitrage.strategy.checks.quote_legs import pair_positions
 from src.arbitrage.strategy.condition import Action
 from src.arbitrage.strategy.condition import EvalContext
+from src.arbitrage.strategy.consecutive_triggers import same_set
 from src.arbitrage.strategy.leg_plan import object_value
 from src.arbitrage.strategy.leg_plan import position_tp_reverse_size
 from src.arbitrage.strategy.leg_plan import resolve_side_and_price
@@ -63,6 +64,7 @@ class ShareLimitModification(Action):
         self._current_position_gate = current_position_gate
         self._opposite_position = position_gate["enable"]
         self._opposite_position_different_game = position_gate["different_game"]
+        self._opposite_position_break_tp = position_gate["break_tp"]
         self._opposite_position_tp_reverse = self._opposite_position and position_gate["position_tp_reverse"]
         self._opposite_position_tp = position_gate["position_tp"] or self._opposite_position_tp_reverse
         self._current_order_gate = order_gate["enable"]
@@ -229,7 +231,12 @@ class ShareLimitModification(Action):
             }
             eligible_held_outcomes = current_outcomes
             if current_outcomes and self._opposite_position:
-                if self._opposite_position_tp:
+                if self._opposite_position_break_tp is not None:
+                    eligible_held_outcomes &= _different_game_position_outcomes(
+                        ctx,
+                        break_tp=self._opposite_position_break_tp,
+                    )
+                elif self._opposite_position_tp:
                     eligible_held_outcomes &= _different_game_position_outcomes(ctx, position_tp=True)
                 elif self._opposite_position_different_game:
                     eligible_held_outcomes &= _different_game_position_outcomes(ctx)
@@ -506,22 +513,38 @@ class ShareLimitModification(Action):
         return float(value) if value is not None else None
 
 
-def _different_game_position_outcomes(ctx: EvalContext, *, position_tp: bool = False) -> set[str]:
+def _different_game_position_outcomes(
+    ctx: EvalContext,
+    *,
+    position_tp: bool = False,
+    break_tp: int | None = None,
+) -> set[str]:
     current_score = _current_score_key(ctx)
     if current_score is None:
         return set()
-    if position_tp:
+    require_break = break_tp is not None
+    if require_break and len(current_score) != break_tp:
+        return set()
+    if position_tp or require_break:
         game_id = ctx.pair_registry.game_id_for_pair(ctx.pair_id)
         state = ctx.sports_store.get(game_id)
         first_serve = str(getattr(state, "first_serve", "") or "").lower()
         set_games = ctx.set_games
         current_advantage = _score_advantage(current_score, set_games, first_serve)
-        if current_advantage is None:
+        if current_advantage is None or (require_break and current_advantage[1] is None):
             return set()
     outcomes = set()
     for position in pair_positions(ctx):
         opening_score = _opening_score_key(ctx, position)
         if opening_score is None or opening_score == current_score:
+            continue
+        if require_break and (
+            not same_set(opening_score, current_score)
+            or any(
+                current < opening
+                for current, opening in zip(current_score[-1][:2], opening_score[-1][:2], strict=True)
+            )
+        ):
             continue
         size = object_value(position.quantity)
         if size is None:
@@ -537,11 +560,17 @@ def _different_game_position_outcomes(ctx: EvalContext, *, position_tp: bool = F
         )
         if outcome is None:
             continue
-        if position_tp:
+        if position_tp or require_break:
             opening_advantage = _score_advantage(opening_score, set_games, first_serve)
             # 二元网球的 YES 对应主方。经济方向已包含 OE SHORT 的反转。
             direction = 1 if outcome == "yes" else -1
-            if opening_advantage is None or not any(
+            if opening_advantage is None:
+                continue
+            # 同盘的历史盘比分完全一致,累计净破发之差即本盘增量。
+            if require_break:
+                if (current_advantage[1] - opening_advantage[1]) * direction <= 0:
+                    continue
+            elif not any(
                 (current - opening) * direction > 0
                 for current, opening in zip(current_advantage, opening_advantage, strict=True)
                 if current is not None and opening is not None
@@ -572,13 +601,13 @@ def _score_advantage(score, set_games: int, first_serve: str) -> tuple[int, int 
     return net_sets, net_breaks if first_serve in {"home", "away"} else None
 
 
-def _normalize_opposite_position(raw: dict | bool) -> dict[str, bool]:
+def _normalize_opposite_position(raw: dict | bool) -> dict[str, bool | int | None]:
     if isinstance(raw, bool):
         raw = {"enable": raw}
     if not isinstance(raw, dict):
         raise ValueError("share_limit: opposite_position must be a boolean or an object")
     params = {"enable": False, "different_game": False, "position_tp": False, "position_tp_reverse": False}
-    unknown = set(raw) - params.keys()
+    unknown = set(raw) - params.keys() - {"break_tp"}
     if unknown:
         raise ValueError(f"share_limit: opposite_position has unknown fields: {sorted(unknown)}")
     for name in params:
@@ -586,7 +615,10 @@ def _normalize_opposite_position(raw: dict | bool) -> dict[str, bool]:
         if not isinstance(value, bool):
             raise ValueError(f"share_limit: opposite_position.{name} must be a boolean")
         params[name] = value
-    return params
+    break_tp = raw.get("break_tp")
+    if "break_tp" in raw and (type(break_tp) is not int or break_tp < 1):
+        raise ValueError("share_limit: opposite_position.break_tp must be a positive integer")
+    return {**params, "break_tp": break_tp}
 
 
 def _normalize_current_order_gate(raw: dict | None) -> dict[str, bool]:

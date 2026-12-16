@@ -388,6 +388,9 @@ def test_opposite_position_requires_boolean_param():
         ({"enable": True, "different_game": 1}, "opposite_position.different_game"),
         ({"enable": True, "position_tp": 1}, "opposite_position.position_tp"),
         ({"enable": True, "position_tp_reverse": 1}, "opposite_position.position_tp_reverse"),
+        ({"enable": True, "break_tp": True}, "opposite_position.break_tp"),
+        ({"enable": True, "break_tp": 0}, "opposite_position.break_tp"),
+        ({"enable": True, "break_tp": 1.0}, "opposite_position.break_tp"),
         ({"unknown": True}, "unknown fields"),
     ],
 )
@@ -509,8 +512,9 @@ class _ExposurePortfolio(_Portfolio):
         return {role: OutcomeExposure(value, 0.0) for role, value in self._profits.items()}
 
 
-def _position_tp_reverse_context(portfolio, held="yes", current_score=None, **kwargs):
-    opening_score, improved_score = ("2-0", "4-0") if held == "yes" else ("4-2", "4-3")
+def _position_tp_reverse_context(portfolio, held="yes", current_score=None, *, opening_score=None, first_serve="home", **kwargs):
+    default_opening, improved_score = ("2-0", "4-0") if held == "yes" else ("4-2", "4-3")
+    opening_score = default_opening if opening_score is None else opening_score
     instrument_id = f"{held.upper()}.ORBITEXCH"
     order = SimpleNamespace(client_order_id="opening", tags=[f"arb:order_score={opening_score}"])
     position = SimpleNamespace(
@@ -520,12 +524,46 @@ def _position_tp_reverse_context(portfolio, held="yes", current_score=None, **kw
     ctx = live_context(
         infos=infos, positions=[position], orders=[order], portfolio=portfolio,
         sports_store=SimpleNamespace(get=lambda _: SimpleNamespace(
-            score=improved_score if current_score is None else current_score, first_serve="home",
+            score=improved_score if current_score is None else current_score, first_serve=first_serve,
         )),
         **kwargs,
     )
     ctx.pair_registry.register(ctx.pair_id, list(infos), game_id=42)
     return ctx
+
+
+@pytest.mark.parametrize(
+    ("opening", "current", "held", "first_serve", "set_games", "position_tp", "passes"),
+    [
+        ("6-3, 2-2", "6-3, 3-2", "yes", "home", 6, False, True),
+        ("6-4, 2-2", "6-4, 3-2", "yes", "home", 6, False, False),
+        ("6-4, 3-2", "6-4, 4-2", "yes", "home", 6, True, True),
+        ("6-4, 4-2", "6-4, 4-3", "yes", "home", 6, False, False),
+        ("6-4, 4-2", "6-4, 4-3", "no", "home", 6, False, True),
+        ("5-4", "6-4, 2-0", "yes", "home", 6, True, False),
+        ("6-4, 6-6(2-1)", "6-4, 6-6(4-1)", "yes", "home", 6, False, False),
+        ("6-4, 6-6(6-4)", "6-4, 7-6(7-4)", "yes", "home", 6, True, False),
+        ("4-2, 2-1", "4-2, 3-1", "yes", "home", 4, False, True),
+        ("6-4, 3-2", "6-4, 4-2", "yes", "", 6, False, False),
+        ("", "6-4, 4-2", "yes", "home", 6, False, False),
+        ("3-2", "4-2", "yes", "home", 6, False, False),
+        ("3-2", "4-2", "yes", "home", 6, True, False),
+        ("6-4, 4-6, 3-2", "6-4, 4-6, 4-2", "yes", "home", 6, False, False),
+    ],
+)
+def test_opposite_position_break_tp(opening, current, held, first_serve, set_games, position_tp, passes):
+    ctx = _position_tp_reverse_context(
+        _Portfolio(oe={held: 5.0}), held, current, opening_score=opening, first_serve=first_serve,
+    )
+    ctx.__dict__["set_games"] = set_games
+    ctx.scratch["legs"] = [{"role": "yes"}, {"role": "no"}]
+
+    _run(ShareLimitModification(opposite_position={
+        "enable": True, "break_tp": 2, "position_tp": position_tp,
+    }).execute(ctx))
+
+    opposite = "no" if held == "yes" else "yes"
+    assert [leg["role"] for leg in ctx.scratch["legs"]] == ([opposite] if passes else [])
 
 
 def test_position_tp_reverse_skips_profit_check_after_break_advantage_is_lost(monkeypatch):
