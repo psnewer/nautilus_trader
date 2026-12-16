@@ -178,7 +178,10 @@ class StrategyRegistry:
 
 #### 3.3.1 动态策略绑定（2026-12-12，已实现）
 
-`StrategyRegistry` 按规范化的 `scope` 持有每条绑定。本设计延伸现有优先级 `pair > competition > sport`。每轮评估在调度时读取该场适用的绑定和策略实例。
+`StrategyRegistry` 按规范化的 `scope` 持有每条绑定。优先级为 `pair > competition_PM > competition > sport`。
+2026-12-16 已实现 `competition_PM:<原始类别>`：精确匹配 PM 腿的 `info["competition_raw"]`，例如 `atp`、`wta`；
+不读 OE 赛事名，不改 `MatchedPair.competition`。路由缓存已知类别，随交易配对清理释放；缺失或冲突时跳过该层。
+行情评估、成交树、选策快照恢复及已配对比赛的终场结果使用同一 PM 类别；同场同一动态绑定只更新一次。
 
 配置形状如下。函数名和参数用于展示扩展接口，首个实际决策函数的业务规则待确定。
 
@@ -464,8 +467,7 @@ build_strategy_registry(cfg.strategy)    # bindings → StrategyRegistry
 - `compensation_tree` 缺 / None → 永 False no-op `Condition(self_hits=OrExpr())`(空 OR,从不 fire)
 - `order_filled_tree` 缺 / None → 禁用订单成交终态触发；存在时按普通 `Condition` 递归解析
 
-**scope 字符串格式**:`pair:<id>`(或别名 `pair_id:<id>`)/ `competition:<name>` / `sport:<name>`。
-loader 解析前缀 → 调对应 `register_pair/_competition/_sport`。
+**scope 字符串格式与优先级**：见 §3.3.1；`pair_id:<id>` 是 `pair:<id>` 的别名。
 
 **配置驱动 vs 代码硬编码**(#41 Q25 决策):配置驱动允许用户在 JSON 里递归组合
 Condition 树,Q21 框架的"参数 first-class"特性配合 registry 实现了真正的运行时 wiring。

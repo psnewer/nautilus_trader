@@ -272,6 +272,26 @@ def to_arb_risk_params(cfg: ArbConfig) -> ArbRiskParams:
     )
 
 
+def to_strategy_risk_overrides(cfg: ArbConfig) -> dict[str, dict]:
+    defaults = to_arb_risk_params(cfg)
+    result = {}
+    for strategy_id, spec in cfg.strategy.strategies.items():
+        if spec.risk is None:
+            continue
+        overrides = {
+            key: getattr(spec.risk, key)
+            for key in ArbRiskParams.__dataclass_fields__
+            if getattr(spec.risk, key) is not None
+        }
+        try:
+            defaults.with_overrides(overrides)
+        except ValueError as exc:
+            raise ConfigError(f"strategy.strategies.{strategy_id}.risk: {exc}") from exc
+        if overrides:
+            result[strategy_id] = overrides
+    return result
+
+
 def to_arbitrage_params(cfg: ArbConfig) -> ArbitrageParams:
     a = cfg.arbitrage
     return ArbitrageParams(

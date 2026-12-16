@@ -896,6 +896,20 @@ def test_add_actors_registers_matching_actor_and_evaluator_strategy(monkeypatch)
     assert node.trader.add_strategy.call_count == 2
 
 
+def test_add_actors_registers_risk_with_native_strategy_id(monkeypatch):
+    _add_actors_setup(monkeypatch)
+    node = MagicMock()
+    section = {**_BOUND_STRATEGIES, "strategies": {
+        **_BOUND_STRATEGIES["strategies"],
+        "a": {"arbitrage_tree": {}, "risk": {"max_probability": 0.8}},
+    }}
+    arb_node.add_actors(node, _cfg(strategy=section), pair_registry=PairRegistry())
+    evaluator = node.trader.add_strategy.call_args_list[0].args[0]
+    node.kernel.risk_engine.register_strategy_risk.assert_called_once_with(
+        evaluator.id, {"max_probability": 0.8},
+    )
+
+
 def test_add_actors_injects_trading_node_loop_into_matching_actor(monkeypatch):
     """LiveClock 回调的 async 工作必须提交到 kernel 权威 event loop。"""
     _add_actors_setup(monkeypatch)

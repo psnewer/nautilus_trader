@@ -414,3 +414,8 @@ Risk 不再按 `way_rebate` 比率门控,也不再执行全局止盈/止损。`A
 - 验收：`tests/arbitrage/paper/test_polymarket_paper.py::
   test_open_orders_reserve_balance_and_position`、
   `test_concurrent_orders_cannot_overreserve_balance`。
+### risk-6.strategy-overrides：按订单所属策略应用风控覆盖
+
+配置策略 A 覆盖概率上限和止盈，策略 B 继承默认；对相同盘口和整场盈亏分别走两条订单路径，
+验证判定按原生 StrategyId 分流。全局热改只更新继承字段，非法合并整体拒绝；
+回放按当前所选策略应用相同覆盖。验收见 risk engine、launcher 和 replay 的策略风控用例。

@@ -52,6 +52,8 @@ class ArbitrageLiveRiskEngine(LiveRiskEngine):
         super().__init__(*args, **kwargs)
         self._arb_submit_enqueued_ns: dict[str, int] = {}
         self._arb_submit_dequeued_ns: dict[str, int] = {}
+        self._strategy_risk_overrides: dict = {}
+        self._strategy_risk_params: dict = {}
 
     @staticmethod
     def _submit_client_order_id(command) -> str | None:
@@ -117,6 +119,15 @@ class ArbitrageLiveRiskEngine(LiveRiskEngine):
             self._arb_control_subscribed = True
 
     # ── 控制台命令 handler(web publish → 本引擎 apply)─────────────────
+    def register_strategy_risk(self, strategy_id, overrides: dict) -> None:
+        """按原生 NT StrategyId 持有策略级风控参数。"""
+        params = self._params.with_overrides(overrides)
+        self._strategy_risk_overrides[strategy_id] = dict(overrides)
+        self._strategy_risk_params[strategy_id] = params
+
+    def _params_for_order(self, order) -> ArbRiskParams:
+        return self._strategy_risk_params.get(getattr(order, "strategy_id", None), self._params)
+
     def _on_set_trading_state_cmd(self, cmd) -> None:
         if not isinstance(cmd, SetTradingStateCommand):
             return
@@ -154,7 +165,16 @@ class ArbitrageLiveRiskEngine(LiveRiskEngine):
                 f"min_probability={next_params.min_probability}, max_probability={next_params.max_probability}"
             )
             return
+        try:
+            strategy_params = {
+                strategy_id: next_params.with_overrides(overrides)
+                for strategy_id, overrides in self._strategy_risk_overrides.items()
+            }
+        except ValueError as exc:
+            self._log.error(f"invalid global risk hot-update for strategy overrides: {exc}")
+            return
         self._arb_params = next_params
+        self._strategy_risk_params = strategy_params
         self._log.info(f"risk params hot-updated: {overrides}")
 
     def _on_set_arbitrage_params_cmd(self, cmd) -> None:
@@ -273,7 +293,7 @@ class ArbitrageLiveRiskEngine(LiveRiskEngine):
         if not order.has_price:
             return True
 
-        params = self._params
+        params = self._params_for_order(order)
         if params.prob_buy_only:
             side = getattr(order, "side", None)
             side_name = str(getattr(side, "name", side) or "").rsplit(".", 1)[-1].upper()
@@ -364,7 +384,7 @@ class ArbitrageLiveRiskEngine(LiveRiskEngine):
 
         pf = self._portfolio  # 实为 ArbitragePortfolio(import 替换后 kernel 原生构造)
         pair_id = self._pair_id_for_order(order)
-        params = self._params
+        params = self._params_for_order(order)
 
         if pair_id is None:
             return True

@@ -20,6 +20,41 @@ def _stub_strategy(scope_key: str) -> Strategy:
     return Strategy(scope_key=scope_key, arbitrage_tree=leaf, compensation_tree=leaf)
 
 
+def test_pm_competition_binding_priority():
+    registry = StrategyRegistry()
+    for scope, bind in [
+        ("Tennis", registry.register_sport),
+        ("Tennis", registry.register_competition),
+        ("atp", registry.register_competition_pm),
+        ("wta", registry.register_competition_pm),
+        ("specific", registry.register_pair),
+    ]:
+        bind(scope, _stub_strategy(scope))
+    assert registry.get_for("specific", "Tennis", "Tennis", competition_pm="atp").scope_key == "specific"
+    assert registry.get_for("other", "Tennis", "Tennis", competition_pm="atp").scope_key == "atp"
+    assert registry.get_for("other", "Tennis", "Tennis", competition_pm="wta").scope_key == "wta"
+    assert registry.get_for("other", "Tennis", "Tennis").scope_key == "Tennis"
+
+
+def test_pm_competition_decisions_are_independent(monkeypatch):
+    registry = StrategyRegistry()
+    observed = []
+    monkeypatch.setitem(registry_module._DECISIONS, "pm_test", BindingDecision(
+        lambda params, ids: {},
+        lambda result, active, data, params: (observed.append(active) or active, data),
+    ))
+    for category in ("atp", "wta"):
+        strategy = _stub_strategy(f"competition_PM:{category}")
+        strategy.metadata["id"] = category
+        registry.add_definition(strategy)
+        registry.register_competition_pm(category, strategy)
+        registry.configure_decision(f"competition_PM:{category}", category, {"type": "pm_test"})
+    result = MatchOutcome(1, "home", "FLASHSCORE", 1, (("p", "Tennis", "Tennis"),))
+    registry.apply_result(result, pytest.fail, competitions_pm=["atp", "atp"])
+    assert observed == ["atp"]
+    assert registry.decision_scope("p", "Tennis", "Tennis", competition_pm="wta") == "competition_PM:wta"
+
+
 # ── reg.1: 只挂 sport,该 sport 下任意 pair 都返该策略 ───────────
 def test_only_sport_mounted_returns_sport_strategy_for_any_pair():
     r = StrategyRegistry()

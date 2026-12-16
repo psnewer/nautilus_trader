@@ -79,6 +79,7 @@ class EvaluationRequest:
     competition: str | None = None
     game_id: int | None = None
     snapshot: Mapping[str, str] | None = None
+    competition_pm: str | None = None
 
 
 @dataclass(slots=True)
@@ -113,6 +114,7 @@ class StrategyRouter(Actor):
         self._evaluators: dict[str, StrategyEvaluator] = {}
         self._configured_id_by_native: dict[StrategyId, str] = {}
         self._game_selections: dict[int, _GameSelection] = {}
+        self._competition_pm_by_pair: dict[str, str] = {}
         self._market_obd_subscribed: dict[tuple[str, str], MarketBookSubscription] = {}
         self._sports_store = None                 # #250:SportsGameStateStore(lazy,注册后经 self.cache 建)
         self._phase_store = None
@@ -134,7 +136,31 @@ class StrategyRouter(Actor):
 
     def _on_match_outcome(self, outcome: MatchOutcome) -> None:
         if self.is_running:
-            self._strategy_registry.apply_result(outcome, self._log.error)
+            self._strategy_registry.apply_result(
+                outcome, self._log.error,
+                competitions_pm={self._pm_competition(pair) for pair, _, _ in outcome.scopes if pair},
+            )
+
+    def _pm_competition(self, pair_id: str) -> str | None:
+        """读取 PM 原始分类；只在启用对应绑定时访问腿元数据。"""
+        if not self._strategy_registry.has_competition_pm_bindings:
+            return None
+        cached = self._competition_pm_by_pair.get(pair_id)
+        if cached is not None:
+            return cached
+        values = set()
+        for raw_id in self._pair_registry.instrument_ids_for_pair(pair_id):
+            if venue_id_from_instrument_id(raw_id) != POLYMARKET:
+                continue
+            instrument = self.cache.instrument(InstrumentId.from_str(str(raw_id)))
+            value = (getattr(instrument, "info", None) or {}).get("competition_raw")
+            if isinstance(value, str) and value:
+                values.add(value)
+        if len(values) != 1:
+            return None
+        value = values.pop()
+        self._competition_pm_by_pair[pair_id] = value
+        return value
 
     def begin_plan(self, request: EvaluationRequest) -> bool:
         """在计划执行前保留选策快照，覆盖提交到交易所确认之间的窗口。"""
@@ -146,7 +172,8 @@ class StrategyRouter(Actor):
         if state is None:
             state = self._game_selections[request.game_id] = _GameSelection(request.snapshot)
         selected = self._strategy_registry.get_for(
-            request.pair_id, request.competition, request.sport, snapshot=state.snapshot,
+            request.pair_id, request.competition, request.sport,
+            competition_pm=request.competition_pm, snapshot=state.snapshot,
         )
         if selected is None or selected.metadata["id"] != request.strategy.metadata["id"]:
             self._log.info(
@@ -211,11 +238,12 @@ class StrategyRouter(Actor):
                 state.snapshot if state is not None and state.pinned
                 else self._strategy_registry.selection_snapshot()
             )
+        competition_pm = self._pm_competition(pair_id)
         strategy = definition or self._strategy_registry.get_for(
-            pair_id, competition, sport, snapshot=snapshot,
+            pair_id, competition, sport, competition_pm=competition_pm, snapshot=snapshot,
         )
         if strategy is not None:
-            return EvaluationRequest(pair_id, event_name, strategy, sport, competition, game_id, snapshot)
+            return EvaluationRequest(pair_id, event_name, strategy, sport, competition, game_id, snapshot, competition_pm)
         return None
 
     def _dispatch_eval(self, pair_id: str, sport, competition, *, event_name: str) -> None:
@@ -504,7 +532,9 @@ class StrategyRouter(Actor):
 
     def _recover_strategy_selection(self, game_id: int, pair: MatchedPair) -> None:
         """从 NT Cache 已知的原生订单、仓位恢复场次归属。"""
-        scope = self._strategy_registry.decision_scope(pair.pair_id, pair.competition, pair.sport)
+        scope = self._strategy_registry.decision_scope(
+            pair.pair_id, pair.competition, pair.sport, competition_pm=self._pm_competition(pair.pair_id),
+        )
         positions = []
         orders = []
         for raw_id in self._pair_registry.instrument_ids_for_pair(pair.pair_id):
@@ -659,6 +689,7 @@ class StrategyRouter(Actor):
         return {outcome: prices[outcome] for outcome in outcomes}
 
     def _delete_pair_price(self, pair_id: str) -> None:
+        self._competition_pm_by_pair.pop(pair_id, None)
         self._price_cleanup_pending.discard(pair_id)
         store = self._get_pair_price_store()
         if store is not None:

@@ -25,6 +25,7 @@ import sys
 import tempfile
 from collections import defaultdict
 from collections.abc import Mapping
+from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
@@ -593,6 +594,20 @@ def _historical_trend_baseline(
     return baseline
 
 
+def _strategy_risk_config(config: dict, strategy_id: str) -> dict:
+    import msgspec
+
+    from src.arbitrage.config.schema import StrategyRiskConfig
+    from src.arbitrage.risk.config import ArbRiskParams
+
+    defaults = config.get("risk", {})
+    overrides = config.get("strategy", {}).get("strategies", {}).get(strategy_id, {}).get("risk")
+    if overrides is None:
+        return defaults
+    parsed = msgspec.convert(overrides, type=StrategyRiskConfig)
+    return asdict(ArbRiskParams().with_overrides(defaults).with_overrides(msgspec.to_builtins(parsed)))
+
+
 def _probability_risk_allows(legs, risk_config: dict) -> bool:
     minimum = float(risk_config.get("min_probability", 0.0))
     maximum = float(risk_config.get("max_probability", 1.0))
@@ -962,6 +977,9 @@ class _ReplayProfitGate:
     def _pair_id_for_order(self, _order) -> str:
         return self._pair_id
 
+    def _params_for_order(self, _order):
+        return self._params
+
     def _deny_order(self, *, order, reason: str) -> None:
         self.denial_reason = str(reason)
 
@@ -1219,6 +1237,10 @@ async def _replay_pair_frames(  # noqa: C901
     price_store.initialize(pair, ("yes", "no"))
     if strategy_registry is None:
         strategy_registry = build_strategy_registry(SimpleNamespace(**config["strategy"]))
+    risk_by_strategy = {
+        strategy_id: _strategy_risk_config(config, strategy_id)
+        for strategy_id in strategy_registry.definitions()
+    }
     defaults = {
         "share": float(config["arbitrage"]["share"]),
         "max_leg_share": float(config["arbitrage"]["max_leg_share"]),
@@ -1264,7 +1286,8 @@ async def _replay_pair_frames(  # noqa: C901
             game_selection.refresh(pair, snapshot, cache)
         strategy = strategy_registry.get_for(
             sport="Tennis", competition=competition if game_selection is not None else None,
-            pair_id=pair, snapshot=game_selection.snapshot if game_selection is not None else None,
+            pair_id=pair, competition_pm=competition,
+            snapshot=game_selection.snapshot if game_selection is not None else None,
         )
         if strategy is None:
             return
@@ -1316,7 +1339,7 @@ async def _replay_pair_frames(  # noqa: C901
             plan,
             source_tree=source_tree,
             cache=cache,
-            risk_config=config.get("risk", {}),
+            risk_config=risk_by_strategy[strategy_id],
             share=float(config["arbitrage"]["share"]),
             timestamp=timestamp,
             event=event,
@@ -1472,7 +1495,10 @@ async def _replay_dynamic(inputs, registry, outcomes):
     while next_frames:
         timestamp, pair, frames = heappop(next_frames)
         while outcome is not None and outcome.ts_event <= timestamp:
-            registry.apply_result(outcome, log.error)
+            registry.apply_result(
+                outcome, log.error,
+                competitions_pm={inputs[pair][-1] for pair, _, _ in outcome.scopes if pair in inputs},
+            )
             if outcome.game_id in game_selections:
                 game_selections[outcome.game_id].evicted = True
             outcome = next(pending_outcomes, None)

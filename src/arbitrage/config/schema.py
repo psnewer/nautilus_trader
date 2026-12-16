@@ -148,6 +148,16 @@ class VenuesConfig(ConfigStruct):
 # ─── Strategy(JSON 驱动嵌套 Condition 树,Q25)──────────────────────────
 
 
+class StrategyRiskConfig(ConfigStruct):
+    """策略对顶层风控默认值的逐字段覆盖。"""
+
+    match_tp: float | None = None
+    match_sl: float | None = None
+    min_probability: float | None = None
+    max_probability: float | None = None
+    prob_buy_only: bool | None = None
+
+
 class StrategyJsonConfig(ConfigStruct):
     """单条 strategy 的 JSON 配置(Condition 树 + 可选补救/成交终态树)。
 
@@ -158,10 +168,11 @@ class StrategyJsonConfig(ConfigStruct):
     compensation_tree: dict | None = None
     order_filled_tree: dict | None = None
     description: str = ""
+    risk: StrategyRiskConfig | None = None
 
 
 class StrategyBindingConfig(ConfigStruct):
-    """`scope` 格式:`pair:<pair_id>` / `competition:<name>` / `sport:<name>`。"""
+    """`scope` 支持 `pair:` / `competition_PM:` / `competition:` / `sport:`。"""
 
     scope: str
     strategy_id: str

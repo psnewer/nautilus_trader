@@ -248,6 +248,16 @@ Risk **不参与**健康检查 ⊥ 执行全局互斥:它是 submit 管道上的
 
 ## 4. 算法
 
+### 4.0 按策略覆盖风控阈值（2026-12-16，已实现）
+
+`strategy.strategies.<id>.risk` 可逐字段覆盖顶层 `risk` 的 `match_tp`、`match_sl`、
+`min_probability`、`max_probability` 和 `prob_buy_only`。缺省或 `null` 继承顶层默认值。
+launcher 在注册 NT 策略实例时将覆盖值交给 Risk Engine，用原生 `StrategyId` 作为索引。
+概率门和单场盈亏门按 `order.strategy_id` 查已合并配置；无匹配时走全局默认，
+不重新匹配当前 binding。余额、NT 原生检查、recovery 盈亏门豁免和整场盈亏统计范围不变。
+全局热改重新合并继承字段，保留显式策略覆盖；若会使任何有效范围非法则整次拒绝。
+历史回放按本轮实际选中的配置策略使用相同的覆盖和校验规则。
+
 ### 4.1 outcome_exposures 与 outcome_shares
 
 Risk 门控读取 `outcome_exposures(pair_id)` 的绝对金额:

@@ -1,6 +1,7 @@
 """ArbitrageLiveRiskEngine 拦截:cpdef 覆盖派发 + 自 emit deny + 单场 profit gates + 余额。"""
 
 import asyncio
+from types import SimpleNamespace
 
 from nautilus_trader.common.component import LiveClock
 from nautilus_trader.common.component import MessageBus
@@ -13,6 +14,7 @@ from nautilus_trader.model.enums import AccountType
 from nautilus_trader.model.enums import OrderSide
 from nautilus_trader.model.identifiers import AccountId
 from nautilus_trader.model.identifiers import ClientId
+from nautilus_trader.model.identifiers import StrategyId
 from nautilus_trader.model.identifiers import TraderId
 from nautilus_trader.model.identifiers import Venue
 from nautilus_trader.model.objects import Quantity
@@ -362,6 +364,36 @@ def test_probability_bounds_hot_update_rejects_invalid_interval():
     ctx.msgbus.publish(topic=TOPIC_RISK_PARAMS, msg=SetRiskParamsCommand(min_probability=0.98))
     assert ctx.engine._params.min_probability == 0.03
     assert ctx.engine._params.max_probability == 0.97
+
+
+def test_strategy_risk_uses_native_order_owner_for_both_gates():
+    ctx, order, denials = _gate_ctx(ArbRiskParams(), exposures={
+        "yes": OutcomeExposure(net_profit=2, liability=0),
+        "no": OutcomeExposure(net_profit=2, liability=0),
+    })
+    strategy = StrategyId("ATP-001")
+    ctx.engine.register_strategy_risk(strategy, {"max_probability": 0.80, "match_tp": 0.20})
+    order._price = order.price = 0.85
+    instrument = ctx.cache.instrument(order.instrument_id)
+    order.strategy_id = strategy
+    assert not ctx.engine._check_probability_gate(instrument, order)
+    assert ctx.engine._check_profit_gates(order)
+    order.strategy_id = StrategyId("WTA-001")
+    assert ctx.engine._check_probability_gate(instrument, order)
+    assert not ctx.engine._check_profit_gates(order)
+    assert ["probability gate" in denials[0], "match_tp" in denials[1]] == [True, True]
+
+
+def test_risk_hot_update_keeps_strategy_overrides_and_rejects_invalid_merge():
+    ctx = _Ctx()
+    strategy = StrategyId("ATP-001")
+    ctx.engine.register_strategy_risk(strategy, {"max_probability": 0.80})
+    order = SimpleNamespace(strategy_id=strategy)
+    ctx.msgbus.publish(topic=TOPIC_RISK_PARAMS, msg=SetRiskParamsCommand(min_probability=0.10))
+    assert ctx.engine._params_for_order(order).min_probability == 0.10
+    assert ctx.engine._params_for_order(order).max_probability == 0.80
+    ctx.msgbus.publish(topic=TOPIC_RISK_PARAMS, msg=SetRiskParamsCommand(min_probability=0.85))
+    assert ctx.engine._params.min_probability == 0.10
 
 
 def test_probability_buy_only_hot_update_validates_boolean():

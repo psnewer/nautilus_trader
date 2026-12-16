@@ -63,6 +63,7 @@ from src.arbitrage.config.schema import ConfigError
 from src.arbitrage.config import load_arb_config
 from src.arbitrage.config.dispatcher import to_arb_context_init_kwargs
 from src.arbitrage.config.dispatcher import to_arb_risk_params
+from src.arbitrage.config.dispatcher import to_strategy_risk_overrides
 from src.arbitrage.config.dispatcher import to_arbitrage_params
 from src.arbitrage.config.dispatcher import to_debug_config
 from src.arbitrage.config.dispatcher import to_market_matching_actor_config
@@ -387,6 +388,7 @@ def add_actors(
     )
 
     registry = to_strategy_registry(cfg)
+    risk_overrides = to_strategy_risk_overrides(cfg)
     strategy_config = to_strategy_evaluator_config(cfg)
     router = StrategyRouter(
         pair_registry,
@@ -416,6 +418,8 @@ def add_actors(
         )
         node.trader.add_strategy(evaluator)
         router.add_evaluator(strategy_id, evaluator)
+        if strategy_id in risk_overrides:
+            node.kernel.risk_engine.register_strategy_risk(evaluator.id, risk_overrides[strategy_id])
 
     # WebGatewayActor(Step 7):只读监控网关。默认关闭 → enabled=false 时根本不构造/不占端口。
     if cfg.web.enabled:

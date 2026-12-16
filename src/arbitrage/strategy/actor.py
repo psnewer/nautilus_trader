@@ -275,13 +275,11 @@ class StrategyEvaluator(Strategy):
         if triggered is not None and order_key in triggered:
             return False
         sport, competition = self._router._pair_scope(pair_id)
-        strategy = self._definition or self._strategy_registry.get_for(pair_id, competition, sport)
-        if strategy is None or strategy.order_filled_tree is None:
-            return False
-
         request = self._router.make_request(
-            pair_id, sport, competition, type(event).__name__, definition=strategy,
+            pair_id, sport, competition, type(event).__name__, definition=self._definition,
         )
+        if request is None or request.strategy.order_filled_tree is None:
+            return False
         coro = self._evaluate_order_filled_tree(request, order, event)
         try:
             task = self._create_task(coro)

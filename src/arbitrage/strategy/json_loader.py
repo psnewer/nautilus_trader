@@ -252,11 +252,13 @@ def build_strategy_registry(strategy_section) -> StrategyRegistry:
             registry.register_pair(name, strategy)
         elif kind == "competition":
             registry.register_competition(name, strategy)
+        elif kind == "competition_PM":
+            registry.register_competition_pm(name, strategy)
         elif kind == "sport":
             registry.register_sport(name, strategy)
         else:
             raise StrategyConfigError(
-                f"binding scope kind must be pair/competition/sport, got '{kind}'",
+                f"binding scope kind must be pair/competition/sport or competition_PM, got '{kind}'",
             )
         if decision is not None:
             pending_decisions.append((canonical_scope, sid, decision))

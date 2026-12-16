@@ -12,10 +12,24 @@ from scripts.arbitrage_audit.replay_strategy_log import _PaperReplay
 from scripts.arbitrage_audit.replay_strategy_log import _Portfolio
 from scripts.arbitrage_audit.replay_strategy_log import _parse_start_price_change
 from scripts.arbitrage_audit.replay_strategy_log import _replay_pair
+from scripts.arbitrage_audit.replay_strategy_log import _strategy_risk_config
 from scripts.arbitrage_audit.replay_strategy_log import _trigger_ratio_at_order
 from src.arbitrage.strategy.consecutive_triggers import ConsecutiveTriggerStore
 from src.arbitrage.strategy.consecutive_triggers import TriggerObservation
 from src.arbitrage.strategy.consecutive_triggers import score_key
+
+
+def test_replay_resolves_risk_for_selected_strategy():
+    config = {
+        "risk": {"max_probability": 0.9, "prob_buy_only": True, "match_tp": 0.2},
+        "strategy": {"strategies": {
+            "atp": {"risk": {"max_probability": 0.8, "prob_buy_only": False}},
+            "wta": {},
+        }},
+    }
+    assert _strategy_risk_config(config, "wta") == config["risk"]
+    atp = _strategy_risk_config(config, "atp")
+    assert (atp["max_probability"], atp["prob_buy_only"], atp["match_tp"]) == (0.8, False, 0.2)
 
 
 def _observation(ts_ns: int, score: str, outcome: str) -> TriggerObservation:

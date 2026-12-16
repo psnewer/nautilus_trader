@@ -51,7 +51,7 @@ strategy_registry.register_sport("Soccer", dbg if debug_cfg.enabled else prod)
 
 | 编号 | 前置和输入 | 步骤 | 验收 |
 |---|---|---|---|
-| binding-1 | 固定绑定、动态绑定及 pair/competition/sport 三层覆盖 | 加载配置并分别调度行情评估和终场结果 | 固定绑定沿用原策略。动态绑定初始取 `strategy_id`，按 scope 优先级选策 |
+| binding-1 | 固定绑定、动态绑定及 pair/competition_PM/competition/sport 覆盖 | 加载配置并分别调度行情评估和终场结果 | ATP/WTA 归一化为 Tennis 后仍独立绑定；pair 优先，PM 类别缺失回落，赛果更新对应类别 |
 | binding-2 | 同一比赛匹配两条动态绑定，一条 binding 覆盖多个市场 | 发布一个含多个 pair 的已确认结果 | 每条匹配绑定各调用一次并独立更新。下一轮评估读取更新后的活动策略 |
 | binding-3 | 函数抛异常或返回未知策略，另一条匹配绑定能成功 | 发布结果并继续调度评估 | 失败绑定保留原策略和私有数据，记录失败。另一条绑定照常提交新状态 |
 | binding-4 | 同一 scope 有四场，分别有活动挂单、曾持仓且已平仓、只有未成交的终态订单、从无订单及仓位 | 更新活动策略并调度各场下一轮评估，再未成交撤掉第一场的全部挂单 | 起初前两场沿用原策略，后两场读取新策略。第一场撤完且从未持仓后，下一轮也读取新策略 |

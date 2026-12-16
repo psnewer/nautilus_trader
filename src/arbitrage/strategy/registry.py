@@ -1,7 +1,7 @@
 """
 Strategy / StrategyRegistry —— 按 scope 索引 + 挂载存在锁定(Q21-a)。
 
-scope 优先级:**具体比赛(pair_id)> competition > sport**。
+scope 优先级:**具体比赛(pair_id)> competition_PM > competition > sport**。
 查找规则:**挂载存在就锁定本 scope**(即使本轮没命中也不下放到更低优先级 scope)—— 运营在
 该 scope 挂 = 承诺该 scope 全权负责该 pair_id;留 None 即明示"该层无意见"。
 
@@ -58,11 +58,12 @@ class _DecisionState:
 
 
 class StrategyRegistry:
-    """三层 scope 索引:pair_id / competition / sport。**挂载存在锁定不降级**(Q21-a)。"""
+    """按比赛、PM 原始赛事、归一化赛事和运动项目索引绑定。"""
 
     def __init__(self) -> None:
         self._by_pair: dict[str, Strategy] = {}
         self._by_competition: dict[str, Strategy] = {}
+        self._by_competition_pm: dict[str, Strategy] = {}
         self._by_sport: dict[str, Strategy] = {}
         self._catalog: dict[str, Strategy] = {}
         self._decisions: dict[str, _DecisionState] = {}
@@ -74,6 +75,13 @@ class StrategyRegistry:
 
     def register_competition(self, competition: str, strategy: Strategy) -> None:
         self._by_competition[competition] = strategy
+
+    def register_competition_pm(self, competition: str, strategy: Strategy) -> None:
+        self._by_competition_pm[competition] = strategy
+
+    @property
+    def has_competition_pm_bindings(self) -> bool:
+        return bool(self._by_competition_pm)
 
     def register_sport(self, sport: str, strategy: Strategy) -> None:
         self._by_sport[sport] = strategy
@@ -134,8 +142,11 @@ class StrategyRegistry:
     def has_decisions(self) -> bool:
         return bool(self._decisions)
 
-    def apply_result(self, result: MatchOutcome, on_error: Callable[[str], None]) -> None:
+    def apply_result(
+        self, result: MatchOutcome, on_error: Callable[[str], None], *, competitions_pm=(),
+    ) -> None:
         scopes = {scope for pair in result.scopes for scope in self._scope_keys(*pair)}
+        scopes.update(f"competition_PM:{value}" for value in competitions_pm if value)
         selection_changed = False
         for scope in sorted(scopes.intersection(self._decisions)):
             state = self._decisions[scope]
@@ -157,19 +168,20 @@ class StrategyRegistry:
             self._refresh_selection_snapshot()
 
     @staticmethod
-    def _scope_keys(pair_id, competition, sport):
+    def _scope_keys(pair_id, competition, sport, competition_pm=None):
         return (
             f"pair:{pair_id}" if pair_id is not None else None,
+            f"competition_PM:{competition_pm}" if competition_pm is not None else None,
             f"competition:{competition}" if competition is not None else None,
             f"sport:{sport}" if sport is not None else None,
         )
 
-    def decision_scope(self, pair_id, competition, sport) -> str | None:
-        scopes = self._scope_keys(pair_id, competition, sport)
+    def decision_scope(self, pair_id, competition, sport, *, competition_pm=None) -> str | None:
+        scopes = self._scope_keys(pair_id, competition, sport, competition_pm)
         for key, scope, bindings in zip(
-            (pair_id, competition, sport),
+            (pair_id, competition_pm, competition, sport),
             scopes,
-            (self._by_pair, self._by_competition, self._by_sport),
+            (self._by_pair, self._by_competition_pm, self._by_competition, self._by_sport),
             strict=True,
         ):
             if key in bindings:
@@ -183,15 +195,16 @@ class StrategyRegistry:
         competition: str | None,
         sport: str | None,
         *,
+        competition_pm: str | None = None,
         snapshot: Mapping[str, str] | None = None,
     ) -> Strategy | None:
-        """按优先级 pair_id > competition > sport,挂了就锁定本 scope,不降级。
+        """按 scope 优先级选策，挂了就锁定本 scope，不降级。
         都没挂返 None(evaluator 端 no-op)。"""
-        keys = self._scope_keys(pair_id, competition, sport)
+        keys = self._scope_keys(pair_id, competition, sport, competition_pm)
         for key, scope, bindings in zip(
-            (pair_id, competition, sport),
+            (pair_id, competition_pm, competition, sport),
             keys,
-            (self._by_pair, self._by_competition, self._by_sport),
+            (self._by_pair, self._by_competition_pm, self._by_competition, self._by_sport),
             strict=True,
         ):
             if key is None or key not in bindings:

@@ -720,6 +720,28 @@ def test_log_evaluations_enabled_covers_skip_paths():
     assert loop.tasks == []
 
 
+def test_send_eval_selects_pm_binding_from_raw_category():
+    registry = StrategyRegistry()
+    selected = SimpleNamespace(metadata={"id": "atp"})
+    registry.register_competition_pm("atp", selected)
+    instruments = {
+        "Y.POLYMARKET": SimpleNamespace(info={"competition": "Tennis", "competition_raw": "atp"}),
+        "Y.ORBITEXCH": SimpleNamespace(info={"competition_raw": "wta"}),
+    }
+    fake = SimpleNamespace(
+        _strategy_registry=registry, _competition_pm_by_pair={}, _game_selections={},
+        _pair_registry=SimpleNamespace(
+            instrument_ids_for_pair=lambda _: instruments, game_id_for_pair=lambda _: 1,
+        ),
+        cache=SimpleNamespace(instrument=lambda iid: instruments[str(iid)]),
+    )
+    fake._pm_competition = lambda pair: StrategyRouter._pm_competition(fake, pair)
+    request = StrategyRouter.make_request(fake, "match_X", "Tennis", "Tennis", "OrderBookDeltas")
+    assert request.strategy is selected
+    assert request.competition == "Tennis"
+    assert request.competition_pm == "atp"
+
+
 def test_scheduled_log_includes_pair_top_of_book_values():
     books = {
         "Y.POLYMARKET": {"bid": 0.40, "ask": 0.42},
@@ -745,6 +767,7 @@ def test_scheduled_log_includes_pair_top_of_book_values():
         _evaluators={"": SimpleNamespace(is_running=False)},
     )
     fake.make_request = lambda *args: StrategyRouter.make_request(fake, *args)
+    fake._pm_competition = lambda _: None
     fake._game_selections = {}
     fake._pair_registry.game_id_for_pair = lambda _: None
     fake._strategy_registry.has_decisions = False

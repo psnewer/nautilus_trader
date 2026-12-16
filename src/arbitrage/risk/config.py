@@ -7,6 +7,8 @@ NT 的 `Portfolio.__init__` / `LiveRiskEngine.__init__` 实参表固定(无自�
 from __future__ import annotations
 
 from dataclasses import dataclass
+from dataclasses import replace
+from math import isfinite
 
 
 @dataclass(frozen=True)
@@ -21,3 +23,13 @@ class ArbRiskParams:
     min_probability: float = 0.03
     max_probability: float = 0.97
     prob_buy_only: bool = False
+
+    def with_overrides(self, overrides: dict) -> ArbRiskParams:
+        params = replace(self, **{key: value for key, value in overrides.items() if value is not None})
+        if not 0 <= params.min_probability < params.max_probability <= 1:
+            raise ValueError("min_probability and max_probability must satisfy 0 <= min < max <= 1")
+        if not all(isfinite(value) for value in (params.match_tp, params.match_sl)):
+            raise ValueError("match_tp and match_sl must be finite")
+        if not isinstance(params.prob_buy_only, bool):
+            raise ValueError("prob_buy_only must be boolean")
+        return params

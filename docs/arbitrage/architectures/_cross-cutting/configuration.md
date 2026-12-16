@@ -165,7 +165,7 @@ class StrategySectionConfig(Struct, kw_only=True):
 
 
 class StrategyBindingConfig(ConfigStruct):
-    scope:       str          # "pair:<pair_id>" / "competition:<name>" / "sport:<name>"
+    scope:       str          # pair: / competition_PM: / competition: / sport:（见 Strategy §3.3.1）
     strategy_id: str          # 引用 strategies.<id>
 
 
@@ -586,6 +586,8 @@ def strategy_from_json(strategy_id: str, spec: dict, scope: str) -> Strategy:
        spec.order_filled_tree → Condition | None;
        组合成 Strategy(scope_key=scope, ...)。"""
 ```
+
+`StrategyJsonConfig.risk` 可选；配置及继承规则见 [Risk §4.0](../risk/architecture.md#40-按策略覆盖风控阈值2026-12-16已实现)。
 
 `StrategyJsonConfig.order_filled_tree` 缺失或为 `null` 时不启用订单终态触发；存在时与另外两棵树
 使用完全相同的 `Condition / Check / Action` JSON 语法。运行语义与回调边界由
