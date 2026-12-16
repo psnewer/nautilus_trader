@@ -274,8 +274,11 @@ SDK 构单使用的 version 缓存；首单不再现场请求 `/version`。
 
 **输入**:`event_type=auto_redeem`,携带 `condition_id`、`amount` 和 `txn_hash`。
 **期望**:adapter 识别并记录通知,不进入 order/trade 严格 schema 异常日志,不伪造
-`OrderEvent` / `FillReport`;账户和仓位交由周期 reconciliation 更新。
-**验收**:`test_polymarket_client.py::test_polymarket_auto_redeem_user_ws_event_is_logged_without_order_event`。
+`OrderEvent` / `FillReport`。证据齐全的 V2 回执用实际兑付价记 NT 内部结算调整，不查 OPEN/CLOSED；
+数量或归属不符时走查询兜底。有余仓、查询失败或快照过期时不强平。
+**验收**:`test_polymarket_client.py::test_polymarket_auto_redeem_user_ws_event_is_logged_without_order_event` /
+`test_polymarket_client.py::test_auto_redeem_reconciles_only_confirmed_flat_positions`、
+`test_redemption_receipt.py` 和 `test_engine_barrier.py::test_settlement_reconciliation_uses_payout_not_market_price`。
 **验收**:`test_polymarket_external_taker_fill_bootstraps_order_before_fill` 锁定 report 顺序、方向、
 数量与成交价。
 

@@ -961,10 +961,12 @@ def test_polymarket_known_user_ws_status_is_not_reclassified():
 
 
 def test_polymarket_auto_redeem_user_ws_event_is_logged_without_order_event():
+    received = []
     client = SimpleNamespace(
         _config=SimpleNamespace(log_raw_ws_messages=False),
         _decoder_user_msg=msgspec.json.Decoder(USER_WS_MESSAGE),
         _log=_TrackingLog(),
+        _on_auto_redeem=lambda *args: received.append(args),
     )
     client._handle_auto_redeem_user_ws_event = (
         PolymarketExecutionClient._handle_auto_redeem_user_ws_event.__get__(client)
@@ -981,6 +983,89 @@ def test_polymarket_auto_redeem_user_ws_event_is_logged_without_order_event():
 
     assert any("auto redeem received" in args[0] for args in client._log.infos)
     assert client._log.exceptions == []
+    assert received == [("0xcondition", "0xtx")]
+
+
+def test_auto_redeem_coalesces_notifications_for_same_condition():
+    scheduled = []
+    client = SimpleNamespace(
+        _auto_redeem_inflight=set(), create_task=scheduled.append,
+        _reconcile_auto_redeem=lambda condition, _tx_hash: condition,
+    )
+    for condition in ("0xone", "0xone", "0xtwo"):
+        ArbPolymarketExecutionClient._on_auto_redeem(client, condition, "0xtx")
+    assert scheduled == ["0xone", "0xtwo"]
+
+
+@pytest.mark.parametrize("state", ["receipt", "receipt_mismatch", "flat", "still_open", "stale", "failed"])
+def test_auto_redeem_reconciles_only_confirmed_flat_positions(state, monkeypatch):
+    iid = InstrumentId.from_str("0xcondition-1.POLYMARKET")
+    other = InstrumentId.from_str("0xother-2.POLYMARKET")
+    opened = {iid, other}
+    calls = []
+
+    def positions_open(*, instrument_id=None, **_kwargs):
+        return [SimpleNamespace(instrument_id=i, signed_decimal_qty=lambda: Decimal("5.05")) for i in opened
+                if instrument_id is None or i == instrument_id]
+
+    async def fetch(**kwargs):
+        assert state != "receipt", "已验证的回执不能再查 OPEN"
+        assert kwargs == {"filter_amount": None}
+        if state == "failed":
+            raise RuntimeError("Data API unavailable")
+        return [{"condition_id": "0xcondition", "token_id": "1", "current_size": 5}] if state == "still_open" else []
+
+    async def realized(_raw):
+        return {str(iid): 2.5, str(other): 7.0}
+
+    async def balance():
+        calls.append("balance")
+
+    def send(report):
+        assert report.instrument_id == iid
+        assert report.signed_decimal_qty == 0
+        assert getattr(report, "_settlement_price", None) == (Decimal("1") if state == "receipt" else None)
+        opened.remove(iid)
+        calls.append("flat")
+
+    def commit(_realized, instruments):
+        assert instruments == {str(iid)}
+        calls.append("realized")
+
+    client = SimpleNamespace(
+        account_id=AccountId("POLYMARKET-001"), venue=iid.venue, _user_address="wallet",
+        _log=_TrackingLog(), _http_client_async=object(),
+        _clock=LiveClock(), _cache=SimpleNamespace(positions_open=positions_open),
+        _auto_redeem_inflight={"0xcondition"},
+        _capture_reconciliation_state_snapshot=lambda **_: SimpleNamespace(
+            is_current_for_instruments=lambda _client, instruments: instruments == {iid} and state != "stale",
+        ),
+        _fetch_user_positions=fetch, _load_realized_pnl_snapshot=realized,
+        _send_position_status_report=send, _commit_realized_pnl_snapshot=commit,
+        _refresh_account_state_after_position_reconcile=balance,
+    )
+    client._send_redeemed_flat = ArbPolymarketExecutionClient._send_redeemed_flat.__get__(client)
+    client._apply_confirmed_redemption = ArbPolymarketExecutionClient._apply_confirmed_redemption.__get__(client)
+
+    async def payouts(http_client, tx_hash, wallet, tokens):
+        assert http_client is client._http_client_async
+        assert (tx_hash, wallet, tokens) == ("0xtx", "wallet", {1})
+        return {1: (Decimal("5.05" if state == "receipt" else "1"), Decimal("1"))}
+
+    monkeypatch.setattr("nautilus_trader.adapters.polymarket.arb_execution.fetch_confirmed_payouts", payouts)
+    tx_hash = "0xtx" if state.startswith("receipt") else ""
+    work = ArbPolymarketExecutionClient._reconcile_auto_redeem(client, "0xcondition", tx_hash)
+    if state == "failed":
+        with pytest.raises(RuntimeError, match="Data API unavailable"):
+            asyncio.run(work)
+    else:
+        asyncio.run(work)
+
+    expected = {"flat": ["flat", "realized", "balance"], "receipt_mismatch": ["flat", "realized", "balance"],
+                "receipt": ["flat", "balance"]}.get(state, [])
+    assert calls == expected
+    assert opened == ({other} if expected else {iid, other})
+    assert not client._auto_redeem_inflight
 
 
 def test_polymarket_ws_decoder_routes_validation_error_to_unknown_status_handler():

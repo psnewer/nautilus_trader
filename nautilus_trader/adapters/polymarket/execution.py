@@ -2089,7 +2089,7 @@ class PolymarketExecutionClient(LiveExecutionClient):
             )
 
     def _handle_auto_redeem_user_ws_event(self, raw: bytes) -> bool:
-        """识别非订单 auto_redeem 通知；账户和仓位真值仍交给周期对账。"""
+        """识别非订单 auto_redeem 通知，不把通知当成交。"""
         try:
             payload = msgspec.json.decode(raw)
         except Exception:
@@ -2097,14 +2097,20 @@ class PolymarketExecutionClient(LiveExecutionClient):
         if not isinstance(payload, dict) or payload.get("event_type") != "auto_redeem":
             return False
 
+        condition_id = payload.get("condition_id")
         self._log.info(
             "Polymarket auto redeem received: "
-            f"condition_id={payload.get('condition_id')}, "
+            f"condition_id={condition_id}, "
             f"amount={payload.get('amount')}, "
-            f"txn_hash={payload.get('txn_hash')}; "
-            "awaiting periodic account and position reconciliation",
+            f"txn_hash={payload.get('txn_hash')}",
         )
+        if isinstance(condition_id, str) and condition_id:
+            tx_hash = payload.get("txn_hash")
+            self._on_auto_redeem(condition_id, tx_hash if isinstance(tx_hash, str) else "")
         return True
+
+    def _on_auto_redeem(self, condition_id: str, tx_hash: str) -> None:
+        """留给应用客户端触发结算核对，基础客户端仍由周期对账处理。"""
 
     def _reject_unknown_user_ws_status(self, raw: bytes) -> bool:
         """将 USER WS 枚举外状态映射为本地拒单；其它 schema 错误交回原异常路径。"""

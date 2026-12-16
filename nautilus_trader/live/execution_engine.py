@@ -2870,13 +2870,17 @@ class LiveExecutionEngine(ExecutionEngine):
             else OrderSide.SELL
         )
 
-        # Calculate reconciliation price
-        reconciliation_price = calculate_reconciliation_price(
-            current_position_qty=position_signed_decimal_qty,
-            current_position_avg_px=current_avg_px,
-            target_position_qty=report.signed_decimal_qty,
-            target_position_avg_px=report.avg_px_open,
-            instrument=instrument,
+        # 已验证的结算价不是目标仓位的均价，不从盘口推算，也不复用历史卖单。
+        settlement_price = getattr(report, "_settlement_price", None)
+        reconciliation_price = (
+            instrument.make_price(settlement_price) if settlement_price is not None
+            else calculate_reconciliation_price(
+                current_position_qty=position_signed_decimal_qty,
+                current_position_avg_px=current_avg_px,
+                target_position_qty=report.signed_decimal_qty,
+                target_position_avg_px=report.avg_px_open,
+                instrument=instrument,
+            )
         )
 
         # If we couldn't calculate a price, use a reasonable fallback
@@ -2910,7 +2914,7 @@ class LiveExecutionEngine(ExecutionEngine):
             # separately and reusing orders could match the wrong position
             matching_diff_order = None
 
-            if report.venue_position_id is None:
+            if report.venue_position_id is None and settlement_price is None:
                 matching_diff_order = self._find_matching_cached_order(
                     instrument_id=report.instrument_id,
                     order_side=order_side,
@@ -2937,7 +2941,7 @@ class LiveExecutionEngine(ExecutionEngine):
                     venue_position_id=report.venue_position_id,
                 )
             else:
-                return OrderStatusReport(
+                adjustment = OrderStatusReport(
                     instrument_id=report.instrument_id,
                     account_id=report.account_id,
                     venue_order_id=self._create_synthetic_reconciliation_venue_order_id(
@@ -2949,6 +2953,7 @@ class LiveExecutionEngine(ExecutionEngine):
                         price=reconciliation_price,
                         venue_position_id=report.venue_position_id,
                         ts_last=report.ts_last,
+                        tag="SETTLEMENT" if settlement_price is not None else None,
                     ),
                     venue_position_id=report.venue_position_id,
                     order_side=order_side,
@@ -2964,6 +2969,9 @@ class LiveExecutionEngine(ExecutionEngine):
                     ts_last=now,
                     ts_init=now,
                 )
+                if settlement_price is not None:
+                    adjustment._is_settlement = True
+                return adjustment
         else:
             self._log.warning(
                 f"Could not determine reconciliation price for {report.instrument_id}, "
@@ -3479,7 +3487,7 @@ class LiveExecutionEngine(ExecutionEngine):
             ts_now=self._clock.timestamp_ns(),
             report=report,
             instrument=instrument,
-            client=client,
+            client=None if getattr(report, "_is_settlement", False) else client,
         )
         self._log.info(f"Generated inferred {filled}", LogColor.BLUE)
 
@@ -3553,6 +3561,9 @@ class LiveExecutionEngine(ExecutionEngine):
                 f"claimed by strategy {strategy_id}",
                 LogColor.BLUE,
             )
+
+        if getattr(report, "_is_settlement", False):
+            tags = [*(tags or []), "SETTLEMENT"]
 
         # Filter unclaimed external orders (but not reconciliation fills)
         if self.filter_unclaimed_external_orders and tags and "VENUE" in tags:

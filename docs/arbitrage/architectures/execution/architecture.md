@@ -117,7 +117,7 @@ OE/SE 的初始业务状态 waiter 都必须在首次导航/登录之前建立�
 
 **PM cancel 终态约束(#99/#113/#342,已落地,2026-08-16)**:CLOB cancel 成功响应形如 `{"canceled":[order_id], "not_canceled":{}}`;当 `canceled[]` 确实包含目标 venue order ID 时,adapter 立即经 `_generate_cancel_success_event` 生成 `OrderCanceled`,并 ACK/结束 cancel session,不再依赖可能缺失的 USER WS `CANCELLATION`。迟到的 USER WS cancellation 仍走同一 helper 并保持幂等:① cache 当前 `order.status == CANCELED` 时跳过;② cache 尚未 apply REST 产生的 `OrderCanceled` 时,用有界 `_cancel_terminal_client_ids` 窗口按 `client_order_id` 跳过重复终态,避免向 NT 重放 `CANCELED -> CANCELED`。`not_canceled` 中的失败原因仍走 `_generate_cancel_event` → `generate_order_cancel_rejected`,其中 `"already canceled or matched"` 保持既有抑制语义(不能从该歧义文本判断撤单还是成交)。覆盖范围:单笔 `_cancel_order`、deferred cancel、batch/cancel-all 与 USER WS cancellation;全局/market cancel 仍是 fire-and-forget 日志路径。
 
-**PM `auto_redeem` USER WS 通知(#382/#383,2026-09-06)**:`auto_redeem` 是结算通知,不是 order/trade 状态事件。adapter 在严格 order/trade schema 解码失败路径识别该类型,记录 `condition_id` / `amount` / `txn_hash` 后结束处理;不伪造缺少成交价的 `FillReport`。后续周期 position reconciliation 看到 venue 仓位减少时按 §4.6 的归属规则关闭原 strategy NETTING 仓位；realized PnL 仍以 Data API v2 `status=CLOSED` 快照为权威。
+**PM `auto_redeem` USER WS 通知（2026-12-16，已落地）**：这是结算通知，不是订单或成交。套利客户端按 condition 合并并发通知，用 `txn_hash` 从 Polygon 查成功回执，按持仓钱包、V2 position ID、可信合约的转出与烧毁事件验证数量和实际兑付。仅当全部相关本地仓位与回执数量一致、各自为单一 LONG、本地状态未变且兑付价可精确按 1 或 0.5 入账时，直接发送携带兑付价的 FLAT 报告，跳过 OPEN/CLOSED 查询。NT 沿用 §4.6 的归属规则记内部 `SETTLEMENT` 调整，不复用历史订单、不计交易手续费；关闭后以权威余额覆盖临时计算。无法验证、旧合约、零或其他兑付、仓位数量不符时，改走原定向 OPEN 核对，确认归零才关闭，随后按可用的 CLOSED 快照校正已实现盈亏并刷新余额。周期对账仍兜底；不从通知的总金额猜价，也不提交交易所卖单。
 
 **PM cancel/match 竞态的迟到成交(#381,已落地,2026-09-06)**:真实 trade 的撮合时间可能早于
 撤单确认，但 `MATCHED/MINED/CONFIRMED` WS 消息晚于 `OrderCanceled` 才到。若该

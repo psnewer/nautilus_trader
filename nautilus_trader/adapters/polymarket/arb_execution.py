@@ -28,9 +28,11 @@ from py_clob_client_v2.clob_types import OrderType as PolyOrderType
 from nautilus_trader.adapters.polymarket.common.constants import POLYMARKET
 from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_condition_id
 from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_instrument_id
+from nautilus_trader.adapters.polymarket.common.symbol import get_polymarket_token_id
 from nautilus_trader.adapters.polymarket.execution import PolymarketExecutionClient
 from nautilus_trader.adapters.polymarket.execution import polymarket_order_asset
 from nautilus_trader.adapters.polymarket.execution import sign_polymarket_order
+from nautilus_trader.adapters.polymarket.redemption_receipt import fetch_confirmed_payouts
 from nautilus_trader.adapters.polymarket.settlement import PolymarketSettlement
 from nautilus_trader.adapters.polymarket.settlement import SettlementPosition
 from nautilus_trader.adapters.polymarket.settlement import SettlementResult
@@ -39,7 +41,9 @@ from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.execution.messages import CancelOrder
 from nautilus_trader.execution.messages import GenerateOrderStatusReport
 from nautilus_trader.execution.messages import QueryOrder
+from nautilus_trader.execution.reports import PositionStatusReport
 from nautilus_trader.model.enums import OrderSide
+from nautilus_trader.model.enums import PositionSide
 from nautilus_trader.model.enums import TimeInForce
 from nautilus_trader.model.enums import order_side_to_str
 from nautilus_trader.model.identifiers import InstrumentId
@@ -49,6 +53,7 @@ from src.arbitrage.common.opportunity import order_requests_market
 from src.arbitrage.common.opportunity import order_score
 from src.arbitrage.common.realized_pnl import RealizedPnlLedger
 from src.arbitrage.common.venue_liveness import VenueExecutionLiveness
+from src.arbitrage.execution.reconciliation import attach_reconciliation_snapshot
 from src.arbitrage.execution.session import ArbExecutionSessionMixin
 from src.arbitrage.execution.session import cancel_session_started
 from src.arbitrage.matching.events import MatchedPair
@@ -152,6 +157,7 @@ class ArbPolymarketExecutionClient(ArbExecutionSessionMixin, PolymarketExecution
         # #110/#283/#285/#383:merge/redeem 由 NT 连续 position 对账驱动；任一结算尝试后
         # 同轮重拉 positions，避免交易结果不确定时向 NT 返回结算前的旧仓位。
         self._settlement_inflight = False
+        self._auto_redeem_inflight: set[str] = set()
         # #424(user WS prewarm):matching 概率校验通过即 publish `MatchedPair`;exec client
         # 据此把本 venue 腿的 condition_id 提前订上 user 频道,消除首单在 `_maintain_active_market`
         # 的冷启(exec `_connect` 快照与 data client 填 cache 是竞态,盘中新 pair 更是必冷启)。
@@ -598,6 +604,95 @@ class ArbPolymarketExecutionClient(ArbExecutionSessionMixin, PolymarketExecution
             snapshot,
             payload=realized_snapshot,
         )
+
+    def _on_auto_redeem(self, condition_id: str, tx_hash: str) -> None:
+        if condition_id not in self._auto_redeem_inflight:
+            self._auto_redeem_inflight.add(condition_id)
+            self.create_task(self._reconcile_auto_redeem(condition_id, tx_hash))
+
+    async def _reconcile_auto_redeem(self, condition_id: str, tx_hash: str = "") -> None:
+        try:
+            instruments = {
+                position.instrument_id
+                for position in self._cache.positions_open(venue=self.venue, account_id=self.account_id)
+                if get_polymarket_condition_id(position.instrument_id) == condition_id
+            }
+            if not instruments:
+                return
+            snapshot = self._capture_reconciliation_state_snapshot(kind="position")
+            if tx_hash and await self._apply_confirmed_redemption(tx_hash, instruments, snapshot):
+                return
+            raw = await self._fetch_user_positions(filter_amount=None)
+            # 不因通知本身推断归零；API 尚有余额的 token 留给周期对账。
+            nonflat = {
+                get_polymarket_instrument_id(condition_id, str(row["token_id"]))
+                for row in raw
+                if row.get("condition_id") == condition_id and float(row["current_size"]) != 0
+            }
+            flat = instruments - nonflat
+            if not flat:
+                return
+            realized = await self._load_realized_pnl_snapshot(raw)
+            if not snapshot.is_current_for_instruments(self, instruments):
+                return
+            applied = set()
+            for instrument_id in sorted(flat, key=str):
+                if self._send_redeemed_flat(instrument_id):
+                    applied.add(str(instrument_id))
+            if applied:
+                # CLOSED 数据可能还未同步，不把缺失的 realized 误写成零。
+                if realized is not None:
+                    self._commit_realized_pnl_snapshot(realized, applied & realized.keys())
+                await self._refresh_account_state_after_position_reconcile()
+        finally:
+            self._auto_redeem_inflight.discard(condition_id)
+
+    async def _apply_confirmed_redemption(self, tx_hash, instruments, snapshot) -> bool:
+        """只有回执覆盖全部相关本地 LONG，且数量吻合，才跳过查仓。"""
+        try:
+            by_token = {int(get_polymarket_token_id(i)): i for i in instruments}
+            payouts = await fetch_confirmed_payouts(
+                self._http_client_async, tx_hash, self._user_address, set(by_token),
+            )
+        except Exception as exc:
+            self._log.warning(f"PM redemption receipt unavailable: {type(exc).__name__}")
+            return False
+        if set(payouts) != set(by_token) or not snapshot.is_current_for_instruments(self, instruments):
+            return False
+
+        for token, instrument_id in by_token.items():
+            positions = self._cache.positions_open(instrument_id=instrument_id, account_id=self.account_id)
+            qty, _ = payouts[token]
+            if len(positions) != 1 or positions[0].signed_decimal_qty() != qty:
+                return False
+
+        applied = []
+        for token, instrument_id in sorted(by_token.items()):
+            _, price = payouts[token]
+            if self._send_redeemed_flat(instrument_id, settlement_price=price):
+                applied.append(instrument_id)
+                self._log.info(f"PM redemption applied from receipt: {instrument_id} price={price}")
+        if applied:
+            await self._refresh_account_state_after_position_reconcile()
+        return len(applied) == len(instruments)
+
+    def _send_redeemed_flat(self, instrument_id, *, settlement_price=None) -> bool:
+        now = self._clock.timestamp_ns()
+        report = PositionStatusReport(
+            account_id=self.account_id,
+            instrument_id=instrument_id,
+            position_side=PositionSide.FLAT,
+            quantity=Quantity.from_int(0),
+            report_id=UUID4(),
+            ts_last=now,
+            ts_init=now,
+        )
+        if settlement_price is not None:
+            report._settlement_price = settlement_price
+        # 同批前一条报告会改变 pair 摘要；每次同步提交前重新捕获。
+        current = self._capture_reconciliation_state_snapshot(kind="position")
+        self._send_position_status_report(attach_reconciliation_snapshot(report, current))
+        return not self._cache.positions_open(instrument_id=instrument_id, account_id=self.account_id)
 
     async def _reconcile_position_now(self, instrument_id: InstrumentId) -> None:
         """迟到成交的定向仓位修复完成后，再用 PM 权威余额覆盖 inferred fill。"""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -1070,6 +1071,26 @@ def test_flat_position_report_inherits_empty_batch_snapshot(monkeypatch):
     assert report._arb_reconciliation_snapshot is snapshot
     assert ctx.engine._reconcile_position_report(report) is False
     assert parent_calls == []
+
+
+@pytest.mark.parametrize("payout", [Decimal("1"), Decimal("0.5")])
+def test_settlement_reconciliation_uses_payout_not_market_price(monkeypatch, payout):
+    ctx = _Ctx()
+    report = ctx.engine._create_flat_position_report(ctx.instrument.id, AccountId("POLYMARKET-001"))
+    report._settlement_price = payout
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("结算不得按盘面推算价格或复用历史订单")
+
+    monkeypatch.setattr("nautilus_trader.live.execution_engine.calculate_reconciliation_price", unexpected)
+    monkeypatch.setattr(ctx.engine, "_find_matching_cached_order", unexpected)
+    adjustment = ctx.engine._create_position_reconciliation_report(
+        report, ctx.instrument, Decimal("5"), ctx.instrument.make_qty(5), Decimal("0.40"),
+    )
+
+    assert adjustment.avg_px == payout
+    assert adjustment.order_side == OrderSide.SELL
+    assert adjustment._is_settlement
 
 
 def test_periodic_position_reconcile_refreshes_authoritative_balance_last(monkeypatch):
