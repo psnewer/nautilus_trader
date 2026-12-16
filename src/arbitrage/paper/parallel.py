@@ -1,0 +1,643 @@
+"""并跑模式的 PM 模拟账户。公开行情和策略树由实盘路由共享。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections import defaultdict
+from collections import deque
+from dataclasses import dataclass
+from dataclasses import field
+from decimal import Decimal
+from types import SimpleNamespace
+
+from nautilus_trader.adapters.polymarket.common.parsing import calculate_commission
+from nautilus_trader.adapters.polymarket.sports import SportsGameStateStore
+from nautilus_trader.model.enums import LiquiditySide
+from nautilus_trader.model.enums import OrderStatus
+from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.identifiers import PositionId
+from src.arbitrage.common.pair_prices import PairPriceStore
+from src.arbitrage.common.sports_phase import SportsPhaseStore
+from src.arbitrage.common.venues import POLYMARKET
+from src.arbitrage.common.venues import venue_id_from_instrument_id
+from src.arbitrage.paper.polymarket import PaperServerConfig
+from src.arbitrage.paper.polymarket import PaperStore
+from src.arbitrage.paper.polymarket import PolymarketPaperExchange
+from src.arbitrage.risk.engine import ArbitrageLiveRiskEngine
+from src.arbitrage.risk.portfolio import OutcomeExposure
+from src.arbitrage.strategy.actor import make_submitter
+from src.arbitrage.strategy.condition import EvalContext
+from src.arbitrage.strategy.condition import evaluate_tree_to_plan
+from src.arbitrage.strategy.consecutive_triggers import ConsecutiveTriggerStore
+from src.arbitrage.strategy.in_game_positions import InGamePositionRuntimeStore
+
+
+_LOG = logging.getLogger(__name__)
+
+
+@dataclass
+class _Book:
+    bid: object
+    ask: object
+
+    def best_bid_price(self):
+        return self.bid
+
+    def best_ask_price(self):
+        return self.ask
+
+
+@dataclass
+class _Match:
+    instruments: dict
+    orders: dict = field(default_factory=dict)
+    positions: dict = field(default_factory=dict)
+    order_positions: dict = field(default_factory=dict)
+    skipped_live_fills: set[tuple[str, str]] = field(default_factory=set)
+    cash_flow: float = 0.0
+    trigger_store: ConsecutiveTriggerStore = field(default_factory=ConsecutiveTriggerStore)
+    position_store: InGamePositionRuntimeStore = field(default_factory=InGamePositionRuntimeStore)
+
+    @property
+    def has_inventory(self) -> bool:
+        return bool(self.positions) or any(order.is_open for order in self.orders.values())
+
+    def instrument(self, instrument_id):
+        return self.instruments.get(str(instrument_id))
+
+    def order(self, client_order_id):
+        return self.orders.get(str(client_order_id))
+
+    def position_id(self, client_order_id):
+        return self.order_positions.get(str(client_order_id))
+
+    def orders_open(self, instrument_id=None):
+        return [order for order in self.orders_for(instrument_id) if order.is_open]
+
+    def orders_for(self, instrument_id=None):
+        return [
+            order for order in self.orders.values()
+            if instrument_id is None or str(order.instrument_id) == str(instrument_id)
+        ]
+
+    def positions_open(self, instrument_id=None):
+        return [
+            position for position in self.positions.values()
+            if instrument_id is None or str(position.instrument_id) == str(instrument_id)
+        ]
+
+    def outcome_shares(self, _pair_id, account_id=None):
+        shares = defaultdict(float)
+        for token, position in self.positions.items():
+            shares[_role(self.instruments[token])] += position.quantity
+        return dict(shares)
+
+    def outcome_shares_for_venue(self, pair_id, venue, account_id=None):
+        return self.outcome_shares(pair_id) if str(venue).upper() == POLYMARKET else {}
+
+    def outcome_exposures(self, _pair_id, account_id=None, include_realized_pnl=True):
+        shares = self.outcome_shares(_pair_id)
+        costs = defaultdict(float)
+        for token, position in self.positions.items():
+            costs[_role(self.instruments[token])] += position.quantity * position.avg_px_open
+        cash = self.cash_flow if include_realized_pnl else -sum(costs.values())
+        outcomes = {_role(instrument) for instrument in self.instruments.values()} - {None}
+        return {
+            outcome: OutcomeExposure(
+                net_profit=cash + shares.get(outcome, 0),
+                liability=sum(cost for role, cost in costs.items() if role != outcome),
+            )
+            for outcome in outcomes
+        }
+
+
+class _EvaluationCache:
+    """策略私有查询与本帧公开盘口的视图。"""
+
+    def __init__(self, match: _Match, books: dict, price_state: dict) -> None:
+        self.instrument = match.instrument
+        self.order = match.order
+        self.orders = match.orders_for
+        self.orders_open = match.orders_open
+        self.positions = match.positions_open
+        self.positions_open = match.positions_open
+        self.position_id = match.position_id
+        self.order_book = lambda instrument_id: books.get(str(instrument_id))
+        self.get = price_state.get
+
+
+def _role(instrument):
+    info = instrument.info or {}
+    return info.get("claim") or info.get("selection_role")
+
+
+def _payout(instrument, winner):
+    info = instrument.info or {}
+    role = info.get("selection_role")
+    if role not in {"home", "away", "draw"}:
+        return None
+    wins = role == winner
+    # 二元主市场的 away/no 是客队 token。独立二元市场的 no 是否定该市场的队伍。
+    if info.get("claim") == "no" and str(getattr(instrument, "outcome", "")).lower() == "no":
+        wins = not wins
+    return float(wins)
+
+
+class _LocalExchange(PolymarketPaperExchange):
+    """只从路由接收盘口。订单不经过 HTTP、签名或 Live Execution。"""
+
+    def __init__(self, balance: float) -> None:
+        super().__init__(PaperServerConfig(starting_balance=balance), PaperStore(":memory:", balance))
+        self.markets: dict[str, str] = {}
+        self.fee_rates: dict[str, Decimal] = {}
+        self.fills: dict[str, dict] = {}
+
+    async def resolve_market(self, token_id: str) -> str:
+        return self.markets[token_id]
+
+    async def ensure_market_subscription(self, token_id: str) -> None:
+        return None
+
+    async def broadcast(self, payload) -> None:
+        return None
+
+    async def _after_place(self, order_id: str) -> None:
+        self._placement_events.pop(order_id, None)
+        if self._pending_trade_events.pop(order_id, None) is None:
+            order = self.store.order(order_id)
+            if order and order["order_type"] == "IOC":
+                await self.cancel(order_id)
+            elif order and order["status"] == "LIVE":
+                self._placement_sent.add(order_id)
+
+    def _match_order(self, order, bid, ask, *, immediate):
+        trade = super()._match_order(order, bid, ask, immediate=immediate)
+        if trade is not None:
+            self.fills[order["id"]] = trade
+        return trade
+
+    def _fill_commission(self, order, price, *, immediate):
+        if not immediate:
+            return 0.0
+        return calculate_commission(
+            Decimal(str(order["original_size"])), Decimal(str(price)),
+            self.fee_rates[order["asset_id"]], LiquiditySide.TAKER,
+        )
+
+
+class _RiskGate:
+    _valid_probability_bounds = staticmethod(ArbitrageLiveRiskEngine._valid_probability_bounds)
+
+    def __init__(self, pair_id, portfolio, params, arbitrage_params) -> None:
+        self._pair_id = pair_id
+        self._portfolio = portfolio
+        self._params = params
+        self._arbitrage_params = arbitrage_params
+
+    def _params_for_order(self, _order):
+        return self._params
+
+    def _pair_id_for_order(self, _order):
+        return self._pair_id
+
+    def _deny_order(self, *, order, reason):
+        _LOG.info("Paper order denied: pair=%s order=%s reason=%s", self._pair_id, order.client_order_id, reason)
+
+    def accepts(self, instrument, order):
+        return ArbitrageLiveRiskEngine._check_probability_gate(self, instrument, order) and (
+            ArbitrageLiveRiskEngine._check_profit_gates(self, order)
+        )
+
+
+class _Account:
+    def __init__(self, balance, risk, arbitrage_params, pair_registry) -> None:
+        self.exchange = _LocalExchange(balance)
+        self.risk = risk
+        self.params = arbitrage_params
+        self.registry = pair_registry
+        self.matches: dict[str, _Match] = {}
+
+    def _sync_fills(self, match: _Match, timestamp: int):
+        filled = []
+        for order in match.orders.values():
+            trade = self.exchange.fills.pop(order.venue_order_id, None)
+            if trade is None:
+                continue
+            token = str(order.instrument_id)
+            quantity = float(trade["size"])
+            price = float(trade["price"])
+            fee = trade.get("commission", 0.0)
+            position = match.positions.get(token)
+            previous_qty = position.quantity if position else 0.0
+            if order.side.name == "BUY":
+                new_qty = previous_qty + quantity
+                cost = (previous_qty * position.avg_px_open if position else 0.0) + quantity * price
+                match.positions[token] = SimpleNamespace(
+                    id=PositionId(f"PAPER-{order.client_order_id}"), instrument_id=order.instrument_id, side="LONG",
+                    quantity=new_qty, avg_px_open=cost / new_qty,
+                    opening_order_id=position.opening_order_id if position else order.client_order_id,
+                )
+                match.cash_flow -= quantity * price + fee
+            else:
+                position.quantity -= quantity
+                if position.quantity <= 1e-9:
+                    del match.positions[token]
+                match.cash_flow += quantity * price - fee
+            order.is_open = False
+            order.is_closed = True
+            order.filled_qty = quantity
+            order.status = OrderStatus.FILLED
+            filled.append((order, SimpleNamespace(
+                client_order_id=order.client_order_id, instrument_id=order.instrument_id,
+                last_qty=quantity, last_px=price, ts_event=timestamp,
+            )))
+            _LOG.info("Paper fill: account=%s pair=%s order=%s price=%s qty=%s fee=%s",
+                      order.account, order.pair_id, order.client_order_id, price, quantity, fee)
+        return filled
+
+    async def step(self, strategy, request, frame):
+        pair_id = frame.pair_id
+        match = self.matches.get(pair_id)
+        if match is None:
+            if request is None:
+                return
+            match = self.matches[pair_id] = _Match(frame.instruments)
+        match.instruments.update(frame.instruments)
+        for token, book in frame.books.items():
+            if venue_id_from_instrument_id(token) != POLYMARKET:
+                continue
+            self.exchange.markets[token] = pair_id
+            self.exchange.fee_rates[token] = getattr(match.instruments[token], "taker_fee", Decimal(0))
+            await self.exchange._on_market_prices(
+                token, float(book.bid) if book.bid is not None else None,
+                float(book.ask) if book.ask is not None else None,
+            )
+        filled = self._sync_fills(match, frame.timestamp)
+        if request is not None:
+            await self._evaluate(strategy, request, frame, match)
+        filled.extend(self._sync_fills(match, frame.timestamp))
+        while filled and strategy.order_filled_tree is not None:
+            order, event = filled.pop(0)
+            await self._evaluate(
+                strategy, request, frame, match, trigger_order=order, trigger_event=event,
+            )
+            filled.extend(self._sync_fills(match, frame.timestamp))
+
+    async def _evaluate(
+        self, strategy, request, frame, match, *, trigger_order=None, trigger_event=None,
+    ):
+        pair_id = frame.pair_id
+        cache = _EvaluationCache(match, frame.books, frame.public_state)
+        params = self.params()
+        common = {
+            "pair_id": pair_id, "pair_registry": self.registry, "cache": cache,
+            "sports_store": frame.sports_store, "phase_store": frame.phase_store,
+            "consecutive_trigger_store": match.trigger_store,
+            "in_game_position_store": match.position_store, "portfolio": match,
+            "strategy_defaults": {"share": params.share, "max_leg_share": params.max_leg_share},
+            "event_name": "OrderFilled" if trigger_order else request.event_name,
+            "ts_now_ns": frame.timestamp, "trigger_order": trigger_order,
+            "trigger_event": trigger_event,
+        }
+        if trigger_order is not None:
+            ctx = EvalContext(**common)
+            await evaluate_tree_to_plan(strategy.order_filled_tree, ctx)
+            plan = ctx.scratch.get("execution_plan")
+        else:
+            arb = EvalContext(**common, tree_kind="arbitrage")
+            comp = EvalContext(**common, tree_kind="compensation")
+            await asyncio.gather(
+                evaluate_tree_to_plan(strategy.arbitrage_tree, arb),
+                evaluate_tree_to_plan(strategy.compensation_tree, comp),
+            )
+            plan = comp.scratch.get("execution_plan") or arb.scratch.get("execution_plan")
+        if plan is None:
+            return
+        if plan.kind == "cancel_pair":
+            await self._cancel(match, plan.cancel_order_ids)
+            return
+        if any(prepared.venue.upper() != POLYMARKET for prepared in plan.orders):
+            _LOG.info("Paper plan skipped: pair=%s reason=non_pm_order", pair_id)
+            return
+        await self._submit_plan(strategy, frame, match, cache, params, plan)
+
+    async def _submit_plan(self, strategy, frame, match, cache, params, plan):
+        orders = []
+        # 复用实盘的 price/quantity 精度、份数网格与订单标签构造。
+        submit = make_submitter(
+            cache=cache, order_factory=SimpleNamespace(limit=lambda **kwargs: SimpleNamespace(**kwargs)),
+            submit_order=lambda order, **kwargs: orders.append((order, kwargs.get("position_id"))),
+            log=_LOG, score_snapshot=lambda _: frame.score,
+        )
+        for prepared in plan.orders:
+            await submit(prepared.spec)
+        gate = _RiskGate(frame.pair_id, match, self.risk(), params)
+        for order, _ in orders:
+            order.side = order.order_side
+            order.has_price = True
+            order.account_id = None
+            instrument = match.instrument(order.instrument_id)
+            if (
+                float(order.price) <= 0
+                or float(order.quantity) <= 0
+                or (instrument.min_quantity and order.quantity < instrument.min_quantity)
+                or (instrument.max_quantity and order.quantity > instrument.max_quantity)
+            ):
+                gate._deny_order(order=order, reason="invalid price or quantity")
+                return
+            if not gate.accepts(instrument, order):
+                return
+        for order, position_id in orders:
+            await self._place(strategy.metadata["id"], frame, match, order, position_id)
+
+    async def _place(self, strategy_id, frame, match, order, position_id):
+        token = str(order.instrument_id)
+        if token not in self.exchange.markets:
+            return
+        price, qty = float(order.price), float(order.quantity)
+        buy = order.side.name == "BUY"
+        response = await self.exchange.place({
+            "owner": strategy_id,
+            "orderType": order.time_in_force.name,
+            "postOnly": order.post_only,
+            "order": {
+                "salt": str(order.client_order_id), "tokenId": token, "side": order.side.name,
+                "makerAmount": str(round((price * qty if buy else qty) * 1_000_000)),
+                "takerAmount": str(round((qty if buy else price * qty) * 1_000_000)),
+            },
+        })
+        if not response["success"]:
+            _LOG.info("Paper order rejected: strategy=%s pair=%s reason=%s",
+                      strategy_id, frame.pair_id, response["errorMsg"])
+            return
+        order.venue_order_id = response["orderID"]
+        order.is_open = True
+        order.is_closed = False
+        order.filled_qty = 0.0
+        order.status = OrderStatus.ACCEPTED
+        order.ts_init = frame.timestamp
+        order.ts_submitted = frame.timestamp
+        order.account = strategy_id
+        order.pair_id = frame.pair_id
+        client_id = str(order.client_order_id)
+        match.orders[client_id] = order
+        if position_id is not None:
+            match.order_positions[client_id] = position_id
+        if order.time_in_force.name == "IOC" and order.venue_order_id not in self.exchange.fills:
+            await self._cancel(match, (client_id,))
+
+    async def _cancel(self, match, ids=()):
+        targets = set(ids)
+        for order in match.orders_open():
+            if targets and str(order.client_order_id) not in targets:
+                continue
+            if await self.exchange.cancel(order.venue_order_id):
+                order.is_open = False
+                order.is_closed = True
+                order.status = OrderStatus.CANCELED
+
+    async def finish(self, pair_id, winner):
+        match = self.matches.get(pair_id)
+        if match is None:
+            return 0.0
+        payouts = {token: _payout(match.instruments[token], winner) for token in match.positions}
+        if any(price is None for price in payouts.values()):
+            await self._cancel(match)
+            return None
+        profit = match.cash_flow + sum(
+            position.quantity * payouts[token] for token, position in match.positions.items()
+        )
+        self.exchange.store.settle_market(pair_id, payouts)
+        return profit
+
+    async def evict(self, pair_id, *, finished=False):
+        match = self.matches.get(pair_id)
+        if match is not None:
+            await self._cancel(match)
+            if finished or not (match.positions or match.orders):
+                self.matches.pop(pair_id)
+        for token, market in tuple(self.exchange.markets.items()):
+            if market == pair_id:
+                self.exchange.markets.pop(token)
+                self.exchange.fee_rates.pop(token, None)
+                self.exchange._market_books.pop(token, None)
+                self.exchange._market_ready.pop(token, None)
+
+
+@dataclass
+class _LiveResult:
+    cash_flow: float = 0.0
+    quantities: dict = field(default_factory=lambda: defaultdict(float))
+    instruments: dict = field(default_factory=dict)
+    fills: set = field(default_factory=set)
+    complete: bool = True
+
+    def profit(self, winner):
+        if not self.complete:
+            return None
+        profit = self.cash_flow
+        for token, qty in self.quantities.items():
+            if abs(qty) <= 1e-9:
+                continue
+            payout = _payout(self.instruments[token], winner)
+            if payout is None:
+                return None
+            profit += payout * qty
+        return profit
+
+
+class ParallelPaper:
+    """单 loop 内按场串行。每个候选策略独享一个余额和订单账户。"""
+
+    def __init__(self, router, registry, pair_registry, config, risk, overrides, loop):
+        self.router = router
+        self.registry = registry
+        self.definitions = registry.definitions()
+        self.pairs = pair_registry
+        self.config = config
+        self.base_risk = risk
+        self.overrides = overrides
+        self.loop = loop
+        self.accounts: dict[str, _Account] = {}
+        self.live: dict[tuple[str, str], _LiveResult] = {}
+        self.active: dict[str, str] = {}
+        self.tasks: dict[str, asyncio.Task] = {}
+        self._pending: dict[str, deque] = {}
+        self._stopping = False
+
+    def _enqueue(self, pair_id, operation, *args):
+        if self._stopping:
+            return
+        queue = self._pending.setdefault(pair_id, deque())
+        queue.append((operation, args))
+        if pair_id in self.tasks:
+            return
+
+        async def run():
+            try:
+                while queue:
+                    handler, values = queue.popleft()
+                    try:
+                        await handler(*values)
+                    except Exception:
+                        _LOG.exception("Paper task failed: pair=%s", pair_id)
+            finally:
+                self.tasks.pop(pair_id)
+                self._pending.pop(pair_id)
+
+        self.tasks[pair_id] = self.loop.create_task(run())
+
+    def _frame(self, pair_id, cache, timestamp):
+        instruments = {}
+        books = {}
+        for raw in self.pairs.instrument_ids_for_pair(pair_id):
+            iid = InstrumentId.from_str(str(raw))
+            instrument = cache.instrument(iid)
+            if instrument is None:
+                continue
+            instruments[str(iid)] = instrument
+            book = cache.order_book(iid)
+            if book is not None:
+                books[str(iid)] = _Book(book.best_bid_price(), book.best_ask_price())
+        game_id = self.pairs.game_id_for_pair(pair_id)
+        keys = [PairPriceStore._key(pair_id)]
+        if game_id is not None:
+            keys.extend((SportsGameStateStore._key(game_id), SportsPhaseStore._key(game_id)))
+        public_state = {key: cache.get(key) for key in keys}
+        public_cache = SimpleNamespace(get=public_state.get)
+        sports = SportsGameStateStore(public_cache)
+        state = sports.get(game_id) if game_id is not None else None
+        score = (state.score, state.ts_event) if state is not None else None
+        return SimpleNamespace(
+            pair_id=pair_id, instruments=instruments, books=books, timestamp=timestamp,
+            sports_store=sports, phase_store=SportsPhaseStore(public_cache), score=score,
+            public_state=public_state,
+        )
+
+    def evaluate(self, request, cache, timestamp):
+        pair_id = request.pair_id
+        self.active[pair_id] = request.strategy.metadata["id"]
+        candidates = self.registry.paper_candidates(
+            pair_id, request.competition, request.sport, competition_pm=request.competition_pm,
+        )
+        if candidates and (frame := self._capture_frame(pair_id, cache, timestamp)) is not None:
+            self._enqueue(pair_id, self._step, request, frame, candidates, self.active[pair_id])
+
+    def market(self, pair_id, cache, timestamp):
+        if (
+            pair_id in self.tasks or any(pair_id in account.matches for account in self.accounts.values())
+        ) and (frame := self._capture_frame(pair_id, cache, timestamp)) is not None:
+            self._enqueue(pair_id, self._market, frame, self.active.get(pair_id))
+
+    def _capture_frame(self, pair_id, cache, timestamp):
+        try:
+            return self._frame(pair_id, cache, timestamp)
+        except Exception:
+            _LOG.exception("Paper frame capture failed: pair=%s", pair_id)
+            return None
+
+    async def _market(self, frame, selected):
+        existing = tuple(
+            self.definitions[sid]
+            for sid, account in self.accounts.items() if frame.pair_id in account.matches
+        )
+        await self._step(None, frame, existing, selected)
+
+    async def _step(self, request, frame, candidates, selected):
+        for strategy in candidates:
+            sid = strategy.metadata["id"]
+            if self.config.runtime_prior and sid == selected and not self._paper_has_inventory(frame.pair_id, sid):
+                continue
+            account = self.accounts.get(sid)
+            if account is None:
+                account = self.accounts[sid] = _Account(
+                    self.config.starting_balance, lambda sid=sid: self._risk(sid),
+                    lambda: self.router.arbitrage_params, self.pairs,
+                )
+            await account.step(strategy, request, frame)
+
+    def _paper_has_inventory(self, pair_id, strategy_id) -> bool:
+        account = self.accounts.get(strategy_id)
+        match = account.matches.get(pair_id) if account is not None else None
+        return match is not None and match.has_inventory
+
+    def _risk(self, strategy_id):
+        return self.base_risk().with_overrides(self.overrides.get(strategy_id, {}))
+
+    def live_fill(self, strategy, event, cache):
+        if not self.config.runtime_prior or strategy is None:
+            return
+        sid = strategy.metadata["id"]
+        pair_id = self.pairs.get(event.instrument_id)
+        if pair_id is None or venue_id_from_instrument_id(event.instrument_id) != POLYMARKET:
+            return
+        instrument = cache.instrument(event.instrument_id)
+        if instrument is None:
+            return
+        self._enqueue(pair_id, self._record_live_fill, pair_id, sid, event, instrument)
+
+    async def _record_live_fill(self, pair_id, sid, event, instrument):
+        key = (str(event.client_order_id), str(event.trade_id))
+        account = self.accounts.get(sid)
+        match = account.matches.get(pair_id) if account is not None else None
+        if match is not None:
+            if match.has_inventory:
+                match.skipped_live_fills.add(key)
+                return
+            if key in match.skipped_live_fills:
+                return
+        result = self.live.setdefault((pair_id, sid), _LiveResult())
+        if key in result.fills:
+            return
+        result.fills.add(key)
+        token = str(event.instrument_id)
+        result.instruments[token] = instrument
+        signed_qty = float(event.last_qty) * (1 if event.order_side.name == "BUY" else -1)
+        result.quantities[token] += signed_qty
+        if result.quantities[token] < -1e-6:
+            result.complete = False
+        result.cash_flow -= signed_qty * float(event.last_px) + float(event.commission)
+        _LOG.info("Paper comparison fill: source=live strategy=%s pair=%s trade=%s", sid, pair_id, key)
+
+    def finish(self, outcome):
+        for pair_id in dict.fromkeys(scope[0] for scope in outcome.scopes if scope[0] is not None):
+            self._enqueue(pair_id, self._finish_pair, pair_id, outcome.winner)
+
+    async def _finish_pair(self, pair_id, winner):
+        live = {sid: result for (pid, sid), result in self.live.items() if pid == pair_id}
+        paper = {sid: acct for sid, acct in self.accounts.items() if pair_id in acct.matches}
+        for sid in sorted(live.keys() | paper.keys()):
+            paper_pnl = await paper[sid].finish(pair_id, winner) if sid in paper else 0.0
+            live_pnl = live[sid].profit(winner) if sid in live else 0.0
+            total = paper_pnl + live_pnl if paper_pnl is not None and live_pnl is not None else None
+            _LOG.info("Paper comparison result: %s", json.dumps({
+                "pair_id": pair_id, "strategy_id": sid, "winner": winner,
+                "paper_pnl": paper_pnl, "live_pnl": live_pnl, "total_pnl": total,
+            }, ensure_ascii=False))
+        for account in paper.values():
+            await account.evict(pair_id, finished=True)
+        for sid in live:
+            self.live.pop((pair_id, sid))
+
+    def evict(self, pair_id):
+        self.active.pop(pair_id, None)
+        self._enqueue(pair_id, self._evict, pair_id)
+
+    async def _evict(self, pair_id):
+        for account in self.accounts.values():
+            await account.evict(pair_id)
+
+    def stop(self):
+        self._stopping = True
+        tasks = tuple(self.tasks.values())
+
+        async def close():
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*(account.exchange.stop() for account in self.accounts.values()))
+            self.accounts.clear()
+            self.live.clear()
+            self.active.clear()
+
+        self.loop.create_task(close())

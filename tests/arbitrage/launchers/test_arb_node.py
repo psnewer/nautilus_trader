@@ -310,6 +310,14 @@ def test_paper_mode_requires_polymarket_enabled():
         arb_node.build_trading_node_config(cfg)
 
 
+def test_parallel_mode_keeps_real_pm_execution_endpoint():
+    cfg = _cfg(execution={"mode": "live|paper", "paper": {"runtime_prior": True}})
+    nc = arb_node.build_trading_node_config(cfg)
+    assert not nc.exec_clients["POLYMARKET"].paper_mode
+    assert nc.exec_clients["POLYMARKET"].base_url_http == cfg.venues.polymarket.clob_url
+    assert cfg.execution.paper.runtime_prior
+
+
 def test_rejects_unknown_execution_mode():
     cfg = _cfg(execution={"mode": "shadow"})
 
@@ -908,6 +916,19 @@ def test_add_actors_registers_risk_with_native_strategy_id(monkeypatch):
     node.kernel.risk_engine.register_strategy_risk.assert_called_once_with(
         evaluator.id, {"max_probability": 0.8},
     )
+
+
+def test_parallel_mode_attaches_paper_to_registered_router(monkeypatch):
+    from src.arbitrage.paper.parallel import ParallelPaper
+
+    _add_actors_setup(monkeypatch)
+    node = MagicMock()
+    cfg = _cfg(strategy=_BOUND_STRATEGIES, execution={"mode": "live|paper"})
+    arb_node.add_actors(node, cfg, pair_registry=PairRegistry())
+    router = node.trader.add_actor.call_args_list[1].args[0]
+    assert isinstance(router.paper, ParallelPaper)
+    assert not router.paper.config.runtime_prior
+    assert node.trader.add_strategy.call_count == 2
 
 
 def test_add_actors_injects_trading_node_loop_into_matching_actor(monkeypatch):

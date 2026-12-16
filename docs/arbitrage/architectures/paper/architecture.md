@@ -162,7 +162,7 @@ session 映射回填，不匹配的字段仍留空。导出读取 SQLite 一致�
 
 ## 6. 安全不变量
 
-- `execution.mode` 只允许 `live|paper`，paper 要求 PM venue enabled。
+- 运行模式与启用条件见 [配置 §3.1](../_cross-cutting/configuration.md#31-execution-mode)。
 - paper host 只允许 localhost，端口/初始余额 fail-fast 校验。
 - `paper.reset` 默认关闭；显式开启时每次 paper server 启动都会永久清空旧本地账本。
 - paper node 保留全部 enabled venue 的 ExecutionClient 与 DataClient，只替换 PM 私有执行端点。
@@ -186,3 +186,13 @@ execution 保持注册、settlement 强制关闭。
 `PAPER_MARKET_WS` / `PAPER_MATCH` → `OrderAccepted/OrderFilled` → Cache/Portfolio → 周期
 reconcile。仅有这条路径实际执行后，
 才能声称完整 paper node 可用。
+
+## 8. 实盘与模拟并跑
+
+`live|paper` 由同一运行节点启动。公共路由在价格预处理后为并跑模拟读取同帧盘口、比分和价格状态。盘口触发策略评估的门槛仍沿用路由设置，驻留模拟单也消费未触发策略评估的盘口帧。实盘按 [Strategy §3.3.1](../strategy/architecture.md#331-动态策略绑定2026-12-12已实现) 路由。
+
+- 每个候选策略有独立的进程内 SQLite 模拟资金账本，余额跨当前运行的比赛共享。模拟订单和持仓只由进程内撮合更新。策略侧复用订单取整、概率与单场盈亏门控。模拟执行支持 PM 订单，包含其他 venue 执行腿的计划会整组跳过。OE/SE 报价仍可作为策略输入。
+- `runtime_prior=false` 时所有候选都自己模拟。`true` 时，当前实盘策略按 pair 和策略检查模拟挂单及仓位。只要还有一项，该场该策略继续完整模拟，期间的实盘成交不进入对照账本。两项都清空后，后续实盘成交可进入对照，下一轮评估采用实盘来源。此前跳过的实盘成交不回补。换下实盘后，该策略恢复独立模拟。账户资金、订单、仓位各自留在原账户。
+- 模拟成交沿用 §4 的触价规则，taker 手续费使用 instrument 的费率和 PM 成交费公式。实盘成交按订单和成交 ID 去重，使用回报中的手续费。
+- 可信终场与胜方齐备后，按 PM 方向兑付模拟仓位、释放挂单预留并记录 `Paper comparison result`。每场每策略包含 `paper_pnl`、`live_pnl` 和 `total_pnl`。实盘列统计本进程收到的 PM 成交。卖出超过已记录的份数时，将该场实盘列与合计留空。提前清理时撤掉模拟挂单，未结算仓位保留至收到结果或进程结束。
+- 进程重启时模拟账户按初始余额创建。独立 paper 服务的 `host`、`port`、`database_path` 和 `reset` 用于该服务自身。并跑结果从运行日志读取。

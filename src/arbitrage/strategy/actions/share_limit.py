@@ -24,8 +24,8 @@ import math
 from copy import deepcopy
 
 from src.arbitrage.common.opportunity import order_intent
+from src.arbitrage.common.tennis_score import home_net_breaks
 from src.arbitrage.common.tennis_score import tennis_set_complete
-from src.arbitrage.common.tennis_score import tennis_tiebreak_at
 from src.arbitrage.common.venues import PositionOutcomeInvariantError
 from src.arbitrage.common.venues import is_decimal_odds_venue
 from src.arbitrage.common.venues import outcome_for_position
@@ -583,7 +583,6 @@ def _different_game_position_outcomes(
 def _score_advantage(score, set_games: int, first_serve: str) -> tuple[int, int | None] | None:
     """计算相对客方的主方净赢盘和净破发。"""
     net_sets = net_breaks = total_games = 0
-    tiebreak = tennis_tiebreak_at(set_games)
     for index, (home, away, _, _) in enumerate(score):
         completed = tennis_set_complete(home, away, set_games)
         if completed:
@@ -591,12 +590,8 @@ def _score_advantage(score, set_games: int, first_serve: str) -> tuple[int, int 
         elif index < len(score) - 1:
             return None
         # 抢七决定局影响下一盘的发球顺序。净破发只统计普通局。
-        tiebreak_won_by_home = home == tiebreak + 1 and away == tiebreak
-        tiebreak_won_by_away = away == tiebreak + 1 and home == tiebreak
-        regular_games = home + away - int(tiebreak_won_by_home or tiebreak_won_by_away)
         home_serves_first = (first_serve == "home") == (total_games % 2 == 0)
-        home_service_games = (regular_games + int(home_serves_first)) // 2
-        net_breaks += home - int(tiebreak_won_by_home) - home_service_games
+        net_breaks += home_net_breaks(home, away, set_games, home_serves_first=home_serves_first)
         total_games += home + away
     return net_sets, net_breaks if first_serve in {"home", "away"} else None
 

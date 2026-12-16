@@ -167,7 +167,38 @@ def test_snapshot_is_shared_until_active_selection_changes(monkeypatch):
     assert registry.get_for("p", "ATP", "Tennis", snapshot=updated) is second
     assert decisions == [1, 2]
     assert not errors
-
     registry.unregister_sport("Tennis")
     assert registry.selection_snapshot() == {}
     assert updated == {scope: "second"}
+
+
+def test_parallel_candidates_are_validated_and_use_the_winning_binding(monkeypatch):
+    registry = StrategyRegistry()
+    scope = "sport:Tennis"
+    strategies = {}
+    for sid in ("a", "b", "c"):
+        strategy = _stub_strategy(scope)
+        strategy.metadata["id"] = sid
+        strategies[sid] = strategy
+        registry.add_definition(strategy)
+    registry.register_sport("Tennis", strategies["a"])
+    registry.register_competition_pm("atp", strategies["c"])
+    monkeypatch.setitem(registry_module._DECISIONS, "candidates", BindingDecision(
+        lambda params, ids: {},
+        lambda result, active, data, params: ("c", data),
+    ))
+    for params in ({}, {"strategy_ids": ["b"]}, {"strategy_ids": ["a", "unknown"]}):
+        with pytest.raises(ValueError, match="strategy_ids"):
+            registry.configure_decision(
+                scope, "a", {"type": "candidates", "params": params}, require_candidates=True,
+            )
+    registry.configure_decision(
+        scope, "a", {"type": "candidates", "params": {"strategy_ids": ["a", "b"]}},
+        require_candidates=True,
+    )
+    assert registry.paper_candidates("p", "ATP", "Tennis", competition_pm="atp") == (strategies["c"],)
+    assert registry.paper_candidates("p", "ATP", "Tennis") == (strategies["a"], strategies["b"])
+    errors = []
+    registry.apply_result(MatchOutcome(1, "home", "FLASHSCORE", 1, (("p", "ATP", "Tennis"),)), errors.append)
+    assert errors and "outside binding candidates" in errors[0]
+    assert registry.get_for("p", "ATP", "Tennis") is strategies["a"]

@@ -75,7 +75,7 @@ class PaperStore:
                 if removed.exists():
                     removed.unlink()
                     _LOG.info("PaperStore reset: removed %s", removed)
-        self._db = sqlite3.connect(db_path, check_same_thread=False)
+        self._db = sqlite3.connect(":memory:" if path == ":memory:" else db_path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.executescript(
             """
@@ -211,7 +211,9 @@ class PaperStore:
         self._db.commit()
         return cursor.rowcount > 0
 
-    def fill(self, order_id: str, price: float, trade: dict[str, Any]) -> dict[str, Any] | None:
+    def fill(
+        self, order_id: str, price: float, trade: dict[str, Any], *, commission: float = 0.0,
+    ) -> dict[str, Any] | None:
         order = self.order(order_id)
         if order is None or order["status"] != "LIVE":
             return None
@@ -238,6 +240,7 @@ class PaperStore:
             new_size = old_size - sold
             new_cost = max(0.0, old_cost - sold * avg_cost)
             balance += qty * price
+        balance -= commission
 
         self._db.execute(
             "UPDATE orders SET status = 'MATCHED', size_matched = original_size WHERE id = ?",
@@ -285,6 +288,22 @@ class PaperStore:
                 "negative_risk": False,
             })
         return result
+
+    def settle_market(self, market: str, payouts: dict[str, float]) -> None:
+        """结算进程内模拟市场，同时释放该市场挂单占用。"""
+        with self._db:
+            for token_id, price in payouts.items():
+                self._db.execute(
+                    """UPDATE metadata SET value = CAST(value AS REAL) + COALESCE(
+                        (SELECT size * ? FROM positions WHERE market = ? AND asset_id = ?), 0
+                    ) WHERE key = 'balance'""",
+                    (price, market, token_id),
+                )
+            self._db.execute("DELETE FROM positions WHERE market = ?", (market,))
+            self._db.execute(
+                "UPDATE orders SET status = 'CANCELED' WHERE market = ? AND status = 'LIVE'",
+                (market,),
+            )
 
     def balance_units(self) -> int:
         row = self._db.execute("SELECT value FROM metadata WHERE key = 'balance'").fetchone()
@@ -668,7 +687,10 @@ class PolymarketPaperExchange:
             return None
         match_price = float(taker_price) if immediate else float(order["price"])
         trade = self._trade_event(order, float(match_price), immediate=immediate)
-        if self.store.fill(order["id"], float(match_price), trade) is None:
+        commission = self._fill_commission(order, match_price, immediate=immediate)
+        if commission:
+            trade["commission"] = commission
+        if self.store.fill(order["id"], float(match_price), trade, commission=commission) is None:
             return None
         _LOG.info(
             "PAPER_MATCH order_id=%s token_id=%s liquidity=%s limit=%s quote=%s fill=%s",
@@ -680,6 +702,9 @@ class PolymarketPaperExchange:
             match_price,
         )
         return trade
+
+    def _fill_commission(self, order, price: float, *, immediate: bool) -> float:
+        return 0.0
 
     async def _match_resting_orders(
         self,

@@ -86,6 +86,7 @@ from src.arbitrage.strategy.actions.commission_gate import CommissionGateAction
 from src.arbitrage.strategy.actions.consecutive_trigger_gate import ConsecutiveTriggerGateAction
 from src.arbitrage.strategy.actions.current_set_game_selection import CurrentSetGameSelectionAction
 from src.arbitrage.strategy.actions.dash_gate import DashGateAction
+from src.arbitrage.strategy.actions.break_gate import BreakGateAction
 from src.arbitrage.strategy.actions.game_count import GameCountAction
 from src.arbitrage.strategy.actions.latest_consecutive_trigger import LatestConsecutiveTriggerAction
 from src.arbitrage.strategy.actions.latest_score import LatestScoreAction
@@ -185,6 +186,7 @@ def register_builtin_checks_and_actions() -> None:
     register_action("set_selection", SetSelectionAction)
     register_action("current_set_game_selection", CurrentSetGameSelectionAction)
     register_action("game_count", GameCountAction)
+    register_action("break_gate", BreakGateAction)
     register_action("same_set", SameSetAction)
     register_action("trend_gate", TrendGateAction)
     register_action("trigger_count", TriggerCountAction)
@@ -270,8 +272,8 @@ def validate_venue_enablement(cfg: ArbConfig) -> None:
     if not enabled_sports_client_ids(cfg):
         raise ConfigError("sports_status data source must be enabled for PMSPORTS event anchor")
     config_dispatcher.validate_execution_config(cfg)
-    if cfg.execution.mode == "paper" and "POLYMARKET" not in enabled:
-        raise ConfigError("execution.mode=paper requires venues.polymarket.enabled=true")
+    if cfg.execution.mode in {"paper", "live|paper"} and "POLYMARKET" not in enabled:
+        raise ConfigError(f"execution.mode={cfg.execution.mode} requires venues.polymarket.enabled=true")
 
 
 def enabled_runtime_venues(cfg: ArbConfig) -> tuple[str, ...]:
@@ -396,6 +398,13 @@ def add_actors(
         to_arbitrage_params(cfg),
         log_evaluations=strategy_config.log_evaluations,
     )
+    if cfg.execution.mode == "live|paper" and cfg.strategy.enabled:
+        from src.arbitrage.paper.parallel import ParallelPaper
+
+        router.paper = ParallelPaper(
+            router, registry, pair_registry, cfg.execution.paper,
+            lambda: node.kernel.risk_engine._params, risk_overrides, loop,
+        )
     node.trader.add_actor(router)
     for strategy_id, definition in sorted(registry.definitions().items()):
         order_id_tag = sha256(strategy_id.encode()).hexdigest()[:16]

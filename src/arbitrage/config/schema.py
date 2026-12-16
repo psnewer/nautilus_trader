@@ -177,6 +177,7 @@ class StrategyBindingConfig(ConfigStruct):
     scope: str
     strategy_id: str
     decision: dict | None = None
+    switch_strategy: str | None = None
 
 
 class StrategySectionConfig(ConfigStruct):
@@ -213,12 +214,13 @@ class PaperExecutionConfig(ConfigStruct):
     port: int = 8765
     database_path: str = "var/polymarket-paper.sqlite3"
     starting_balance: float = 10_000.0
+    runtime_prior: bool = False
     # reset=True:paper server 建库前删旧 SQLite(含 -wal/-shm),账本只含当次运行。
     reset: bool = False
 
 
 class ExecutionSectionConfig(ConfigStruct):
-    # live=真实执行；paper=PM 私有执行协议改连本地 paper 服务。
+    # live=真实执行；paper=PM 改连本地服务；live|paper=实盘与进程内模拟并行。
     mode: str = "live"
     paper: PaperExecutionConfig = msgspec.field(default_factory=PaperExecutionConfig)
     tracking_timeout_sec: float = 30.0

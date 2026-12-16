@@ -323,6 +323,11 @@ Market WS，不提供轮询周期配置。本地服务协议、撮合与
 `paper.reset` 默认 `false`；设为 `true` 时，paper server 每次启动前清空 SQLite 主库及
 WAL/SHM，并按 `starting_balance` 建立空账本。
 
+`execution.mode="live|paper"` 同时启用实盘与进程内 PM 模拟。模拟读取
+`execution.paper.starting_balance` 作为每个策略的初始余额。
+`execution.paper.runtime_prior` 默认 `false`，用于选择实盘成交是否参与该策略的对照结果。
+并跑的撮合、资金和结果口径见 [Paper §8](../paper/architecture.md#8-实盘与模拟并跑)。
+
 ---
 
 ## 4. Env 变量(凭证字段唯一通道,Q23)
@@ -602,7 +607,7 @@ def to_strategy_registry(cfg: ArbConfig) -> StrategyRegistry:
 
 `cfg.strategy.enabled=false` 时返回空 Registry，公共行情由 `StrategyRouter` 维护。
 
-Binding 可填 `decision: {"type": "...", "params": {...}}`。装载器校验 scope 别名归一后是否重复、函数是否注册、参数及策略引用。函数注册和状态契约见 [Strategy §3.3.1](../strategy/architecture.md#331-动态策略绑定2026-12-12已实现)。
+Binding 可填 `decision: {"type": "...", "params": {...}}`。装载器校验 scope 别名归一后是否重复、函数是否注册、参数及策略引用。并跑模式的动态 binding 必须在 `decision.params.strategy_ids` 列出所有候选，包含初始 `strategy_id`。配置了候选时，选策函数只能返回列表中的 ID。动态 binding 可选 `switch_strategy`，值为已声明的策略 ID。函数注册、选策和接管规则见 [Strategy §3.3.1](../strategy/architecture.md#331-动态策略绑定2026-12-12已实现)。
 
 **错误路径**:Check/Action `type` 不在 registry → `ConfigError(unknown check type: ...)`;Check/Action
 `params` 传入目标构造器不支持的字段 → `ConfigError(invalid params for ...)`;binding 引用未知 strategy_id → `ConfigError`。

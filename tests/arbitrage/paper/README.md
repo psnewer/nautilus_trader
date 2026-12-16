@@ -1,5 +1,7 @@
 # Paper execution 测试
 
+- **paper-parallel-1**。在同一场上绑定 A/B，分别以两种 `runtime_prior` 运行，切换实盘策略并重复输入一条实盘成交。分别让 B 在已有模拟持仓和仅有模拟挂单时切入实盘，验证清空前只计模拟、清空后只纳入后续实盘成交。同时核对终场释放仓位及含手续费盈亏。验收见 `test_parallel_paper_fans_out_switches_source_and_settles`。
+
 详细设计：`docs/arbitrage/architectures/paper/architecture.md`。
 
 ## paper-1：本地账本与回执 schema

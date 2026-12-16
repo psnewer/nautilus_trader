@@ -211,12 +211,18 @@ class StrategyRegistry:
 - 每场 eviction 释放该场的路由状态。绑定的活动策略和私有统计继续跨场保留。私有数据的窗口或清理方式由决策函数定义。
 - 移除绑定或销毁 Registry 时，释放对应运行状态。重启后按配置重新初始化。
 
-**按比赛保留策略**
+**按比赛保留策略（省略 `switch_strategy`）**
 
 - 当前无挂单且从未持仓的比赛，从下一次评估调度开始读取新选择。已调度的一轮保留其策略快照。
 - 本场出现有效挂单或首次形成仓位时，按 `game_id` 保存当时的绑定选策快照。有挂单期间继续使用该快照。所有挂单未成交即撤销、拒绝或过期，且本场从未持仓时，释放快照，下一轮恢复读取 binding。只要本场曾经持仓，快照就保留到赛事清理，即使仓位已经平掉。
 - 同场多个市场按各自的 scope 优先级在这份快照中查找。新计划在执行前检查场次归属。发送后、交易所回报前临时保留快照约束后续提交，首次确认有挂单或成交后才用于路由。全部失败或取消且从未持仓时释放。已有挂单的成交终态树、撤单及仓位补偿按本场保留的策略处理。
 - 首次匹配时从 NT Cache 中可归属到现有实例的活动挂单和仓位恢复场次状态。完整场次快照仅保存在进程内。
+
+**配置 `switch_strategy` 时的换策**
+
+- 只读取该 pair 命中的 binding。选策变化后，场次仍有实际挂单或持仓时，后续实盘评估进入 `switch_strategy`。清空后下一轮读取 binding 此时选中的策略。曾持仓的历史仍可供策略树读取。
+- 已调度的计划沿当前执行链路提交。接管策略生成的撤单或指定 `position_id` 的平仓计划由订单或仓位的原 NT 实例提交。实际回报仍交给该实例，其风控参数照常生效。接管树如果生成新开仓计划，就由接管策略自身提交。
+- `live|paper` 从同一命中 scope 获取候选策略。每个候选有独立的模拟账户，实盘选策变化按 `runtime_prior` 决定成交来源。模拟记账回报与原生订单处理隔离。见 [Paper §8](../paper/architecture.md#8-实盘与模拟并跑)。
 
 #### 3.3.2 使用 NT 原生实例的事件路由（2026-12-12，已实现）
 
@@ -480,7 +486,7 @@ Condition 树,Q21 框架的"参数 first-class"特性配合 registry 实现了�
 不在 Strategy 内复制一套跨轮状态。
 
 比分门共用 common §3.4 的赛事计分规则。同一轮首次读取比分规则时由 `EvalContext` 解析，后续比分门复用。
-适用范围包括 `score_selection`、`set_selection`、`current_set_game_selection`、`game_count`、`serve_gate`、
+适用范围包括 `score_selection`、`set_selection`、`current_set_game_selection`、`game_count`、`serve_gate`、`break_gate`、
 `consecutive_trigger_gate` 和 `order_cancel`。下文的普通赛制比分示例在短盘中按对应局数执行。
 两种赛制均沿用配置中的 `tie_break` 语义。短盘刚结束且下一盘比分尚未到达时，当前盘局分和常规局发球方均不可判定。
 
@@ -557,6 +563,7 @@ derived 数据只给同树 Action 使用；套利树和补偿树分别拥有独�
 | `SetSelectionAction(standing=None, current_set_exempt=False)` | `src/arbitrage/strategy/actions/set_selection.py` | 注册名 `set_selection`。沿用 `score_selection` 的 `standing=win|draw|lose` 组合与目标 instrument 语义，但只统计已完成盘胜数，当前未完成盘的局分和抢七小分均不参与；尚无已完成盘时双方为 `draw`，比分缺失、格式非法或出现非末段未完成盘时 fail-closed。普通输入沿用 `selected_candidate`/候选池/legs-only 筛腿。`current_set_exempt=True` 时仅逐个识别本轮 SELL 平仓腿：按 `leg.position_id` 回到 Position，再沿 `opening_order_id → opening Order.arb:origin/arb:order_score` 读取开仓证据；只有 opening order 明确为 `in_game` 且其完整比分与当前 Sports 完整比分处于同一盘（盘数相同且此前各盘比分一致），该平仓腿才跳过 standing 过滤。同 pair 其它盘开仓的仓位继续正常筛选；赛前订单以及 Position/opening order/origin/开仓比分/当前比分任一缺失或非法时不豁免。参数缺失/`False` 完整保持原行为。前序 `order_cancel` 写入的定向撤单请求不使用该豁免，始终只按 `client_order_ids → open Order.instrument_id → selection_role` 过滤；无符合 standing 的订单时删除撤单请求，使本叶不形成执行计划并继续 sibling。`standing` 缺失时严格 no-op；`current_set_exempt` 只接受 boolean。**离线已验证，live-unvalidated（2026-11-07）** |
 | `CurrentSetGameSelectionAction(standing=None, tie_break=True, tier_only=False, min=None, max=None)` | `src/arbitrage/strategy/actions/current_set_game_selection.py` | 注册名 `current_set_game_selection`，放在 `actions` 中。沿用 `score_selection` 的 standing 组合、目标腿与 BUY/SELL 无关的语义、`selected_candidate`/候选池/legs-only 三形态筛腿及撤单候选放通。仅比较最新一盘的局数，不看已完成盘胜数或抢七小分；`tie_break` 缺失/`True` 时忽略括号小分，`6-6` 与 `6-6(x-y)` 都按 draw；显式 `False` 时当前盘一到 `6-6` 即整次判定 fail-closed。当前盘 `0-0` 表示尚无局分领先关系，不算 draw。若最新一段本身已构成完整盘（如 `7-5`、`6-4`、`7-6`），但下一盘 `0-0` 尚未到达，则当前盘不存在，按不可判定 fail-closed，不能拿刚结束盘冒充当前盘。`min/max` 均缺失时保持旧逻辑；配置正整数时，最新盘双方绝对局差须分别满足 `>= min` / `<= max`，两者并存要求 `min<=max`。`tier_only` 缺失/`None`/`False` 保持既有筛选；`True` 时复用 `competition_tier.lower_tier_oe_competition`，仅 OE 原始赛事名命中 Challenger/WTA/UTR/ITF 的低级别比赛执行本 Action，非低级别或无法确认低级别时直接放通。`standing` 缺失时严格 no-op；显式配置但比分/映射不可判定时 fail-closed 删除腿。参数非法时 fail-fast。**离线已验证，live-unvalidated（2026-10-25）** |
 | `GameCountAction(set, count)` | `src/arbitrage/strategy/actions/game_count.py` | 注册名 `game_count`。`set` 是从 1 开始的盘号数组，空数组时放通。当前盘命中时，按腿对应选手本盘已赢局数筛选，达到非负整数 `count` 即保留。BUY 和 SELL 使用同一选手映射。局数读取比分的最后一盘，忽略抢七小分。其他进行中的盘直接放通。缺少有效当前盘比分、上一盘已结束但新一盘比分未到或腿无法映射到选手时，筛除对应下单腿。支持 `selected_candidate`、候选池及直接 legs，撤单候选放通。 |
+| `BreakGateAction()` | `src/arbitrage/strategy/actions/break_gate.py` | 注册名 `break_gate`，无参数。在 `place_bets` 前筛掉当前进行盘净破发领先的选手腿。净破发沿用 common §3.4，前几盘只用于确定本盘首发球方。净破发持平、缺有效比分或首发球方、盘间和赛事结束时放通。接受已选候选、候选池或直接 `legs`，撤单候选放通。 |
 | `SameSetAction(limit=True)` | `src/arbitrage/strategy/actions/same_set.py` | 注册名 `same_set`，用于仓位平仓腿。Action 一经配置默认启用；`limit=False` 可显式 no-op。启用时逐腿按 `position_id → Position.opening_order_id → opening Order.arb:order_score` 取得仓位初始订单比分，并与当前 Sports 完整比分比较：盘数相同且此前各盘比分完全一致才视为仍在初始下单盘。只保留满足条件的腿；缺 position/opening order/下单比分/当前比分、坏比分或已经跨盘均 fail-closed。支持 `selected_candidate`/候选池/legs-only，撤单 candidate 放通；`limit` 非 boolean 时 fail-fast。**离线已验证，live-unvalidated（2026-10-16）** |
 | `PmQuoteLegsAction()` | `src/arbitrage/strategy/actions/pm_quote_legs.py` | 纯报价产腿 Action：要求 yes/no 各有唯一 PM instrument 与有效实时 best ask，按 `arbitrage.share` 生成完整 PM BUY legs；不判断机会率、比分或最终订单价。通用报价产腿 Action，原用于 one-side miss 后的 fallback 链首位(该 fallback 已删除,当前配置不再引用),报价不完整时写空 legs，后续 Action 自然不产单 |
 | `AdvanceMinTpSetAction(offset=1)` / `AdvanceMinSlSetAction(offset=1)` | `src/arbitrage/strategy/actions/advance_min_set.py` | 注册名分别为 `advance_min_tp_set` / `advance_min_sl_set`。命中对应撤单分支时只把本 pair 的 TP 或 SL 运行时阈值写为 `current_set + offset`，二者互不覆盖；`period=S<N>` 与 `period=TB<N>` 都取 N，缺 store/pair_registry 或其它盘号不可判定时不写。订单类型由上层 magic exposure 分支保证；`offset` 须为正整数 |

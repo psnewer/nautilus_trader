@@ -127,18 +127,17 @@ def to_polymarket_exec_client_config(cfg: ArbConfig) -> PolymarketExecClientConf
 
 def validate_execution_config(cfg: ArbConfig) -> None:
     """校验执行模式与 paper 服务的安全边界。"""
-    if cfg.execution.mode not in {"live", "paper"}:
-        raise ConfigError("execution.mode must be 'live' or 'paper'")
+    if cfg.execution.mode not in {"live", "paper", "live|paper"}:
+        raise ConfigError("execution.mode must be 'live', 'paper' or 'live|paper'")
+    paper = cfg.execution.paper
+    if cfg.execution.mode in {"paper", "live|paper"} and paper.starting_balance < 0:
+        raise ConfigError("execution.paper.starting_balance must be non-negative")
     if cfg.execution.mode != "paper":
         return
-
-    paper = cfg.execution.paper
     if paper.host not in {"127.0.0.1", "localhost"}:
         raise ConfigError("execution.paper.host must be localhost in paper mode")
     if not 1 <= paper.port <= 65_535:
         raise ConfigError("execution.paper.port must be between 1 and 65535")
-    if paper.starting_balance < 0:
-        raise ConfigError("execution.paper.starting_balance must be non-negative")
 
 
 def to_orbitexch_data_client_config(cfg: ArbConfig) -> OrbitExchDataClientConfig:
@@ -255,7 +254,7 @@ def to_strategy_registry(cfg: ArbConfig) -> StrategyRegistry:
     """
     if not cfg.strategy.enabled:
         return StrategyRegistry()
-    return build_strategy_registry(cfg.strategy)
+    return build_strategy_registry(cfg.strategy, require_candidates=cfg.execution.mode == "live|paper")
 
 
 # ─── ArbContext / Risk / Debug ────────────────────────────────────────────

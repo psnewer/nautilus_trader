@@ -234,6 +234,11 @@ class StrategyEvaluator(Strategy):
 
     def on_order_filled(self, event: OrderFilled) -> None:
         """完整成交进入可配置终态树；部分成交等待后续终态。"""
+        if self._router.paper is not None:
+            try:
+                self._router.paper.live_fill(self._definition, event, self.cache)
+            except Exception as exc:
+                self._log.error(f"Paper comparison fill failed: order={event.client_order_id} error={exc!r}")
         order = self.cache.order(event.client_order_id)
         if order is None or order.status != OrderStatus.FILLED:
             return
@@ -381,7 +386,9 @@ class StrategyEvaluator(Strategy):
             "in_game_position_store": self._in_game_position_store,
             "positions_digest": positions_digest,
             "submitter": submitter,
-            "pair_order_canceler": self._make_pair_order_canceler(),
+            "pair_order_canceler": (
+                self._make_pair_order_canceler(request) if request.handover else self._make_pair_order_canceler()
+            ),
             "portfolio": self._portfolio,
             "strategy_defaults": self._strategy_defaults(),
             "event_name": request.event_name,
@@ -458,7 +465,11 @@ class StrategyEvaluator(Strategy):
                 if raw_id is None:
                     continue
                 position = self.cache.position(PositionId(str(raw_id)))
-                if position is None or position.strategy_id != self.id:
+                if position is None or (
+                    position.strategy_id != self.id and (
+                        not request.handover or self._router.evaluator_for_owner(position.strategy_id) is None
+                    )
+                ):
                     self._log.warning(f"Execution plan skipped: position {raw_id} is outside {self.id}")
                     return
         if not self._router.begin_plan(request):
@@ -532,9 +543,23 @@ class StrategyEvaluator(Strategy):
             if request is None or request.snapshot is None:
                 self.submit_order(order, **kwargs)
                 return
+            owner = self
+            if request.handover and (position_id := kwargs.get("position_id")) is not None:
+                position = self.cache.position(position_id)
+                if position is None:
+                    return
+                owner = self._router.evaluator_for_owner(position.strategy_id)
+                if owner is None:
+                    return
+                if owner is not self:
+                    order = owner.order_factory.limit(
+                        instrument_id=order.instrument_id, order_side=order.side,
+                        quantity=order.quantity, price=order.price, time_in_force=order.time_in_force,
+                        post_only=order.is_post_only, tags=order.tags, client_order_id=order.client_order_id,
+                    )
             self._router.track_submission(request, order.client_order_id)
             try:
-                self.submit_order(order, **kwargs)
+                owner.submit_order(order, **kwargs)
             finally:
                 if self.cache.order(order.client_order_id) is None:
                     self._router.submission_failed(request, order.client_order_id)
@@ -562,7 +587,7 @@ class StrategyEvaluator(Strategy):
         raw_ts = getattr(state, "ts_event", None)
         return score, int(raw_ts) if raw_ts is not None else None
 
-    def _make_pair_order_canceler(self):
+    def _make_pair_order_canceler(self, request=None):
         """返同步 callable：重读 pair open orders，并作为同组 NT CancelOrder 送入 barrier。"""
         def cancel(pair_id: str, client_order_ids: tuple[str, ...] = ()) -> int:
             targets = set(client_order_ids)
@@ -578,8 +603,13 @@ class StrategyEvaluator(Strategy):
                     else InstrumentId.from_str(str(raw_instrument_id))
                 )
                 for order in self.cache.orders_open(instrument_id=instrument_id) or ():
+                    owner = self
                     if getattr(self, "_definition", None) is not None and order.strategy_id != self.id:
-                        continue
+                        if request is None or not request.handover:
+                            continue
+                        owner = self._router.evaluator_for_owner(order.strategy_id)
+                        if owner is None:
+                            continue
                     client_order_id = str(getattr(order, "client_order_id", "") or "")
                     if targets and client_order_id not in targets:
                         continue
@@ -587,15 +617,15 @@ class StrategyEvaluator(Strategy):
                     if key in seen:
                         continue
                     seen.add(key)
-                    orders.append(order)
+                    orders.append((order, owner))
             expected = tuple(
                 str(getattr(order, "client_order_id", "") or "")
-                for order in orders
+                for order, _ in orders
             )
             opportunity_id = new_opportunity_id()
-            for order in orders:
+            for order, owner in orders:
                 cancel_key = str(getattr(order, "client_order_id", "") or "")
-                self.cancel_order(
+                owner.cancel_order(
                     order,
                     params=cancel_params_from_meta(
                         CancelOpportunityMeta(

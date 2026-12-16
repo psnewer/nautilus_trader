@@ -1,5 +1,8 @@
 # strategy 测试
 
+- **strategy-4.framework.switch**。有挂单时将动态 binding 从 A 选为 B，后续评估走接管策略。清空前分别保持 B 或再选 C。清空后直接走最新选择，旧的已调度计划仍可开始执行。验收见 `test_switch_strategy_routes_inventory_then_returns_to_latest_selection`。
+- **strategy-4.framework.switch-owner**。创建归属 A 的挂单和仓位，让接管策略执行撤单和平仓计划。通过本地消息端点核对撤单命令、平仓订单和仓位 ID 的归属。验收见 `test_switch_strategy_preserves_native_owner_for_close_and_cancel`。
+
 对应章节: `refactor.md §5.4 / Q21`;详细设计 `architectures/strategy/architecture.md`(Q21 锁定 2026-05-24)
 
 **Q21 框架锁定(2026-05-24)**:Strategy 不再是单体决策类,而是 **scope-priority + condition tree + 套利/补救并行** 框架。架构详细设计见 `architectures/strategy/architecture.md`(标准 7 节)；所需策略语义已落到当前 Check / Action，迁移前 services 实现已删除。
@@ -1174,6 +1177,12 @@ Strategy 的 debug 是**配置 vs 配置**(prod Strategy / dbg Strategy 同 scop
 - 前置与输入。从 launcher 注册表加载 `{"type":"game_count","params":{"set":[1,3],"count":3}}`，为两个选手构造 BUY/SELL 候选腿。
 - 步骤与期望。第三盘比分为 `6-4, 4-6, 1-3` 时只保留客方腿，客方恰好达到 3 局。第二盘原样放通。抢七只比较局数，缺有效当前盘时拦截下单腿，撤单候选放通。
 - 验收。`test_action_game_count.py` 覆盖注册、盘号选择、门槛边界、三种候选输入和参数校验。
+
+### strategy-4.sports.9 当前盘净破发门槛 `break_gate`
+
+- 前置与输入。从 launcher 加载 `{"type":"break_gate"}`，输入两名选手的腿、比分和首发球方。
+- 步骤与期望。区分保发领先和净破发领先并筛掉后者。检查跨盘发球顺序、Next 四局制、抢七、盘间和缺发球数据的场景，撤单候选继续通过。
+- 验收。`test_action_break_gate.py` 覆盖三种腿输入和上述比分场景。
 
 ## strategy-4.30:one_side_rebate 近价挂单撤单补偿
 

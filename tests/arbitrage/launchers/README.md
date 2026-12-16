@@ -1,5 +1,7 @@
 # launchers 测试
 
+- **launcher-parallel-1**。启用 `live|paper`，构建配置与模拟节点。验收 PM ExecClient 仍指向实盘、路由已装配并跑组件、原生策略注册数量按配置确定。见 `test_parallel_mode_keeps_real_pm_execution_endpoint` 和 `test_parallel_mode_attaches_paper_to_registered_router`。
+
 对应章节: `refactor.md #45`(slice 6);详细设计 `architectures/_cross-cutting/configuration.md §5.5`。
 
 ## Slice 6 落地(2026-05-28 #45)

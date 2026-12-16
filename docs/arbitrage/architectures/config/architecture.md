@@ -8,3 +8,5 @@ dispatcher 或 paper 字段，避免两份详细设计漂移。Paper 执行的�
 [`../paper/architecture.md`](../paper/architecture.md)。
 
 策略绑定的 `decision` 注册接口及运行状态见 [Strategy §3.3.1](../strategy/architecture.md#331-动态策略绑定2026-12-12已实现)。
+并跑模式与换策字段见 [配置 §3.1](../_cross-cutting/configuration.md#31-execution-mode) 和
+[配置 §7.5](../_cross-cutting/configuration.md#75-dispatcher-串起-strategies--bindings)。

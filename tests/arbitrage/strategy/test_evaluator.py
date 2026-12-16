@@ -579,6 +579,7 @@ def test_order_filled_callback_only_dispatches_full_fill():
     partial = _terminal_order(status=OrderStatus.PARTIALLY_FILLED, filled_qty=2.0)
     dispatched = MagicMock()
     fake = SimpleNamespace(
+        _router=SimpleNamespace(paper=None),
         cache=SimpleNamespace(order=lambda coid: full),
         _dispatch_order_filled_tree=dispatched,
     )
@@ -752,6 +753,7 @@ def test_scheduled_log_includes_pair_top_of_book_values():
         "N.POLYMARKET": {"claim": "no"},
     }
     fake = SimpleNamespace(
+        paper=None,
         cache=SimpleNamespace(
             instrument=lambda iid: SimpleNamespace(info=infos[str(iid)]),
             order_book=lambda iid: books[str(iid)],
@@ -982,6 +984,106 @@ def test_submitter_uses_native_strategy_submit_order_path():
     assert command.strategy_id == StrategyId("ARB-EVAL-001")
     assert actor.cache.order(command.order.client_order_id) is command.order
     assert actor.cache.orders_open(instrument_id=instrument.id) == []
+
+
+@pytest.mark.parametrize("latest", ["next", "later"])
+def test_switch_strategy_routes_inventory_then_returns_to_latest_selection(monkeypatch, latest):
+    from src.arbitrage.matching.events import MatchOutcome
+    from src.arbitrage.strategy import registry as registry_module
+    from src.arbitrage.strategy.registry import BindingDecision
+    from src.arbitrage.strategy.router import _GameSelection
+
+    _, router, pairs, registry, _, _ = _harness()
+    for sid in ("initial", "next", "later", "handover"):
+        definition = _strategy(False, False)
+        definition.metadata["id"] = sid
+        registry.add_definition(definition)
+    registry.register_sport("Tennis", registry.definitions()["initial"])
+    monkeypatch.setitem(registry_module._DECISIONS, "switch_test", BindingDecision(
+        lambda params, ids: {},
+        lambda outcome, active, data, params: ("next" if outcome.game_id == 1 else latest, data),
+    ))
+    registry.configure_decision(
+        "sport:Tennis", "initial", {"type": "switch_test"},
+        switch_strategy="handover",
+    )
+    pairs.register("p", [], game_id=123)
+    snapshot = registry.selection_snapshot()
+    state = _GameSelection(snapshot, resting_orders={"open"}, had_position=True)
+    router._game_selections[123] = state
+    old_request = router.make_request("p", "Tennis", "ATP", "SportsGameUpdate")
+    assert old_request.strategy.metadata["id"] == "initial"
+    registry.apply_result(
+        MatchOutcome(1, "home", "FLASHSCORE", 1, ((None, "ATP", "Tennis"),)), pytest.fail,
+    )
+    handover = router.make_request("p", "Tennis", "ATP", "SportsGameUpdate")
+    assert handover.handover and handover.strategy.metadata["id"] == "handover"
+    assert router.begin_plan(old_request)
+    router.finish_plan(old_request)
+    registry.apply_result(
+        MatchOutcome(2, "away", "FLASHSCORE", 2, ((None, "ATP", "Tennis"),)), pytest.fail,
+    )
+    assert router.make_request("p", "Tennis", "ATP", "SportsGameUpdate").handover
+    state.resting_orders.clear()
+    request = router.make_request("p", "Tennis", "ATP", "SportsGameUpdate")
+    assert not request.handover
+    assert request.strategy.metadata["id"] == latest
+
+
+def test_switch_strategy_preserves_native_owner_for_close_and_cancel():
+    from nautilus_trader.model.enums import OmsType
+    from nautilus_trader.model.identifiers import PositionId
+    from nautilus_trader.model.position import Position
+    from nautilus_trader.test_kit.stubs.events import TestEventStubs
+    from src.arbitrage.strategy.router import EvaluationRequest
+    from tests.arbitrage.risk._factories import pm_instrument
+
+    owner, router, pairs, registry, loop, _ = _harness()
+    instrument = pm_instrument("ATP", "home")
+    owner.cache.add_instrument(instrument)
+    pairs.register("p", [instrument.id], game_id=123)
+    definition = _strategy(False, False)
+    definition.metadata["id"] = "handover"
+    manager = StrategyEvaluator(
+        StrategyEvaluatorConfig(order_id_tag="002"),
+        _RuntimeDeps(pairs, registry, object(), lambda _: False, loop, router, definition=definition),
+    )
+    manager.register(
+        trader_id=TraderId("T-000"), portfolio=owner.portfolio, cache=owner.cache,
+        msgbus=owner.msgbus, clock=owner.clock,
+    )
+    manager.start()
+    router.add_evaluator("handover", manager)
+    submits, cancels = [], []
+    owner.msgbus.register(endpoint="RiskEngine.execute", handler=submits.append)
+    owner.msgbus.register(endpoint="ExecEngine.execute", handler=cancels.append)
+    order_spec = {"instrument_id": instrument.id, "side": "BUY", "qty": 7, "price": 0.42}
+    _run(owner._make_submitter()(order_spec))
+    order = submits[0].order
+    for event in (TestEventStubs.order_submitted(order), TestEventStubs.order_accepted(order)):
+        order.apply(event)
+        owner.cache.update_order(order)
+
+    request = EvaluationRequest(
+        "p", "SportsGameUpdate", definition, game_id=123, snapshot={},
+        switch_enabled=True, handover=True,
+    )
+    assert manager._make_pair_order_canceler(request)("p") == 1
+    assert cancels[0].strategy_id == owner.id
+    assert cancels[0].client_order_id == order.client_order_id
+
+    position_id = PositionId("POSITION-PM")
+    fill = TestEventStubs.order_filled(order, instrument, position_id=position_id)
+    owner.cache.add_position(Position(instrument, fill), OmsType.NETTING)
+    close = ExecutionPlan.submit("p", [PreparedOrder(
+        spec={**order_spec, "side": "SELL", "position_id": position_id},
+        venue="POLYMARKET", role="yes",
+    )])
+    _run(manager._dispatch_plan(request, close, manager._make_submitter(request), None, "compensation"))
+    assert submits[-1].strategy_id == owner.id
+    assert submits[-1].order.strategy_id == owner.id
+    assert submits[-1].position_id == position_id
+    assert len(submits) == 2
 
 
 def test_submitter_tags_latest_sports_score_at_order_creation():

@@ -1,5 +1,7 @@
 # config 测试
 
+- **config-parallel-1**。使用 `live|paper` 构建节点配置，校验 PM 实盘端点和 `runtime_prior`；带动态绑定时校验候选包含初始策略且没有未知 ID。验收见 launcher 与 Strategy Registry 测试。
+
 对应章节: `refactor.md #41`(Q22-Q27 锁定);详细设计 `architectures/_cross-cutting/configuration.md`。
 
 2026-07-23 #271 后，legacy WebGateway `default_config.json` 及管理脚本已删除；

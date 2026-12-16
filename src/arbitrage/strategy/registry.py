@@ -55,6 +55,7 @@ class _DecisionState:
     params: dict
     strategy_id: str
     data: dict
+    candidates: tuple[str, ...] | None
 
 
 class StrategyRegistry:
@@ -67,6 +68,7 @@ class StrategyRegistry:
         self._by_sport: dict[str, Strategy] = {}
         self._catalog: dict[str, Strategy] = {}
         self._decisions: dict[str, _DecisionState] = {}
+        self._switch_strategies: dict[str, Strategy] = {}
         self._selection_snapshot: Mapping[str, str] = MappingProxyType({})
 
     # ── 挂载 ────────────────────────────────────────────────────────
@@ -99,6 +101,7 @@ class StrategyRegistry:
         self._unregister_decision(f"sport:{sport}")
 
     def _unregister_decision(self, scope: str) -> None:
+        self._switch_strategies.pop(scope, None)
         if self._decisions.pop(scope, None) is not None:
             self._refresh_selection_snapshot()
 
@@ -109,7 +112,10 @@ class StrategyRegistry:
     def add_definition(self, strategy: Strategy) -> None:
         self._catalog[strategy.metadata["id"]] = strategy
 
-    def configure_decision(self, scope: str, initial_strategy_id: str, spec: dict) -> None:
+    def configure_decision(
+        self, scope: str, initial_strategy_id: str, spec: dict, *,
+        switch_strategy: str | None = None, require_candidates: bool = False,
+    ) -> None:
         if not isinstance(spec, dict) or set(spec) - {"type", "params"}:
             raise ValueError("decision must contain type and optional params")
         name = spec.get("type")
@@ -118,6 +124,18 @@ class StrategyRegistry:
             raise ValueError(f"unknown binding decision: {name!r}")
         if not isinstance(params, dict):
             raise ValueError("decision params must be a dictionary")
+        candidates = params.get("strategy_ids")
+        if ("strategy_ids" in params or require_candidates) and (
+            not isinstance(candidates, list)
+            or any(not isinstance(sid, str) or sid not in self._catalog for sid in candidates)
+            or initial_strategy_id not in candidates
+            or len(set(candidates)) != len(candidates)
+        ):
+            raise ValueError("decision.params.strategy_ids must list unique known IDs including strategy_id")
+        if switch_strategy is not None and (
+            not isinstance(switch_strategy, str) or switch_strategy not in self._catalog
+        ):
+            raise ValueError(f"unknown switch_strategy: {switch_strategy!r}")
         function = _DECISIONS[name]
         data = function.initialize(deepcopy(params), frozenset(self._catalog))
         if not isinstance(data, dict):
@@ -125,7 +143,12 @@ class StrategyRegistry:
         previous = self._decisions.get(scope)
         self._decisions[scope] = _DecisionState(
             function, deepcopy(params), initial_strategy_id, deepcopy(data),
+            tuple(candidates) if candidates is not None else None,
         )
+        if switch_strategy is None:
+            self._switch_strategies.pop(scope, None)
+        else:
+            self._switch_strategies[scope] = self._catalog[switch_strategy]
         if previous is None or previous.strategy_id != initial_strategy_id:
             self._refresh_selection_snapshot()
 
@@ -156,6 +179,8 @@ class StrategyRegistry:
                 )
                 if not isinstance(strategy_id, str) or strategy_id not in self._catalog:
                     raise ValueError(f"unknown strategy_id returned: {strategy_id!r}")
+                if state.candidates is not None and strategy_id not in state.candidates:
+                    raise ValueError(f"strategy_id outside binding candidates: {strategy_id!r}")
                 if not isinstance(data, dict):
                     raise ValueError("decision must return a dictionary as data")
                 state.data = deepcopy(data)
@@ -176,7 +201,7 @@ class StrategyRegistry:
             f"sport:{sport}" if sport is not None else None,
         )
 
-    def decision_scope(self, pair_id, competition, sport, *, competition_pm=None) -> str | None:
+    def _binding(self, pair_id, competition, sport, competition_pm):
         scopes = self._scope_keys(pair_id, competition, sport, competition_pm)
         for key, scope, bindings in zip(
             (pair_id, competition_pm, competition, sport),
@@ -185,8 +210,26 @@ class StrategyRegistry:
             strict=True,
         ):
             if key in bindings:
-                return scope if scope in self._decisions else None
-        return None
+                return scope, bindings[key]
+        return None, None
+
+    def decision_scope(self, pair_id, competition, sport, *, competition_pm=None) -> str | None:
+        scope, _ = self._binding(pair_id, competition, sport, competition_pm)
+        return scope if scope in self._decisions else None
+
+    def switch_strategy(self, scope: str | None) -> Strategy | None:
+        return self._switch_strategies.get(scope)
+
+    @property
+    def has_switch_strategies(self) -> bool:
+        return bool(self._switch_strategies)
+
+    def paper_candidates(self, pair_id, competition, sport, *, competition_pm=None) -> tuple[Strategy, ...]:
+        scope, initial = self._binding(pair_id, competition, sport, competition_pm)
+        decision = self._decisions.get(scope)
+        if decision is not None and decision.candidates is not None:
+            return tuple(self._catalog[sid] for sid in decision.candidates)
+        return (initial,) if initial is not None else ()
 
     # ── 查询(Q21-a 挂载锁定)──────────────────────────────────────
     def get_for(
@@ -200,18 +243,9 @@ class StrategyRegistry:
     ) -> Strategy | None:
         """按 scope 优先级选策，挂了就锁定本 scope，不降级。
         都没挂返 None(evaluator 端 no-op)。"""
-        keys = self._scope_keys(pair_id, competition, sport, competition_pm)
-        for key, scope, bindings in zip(
-            (pair_id, competition_pm, competition, sport),
-            keys,
-            (self._by_pair, self._by_competition_pm, self._by_competition, self._by_sport),
-            strict=True,
-        ):
-            if key is None or key not in bindings:
-                continue
-            if snapshot is not None and scope in snapshot:
-                return self._catalog[snapshot[scope]]
-            if snapshot is None and scope in self._decisions:
-                return self._catalog[self._decisions[scope].strategy_id]
-            return bindings[key]
-        return None
+        scope, initial = self._binding(pair_id, competition, sport, competition_pm)
+        if snapshot is not None and scope in snapshot:
+            return self._catalog[snapshot[scope]]
+        if snapshot is None and scope in self._decisions:
+            return self._catalog[self._decisions[scope].strategy_id]
+        return initial

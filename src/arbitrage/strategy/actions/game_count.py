@@ -32,17 +32,7 @@ class GameCountAction(Action):
                 return []
             return [leg for leg in legs if _side_role(ctx, leg, pair_roles) in eligible_roles]
 
-        selected = ctx.scratch.get("selected_candidate")
-        if isinstance(selected, dict):
-            if selected.get("cancel_pair_orders"):
-                return
-            legs = keep_legs(selected.get("legs"))
-            ctx.scratch["selected_candidate"] = {**selected, "legs": legs}
-            ctx.scratch["legs"] = legs
-        elif "candidates" in ctx.scratch:
-            ctx.scratch["candidates"] = _filter_candidates(ctx.scratch["candidates"], keep_legs)
-        elif isinstance(ctx.scratch.get("legs"), list):
-            ctx.scratch["legs"] = keep_legs(ctx.scratch["legs"])
+        filter_scratch_legs(ctx, keep_legs)
 
     def _eligible_roles(self, ctx: EvalContext) -> frozenset[str] | None:
         if not self._sets:
@@ -58,6 +48,21 @@ class GameCountAction(Action):
         return frozenset(
             role for role, games in (("home", home), ("away", away)) if games >= self._count
         )
+
+
+def filter_scratch_legs(ctx: EvalContext, keep_legs) -> None:
+    """筛选当前候选形态中的腿，保留撤单计划。"""
+    selected = ctx.scratch.get("selected_candidate")
+    if isinstance(selected, dict):
+        if selected.get("cancel_pair_orders"):
+            return
+        legs = keep_legs(selected.get("legs"))
+        ctx.scratch["selected_candidate"] = {**selected, "legs": legs}
+        ctx.scratch["legs"] = legs
+    elif "candidates" in ctx.scratch:
+        ctx.scratch["candidates"] = _filter_candidates(ctx.scratch["candidates"], keep_legs)
+    elif isinstance(ctx.scratch.get("legs"), list):
+        ctx.scratch["legs"] = keep_legs(ctx.scratch["legs"])
 
 
 def _filter_candidates(candidates, keep_legs) -> list[dict]:

@@ -30,6 +30,16 @@ def tennis_tiebreak_at(set_games: int) -> int:
     return SHORT_SET_GAMES - 1 if set_games == SHORT_SET_GAMES else STANDARD_SET_GAMES
 
 
+def home_net_breaks(home: int, away: int, set_games: int, *, home_serves_first: bool) -> int:
+    """计算一盘主方相对客方的净破发，排除抢七决定局。"""
+    tiebreak = tennis_tiebreak_at(set_games)
+    home_won_tiebreak = home == tiebreak + 1 and away == tiebreak
+    away_won_tiebreak = away == tiebreak + 1 and home == tiebreak
+    regular_games = home + away - int(home_won_tiebreak or away_won_tiebreak)
+    home_service_games = (regular_games + int(home_serves_first)) // 2
+    return home - int(home_won_tiebreak) - home_service_games
+
+
 def tennis_set_complete(left: int, right: int, set_games: int) -> bool:
     """按局分判断一盘是否结束。"""
     high, low = max(left, right), min(left, right)
