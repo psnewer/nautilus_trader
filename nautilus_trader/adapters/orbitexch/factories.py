@@ -60,7 +60,7 @@ def _shared_oe_browser_manager(ctx, config) -> PlaywrightBrowserManager:
 
 
 def _oe_browser_json_fetcher(browser_manager, config):
-    """创建 OE sport/details API fetcher(与 SE discovery 对齐)。
+    """创建 OE 赛事索引和盘口 API fetcher。
 
     Discovery 不创建页面、不登录、不导航:OE API 需要的 CSRF-TOKEN cookie 由
     execution 登录写入共享 BrowserContext,这里只等它出现(最长 `config.page_timeout`),
@@ -80,6 +80,7 @@ def _oe_browser_json_fetcher(browser_manager, config):
         payload = await oe_fetch_json_with_browser_context(
             context,
             request.url,
+            method=request.method,
             params=request.params,
             body=request.body,
             timeout_ms=timeout_ms,
@@ -87,7 +88,7 @@ def _oe_browser_json_fetcher(browser_manager, config):
         if payload.get("ok") and isinstance(payload.get("json"), dict):
             return payload["json"]
         raise RuntimeError(
-            f"OE sport/details failed: status={payload.get('status')} text={payload.get('text')!r}",
+            f"OE discovery {request.method} failed: status={payload.get('status')}",
         )
 
     return _fetch

@@ -103,8 +103,8 @@ class OrbitExchInstrumentProvider(InstrumentProvider):
 
 **sport 全量发现与统一分组(2026-09-24，已落地、离线已验证)**：
 
-- OE/SE 的 `SportFilter.competitions` 省略或为空时，`sport/details` 只按 sport 请求并接受该
-  sport 下全部 Match Odds；非空时仍按当前 sport 自己的 competition 列表精确过滤。
+- SE 的 `SportFilter.competitions` 省略或为空时，`sport/details` 只按 sport 请求；非空时按当前 sport 的 competition 列表精确过滤。
+- OE 原先按 sport 查询的发现方式已在 2026-12-16 替换，现行契约见 §4.1.1。
 - OE/SE factory 不再把多个 sport 的 competitions 扁平为一个全局过滤集合，避免
   `Tennis=[]` 与 `Soccer=["EPL"]` 混用时 Tennis 被 EPL 错误过滤。
 - PM/PMSPORTS/OE/SE Provider 都消费 `competition_group_by_sport`，归一优先级为
@@ -221,6 +221,18 @@ for role, sel_id in [("home", event.home_selection_id),
 ```
 
 OE 的 `quantity` 在 adapter 外部表示 **USD stake**;`BettingInstrument.notional_value(quantity, price)` 只做数值比较,不会做货币换算。因此最小 stake 7 GBP 在 provider 中按当前 `arbitrage.fx` 写成 `min_notional = Money(7 * fx, USD)`,由 NT `_check_orders_risk_for_account` 拦截;不额外在 Risk 组件维护 `MIN_SIZE_ORBITEXCH`。若 Web 热改 `fx`,执行/余额边界会即时生效;已入 cache 的 instrument 最小值随下一轮 OE discovery 重建刷新。
+
+#### 4.1.1 OE 赛事索引发现（2026-12-16，已落地）
+
+每个已配置 sport 通过共享 BrowserContext 读取 `GET /customer/api/competition/sport/{sport_id}?showGroups=true`。
+从 `topCompetitions` / `moreCompetitions` 提取数值型赛事 ID，跳过分组标签并去重。
+`SportFilter.competitions` 非空时精确匹配赛事名；否则查全部赛事。不使用 sport 总盘口列表作为后备。
+
+每个赛事以 `POST /customer/api/sport/details`、`contextFilter=COMPETITION`、`id=赛事 ID`、
+`timeFilter=ALL` 查询赛前和赛中盘口。每 sport 最多并行四个赛事，每页 20 条；按返回的分页信息推进，
+空页、无新市场 ID 或 100 页停止。沿用 Match Odds 及选手解析，并按 `market_id` 去重。
+单赛事请求失败时记录赛事 ID 并保留其他赛事结果；索引异常或所有已选赛事都失败时，交给既有周期刷新重试。
+发现不自行登录或开页，不改变盘口订阅、下单与匹配契约。
 
 ### 4.2 周期循环(对齐 §6.8.4.5 同节奏)
 

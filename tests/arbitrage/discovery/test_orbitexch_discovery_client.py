@@ -176,9 +176,21 @@ def test_events_from_sport_details_teams_from_event_name():
 # ── OrbitExchDiscoveryClient ────────────────────────────────────
 
 
+def _index(*rows):
+    return {"topCompetitions": [{"id": "#date_Top", "name": "Top"}], "moreCompetitions": [
+        {"id": str(cid), "name": name} for cid, name in rows
+    ]}
+
+
 def test_discovery_client_with_json_fetcher():
     """json_fetcher 注入时正确调用并解析响应。"""
     async def mock_fetcher(request: OrbitExchSportDetailsRequest) -> dict:
+        if request.method == "GET":
+            assert request.url.endswith("/competition/sport/2")
+            assert request.params == {"showGroups": "true"}
+            return _index(("12850276", "Guanzate Challenger 2026"), ("12850276", "Guanzate Challenger 2026"))
+        assert request.body["contextFilter"] == "COMPETITION"
+        assert request.body["id"] == "12850276"
         return _sample_payload()
 
     async def run():
@@ -193,9 +205,15 @@ def test_discovery_client_with_json_fetcher():
 def test_discovery_client_filters_each_sport_independently():
     """空 competitions 的 Tennis 全量与 Soccer 精确过滤互不污染。"""
     async def mock_fetcher(request: OrbitExchSportDetailsRequest) -> dict:
+        if request.method == "GET":
+            if request.url.endswith("/1"):
+                return _index(("200", "EPL"), ("300", "其他赛事"))
+            return _index(("100", "ATP"))
         payload = _sample_payload()
         market = payload["marketCatalogueList"]["content"][0]
-        if request.body["id"] == "1":
+        assert request.body["id"] in {"100", "200"}
+        if request.body["id"] == "200":
+            market["marketId"] = "1.200"
             payload["sportInfo"] = {"id": "1", "name": "Soccer"}
             market["eventType"] = {"id": "1", "name": "Soccer"}
             market["competition"] = {"id": "200", "name": "EPL"}
@@ -278,6 +296,8 @@ def test_discovery_client_pagination():
 
     async def mock_fetcher(request: OrbitExchSportDetailsRequest) -> dict:
         nonlocal call_count
+        if request.method == "GET":
+            return _index(("100", "ATP"))
         call_count += 1
         if call_count == 1:
             return _full_page_payload("page1", page_size=60)
@@ -301,6 +321,8 @@ def test_discovery_client_stops_on_duplicate_markets():
 
     async def mock_fetcher(request: OrbitExchSportDetailsRequest) -> dict:
         nonlocal call_count
+        if request.method == "GET":
+            return _index(("100", "ATP"))
         call_count += 1
         # 每次都返回相同的满页 payload
         return _full_page_payload("same", page_size=60)
@@ -313,3 +335,16 @@ def test_discovery_client_stops_on_duplicate_markets():
     # 第二页无新 market_id,分页应该停止
     assert call_count == 2
     assert len(events) == 60  # 只有第一页的数据
+
+
+def test_discovery_continues_after_one_competition_fails(caplog):
+    async def fetch(request):
+        if request.method == "GET":
+            return _index(("100", "ATP"), ("200", "WTA"))
+        if request.body["id"] == "200":
+            raise TimeoutError
+        return _sample_payload()
+
+    events = asyncio.run(OrbitExchDiscoveryClient(json_fetcher=fetch).discover_events())
+    assert len(events) == 1
+    assert "competition=200" in caplog.text

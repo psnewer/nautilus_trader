@@ -106,6 +106,7 @@ async def oe_fetch_json_with_browser_context(
     context,
     url: str,
     *,
+    method: str = "POST",
     params: dict | None = None,
     body: dict | None = None,
     timeout_ms: int = 30000,
@@ -121,10 +122,12 @@ async def oe_fetch_json_with_browser_context(
     request = getattr(context, "request", None)
     if request is None:
         raise RuntimeError("OE browser context has no request API")
-    response = await request.post(
+    send = request.get if method == "GET" else request.post
+    data = {} if method == "GET" else {"data": body or {}}
+    response = await send(
         url,
         params=query,
-        data=body or {},
+        **data,
         headers={
             "accept": "application/json, text/plain, */*",
             "content-type": "application/json",

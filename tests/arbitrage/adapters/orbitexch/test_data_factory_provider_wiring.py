@@ -66,8 +66,9 @@ def test_browser_json_fetcher_waits_for_context_csrf_without_page_or_login(monke
     async def wait_for_csrf(context, *, timeout_ms):
         calls.append(("wait_for_csrf", context is BrowserManager.context, timeout_ms))
 
-    async def fetch_json(context, url, *, params, body, timeout_ms):
+    async def fetch_json(context, url, *, method, params, body, timeout_ms):
         calls.append(("fetch_json", context is BrowserManager.context, url, params, body, timeout_ms))
+        assert method == "POST"
         return {"ok": True, "json": {"marketCatalogueList": {"content": []}}}
 
     def forbidden_login(*args, **kwargs):

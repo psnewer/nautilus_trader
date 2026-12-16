@@ -128,6 +128,14 @@ pyo3 `WebSocketClient`，并复用 PM 显式代理；Gamma discovery、synthetic
 
 **验收标准**:`test_orbitexch_discovery_scraper.py::test_setup_stealth_installs_visibility_spoof_for_lazy_loaded_rows` 通过;live probe 对 Wimbledon competition 直达页从 20 rows/events 提升到 96 rows/events。
 
+### discovery-1.4.oe:OE 赛事索引发现
+
+**前置/输入**：注入索引和盘口响应，索引包含赛事、重复 ID 和分组标签；配置一项精确赛事筛选。
+**步骤/验收**：执行 `discover_events`，确认先发赛事索引 GET，再按赛事 ID POST 盘口，不请求 sport 总盘口列表；
+验证独立 sport 筛选、赛事级分页与重复页停机、盘口去重，以及单赛事失败时保留其他结果。
+实测仅运行发现组件，核对 GET/POST 路径及返回的赛事和盘口数量，不运行交易节点。
+2026-12-16 只读实测：1 次索引 GET、14 次赛事级 POST、0 次 sport 总盘口 POST，解析出 56 个盘口。
+
 ### discovery-1.4.se:SE API discovery + Provider
 
 **前置**:SE `POST /customer/api/sport/details?page={n}&size=20` fixture。

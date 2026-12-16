@@ -1,14 +1,10 @@
-"""OrbitExch sport details 发现与解析。
-
-基于 SE (SharpExch) 的 sport/details API 模式重构,替代原有的 DOM 抓取方式。
-OE 和 SE 的 API 结构几乎相同,主要差异:
-- OE 多了 `marketTypeFilter` 参数
-- OE base_url 是 `https://www.orbitexch.com`
-"""
+"""OrbitExch 赛事索引查询与赛事级 Match Odds 发现。"""
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import logging
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -45,7 +41,7 @@ class OrbitExchMarketEvent:
 
 @dataclass(frozen=True)
 class OrbitExchSportDetailsRequest:
-    """OE `sport/details` 请求描述。"""
+    """OE 赛事索引或盘口查询请求描述。"""
 
     method: str
     url: str
@@ -67,6 +63,8 @@ _DEFAULT_SPORT_IDS = {
     "american football": "6423",
 }
 _MAX_SPORT_DETAILS_PAGES = 100
+_MAX_CONCURRENT_COMPETITIONS = 4
+_LOG = logging.getLogger(__name__)
 
 
 class OrbitExchDiscoveryClient:
@@ -107,18 +105,72 @@ class OrbitExchDiscoveryClient:
                 )
                 continue
             events.extend(await self._discover_events_from_json_fetcher(sport_config))
-        return events
+        return list({event.market_id: event for event in events}.values())
 
     async def _discover_events_from_json_fetcher(self, sport_config: Any) -> list[OrbitExchMarketEvent]:
+        sport_id = _sport_id(_sport_value(sport_config))
+        targets = self._target_competitions or set(_competitions(sport_config))
+        request = OrbitExchSportDetailsRequest(
+            method="GET",
+            url=f"{self._base_url}/customer/api/competition/sport/{sport_id}",
+            params={"showGroups": "true"},
+            body={},
+            target_competitions=(),
+        )
+        index = await self._fetch(request)
+        competitions: set[str] = set()
+        for group in ("topCompetitions", "moreCompetitions"):
+            rows = index.get(group)
+            if not isinstance(rows, list):
+                raise ValueError(f"OE competition index: missing list {group} for sport {sport_id}")
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                competition_id = str(row.get("id") or "")
+                if competition_id.isdecimal() and (not targets or row.get("name") in targets):
+                    competitions.add(competition_id)
+
+        limit = asyncio.Semaphore(_MAX_CONCURRENT_COMPETITIONS)
+
+        async def discover(competition_id: str) -> list[OrbitExchMarketEvent]:
+            async with limit:
+                return await self._discover_competition(sport_config, competition_id)
+
+        ids = sorted(competitions)
+        results = await asyncio.gather(*(discover(cid) for cid in ids), return_exceptions=True)
+        events = []
+        failed = []
+        for cid, result in zip(ids, results, strict=True):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, Exception):
+                failed.append(cid)
+                _LOG.warning("OE competition discovery failed: sport=%s competition=%s error=%s",
+                             sport_id, cid, type(result).__name__)
+            else:
+                events.extend(result)
+        if failed and len(failed) == len(ids):
+            raise RuntimeError(f"OE competition discovery failed for sport {sport_id}: {failed}")
+        return events
+
+    async def _fetch(self, request: OrbitExchSportDetailsRequest) -> dict:
+        assert self._json_fetcher is not None
+        payload = self._json_fetcher(request)
+        return await payload if inspect.isawaitable(payload) else payload
+
+    async def _discover_competition(self, sport_config: Any, competition_id: str) -> list[OrbitExchMarketEvent]:
         page = 0
         size = 20  # OE API max page size
         events: list[OrbitExchMarketEvent] = []
         seen_market_ids: set[str] = set()
         while page < _MAX_SPORT_DETAILS_PAGES:
-            request = sport_details_request(self._base_url, sport_config, page=page, size=size)
-            payload = self._json_fetcher(request)  # type: ignore[misc]
-            if inspect.isawaitable(payload):
-                payload = await payload
+            request = sport_details_request(
+                self._base_url, sport_config, page=page, size=size, competition_id=competition_id,
+            )
+            payload = await self._fetch(request)
+            catalogue = payload.get("marketCatalogueList")
+            if not isinstance(catalogue, dict) or not isinstance(catalogue.get("content"), list):
+                raise ValueError("OE sport/details: missing market catalogue")
 
             content = _market_content(payload)
             new_market_ids = {
@@ -135,7 +187,7 @@ class OrbitExchDiscoveryClient:
                     target_competitions=self._target_competitions or request.target_competitions,
                 ),
             )
-            if len(content) < size or not _sport_details_has_next_page(payload, page=page, size=size):
+            if not _sport_details_has_next_page(payload, page=page, size=size):
                 break
             page += 1
         return events
@@ -147,6 +199,7 @@ def sport_details_request(
     *,
     page: int = 0,
     size: int = 20,  # OE API max page size
+    competition_id: str | None = None,
 ) -> OrbitExchSportDetailsRequest:
     """根据 `SportConfig` 形状构造 OE `sport/details` 请求。
 
@@ -162,8 +215,8 @@ def sport_details_request(
         body={
             "viewBy": "TIME",  # OE 用 TIME, SE 用 POPULARITY
             "timeFilter": "ALL",
-            "id": sport_id,
-            "contextFilter": "EVENT_TYPE",
+            "id": competition_id if competition_id is not None else sport_id,
+            "contextFilter": "COMPETITION" if competition_id is not None else "EVENT_TYPE",
             "marketTypeFilter": "MATCH_ODDS_AND_EXTRA_TIME",  # OE 特有
         },
         target_competitions=tuple(_competitions(sport_config)),
