@@ -1184,6 +1184,12 @@ Strategy 的 debug 是**配置 vs 配置**(prod Strategy / dbg Strategy 同 scop
 - 步骤与期望。区分保发领先和净破发领先并筛掉后者。检查跨盘发球顺序、Next 四局制、抢七、盘间和缺发球数据的场景，撤单候选继续通过。
 - 验收。`test_action_break_gate.py` 覆盖三种腿输入和上述比分场景。
 
+### strategy-4.sports.10 同盘买单上限 `bid_count`
+
+- 前置与输入。在 `place_bets` 后执行 `{"type":"bid_count"}`。给 pair 写入不同盘、方向、状态或成交量的历史订单。
+- 步骤与期望。无持仓且同盘无活动买单和成交时放行第一张 BUY。同盘已有活动买单、买入或卖出成交时拦截后续买入，包括上一盘开仓、本盘平仓。当前存在持仓时也拦截买入。零成交终态单不占额度，实际 SELL 继续放行。
+- 验收。`test_action_bid_count.py` 通过实际下单计划生成链路验证。
+
 ## strategy-4.30:one_side_rebate 近价挂单撤单补偿
 
 - `test_check_spread_cancel_recovery.py`:无挂单或概率差未达阈值不命中；逐张 open order 直接读取
