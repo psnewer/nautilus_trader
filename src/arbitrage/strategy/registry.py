@@ -38,6 +38,7 @@ class BindingDecision:
 
     initialize: Callable[[dict, frozenset[str]], dict]
     decide: Callable[[MatchOutcome, str, dict, dict], tuple[str, dict]]
+    decide_with_paper: Callable[[MatchOutcome, str, dict, dict, Mapping], tuple[str, dict]] | None = None
 
 
 _DECISIONS: dict[str, BindingDecision] = {}
@@ -165,18 +166,24 @@ class StrategyRegistry:
     def has_decisions(self) -> bool:
         return bool(self._decisions)
 
-    def apply_result(
-        self, result: MatchOutcome, on_error: Callable[[str], None], *, competitions_pm=(),
-    ) -> None:
+    def result_scopes(self, result: MatchOutcome, *, competitions_pm=()) -> tuple[str, ...]:
         scopes = {scope for pair in result.scopes for scope in self._scope_keys(*pair)}
         scopes.update(f"competition_PM:{value}" for value in competitions_pm if value)
-        selection_changed = False
-        for scope in sorted(scopes.intersection(self._decisions)):
+        return tuple(sorted(scopes.intersection(self._decisions)))
+
+    def apply_result(
+        self, result: MatchOutcome, on_error: Callable[[str], None], *, competitions_pm=(),
+        paper_snapshot: Mapping | None = None,
+    ) -> tuple[str, ...]:
+        changed = []
+        for scope in self.result_scopes(result, competitions_pm=competitions_pm):
             state = self._decisions[scope]
             try:
-                strategy_id, data = state.function.decide(
-                    result, state.strategy_id, deepcopy(state.data), deepcopy(state.params),
-                )
+                args = result, state.strategy_id, deepcopy(state.data), deepcopy(state.params)
+                if paper_snapshot is not None and state.function.decide_with_paper is not None:
+                    strategy_id, data = state.function.decide_with_paper(*args, paper_snapshot[scope])
+                else:
+                    strategy_id, data = state.function.decide(*args)
                 if not isinstance(strategy_id, str) or strategy_id not in self._catalog:
                     raise ValueError(f"unknown strategy_id returned: {strategy_id!r}")
                 if state.candidates is not None and strategy_id not in state.candidates:
@@ -186,11 +193,16 @@ class StrategyRegistry:
                 state.data = deepcopy(data)
                 if state.strategy_id != strategy_id:
                     state.strategy_id = strategy_id
-                    selection_changed = True
+                    changed.append(scope)
             except Exception as exc:
                 on_error(f"Binding decision failed: scope={scope} game_id={result.game_id} error={exc!r}")
-        if selection_changed:
+        if changed:
             self._refresh_selection_snapshot()
+        return tuple(changed)
+
+    def decision_candidate_ids(self, scope: str) -> tuple[str, ...]:
+        state = self._decisions[scope]
+        return state.candidates or (state.strategy_id,)
 
     @staticmethod
     def _scope_keys(pair_id, competition, sport, competition_pm=None):
@@ -230,6 +242,23 @@ class StrategyRegistry:
         if decision is not None and decision.candidates is not None:
             return tuple(self._catalog[sid] for sid in decision.candidates)
         return (initial,) if initial is not None else ()
+
+    def paper_bindings(self, pair_id, competition, sport, *, competition_pm=None) -> dict:
+        """收集本场匹配的绑定候选，接管策略只在独立配置为候选时参与。"""
+        scopes = self._scope_keys(pair_id, competition, sport, competition_pm)
+        result = {}
+        for key, scope, bindings in zip(
+            (pair_id, competition_pm, competition, sport),
+            scopes,
+            (self._by_pair, self._by_competition_pm, self._by_competition, self._by_sport),
+            strict=True,
+        ):
+            if key in bindings:
+                result[scope] = (
+                    self.decision_candidate_ids(scope) if scope in self._decisions
+                    else (bindings[key].metadata["id"],)
+                )
+        return result
 
     # ── 查询(Q21-a 挂载锁定)──────────────────────────────────────
     def get_for(

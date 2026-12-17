@@ -1336,3 +1336,13 @@ PRE/IN_PLAY/POST；OE/SE IN_PLAY 可在 PMS 首帧前阻止 first_price，但 ph
 
 旧的低级别赛前入场、赛中分级 maker/直接入场、独立止损和平仓默认分支属于历史配置。
 `pre_game_order`、commission、start-game 订单豁免、方向性价差及 TP/SL 状态的通用行为由组件单测验证。
+
+## strategy-paper-decision：结算完成后调用动态选策
+
+**前置**：运行 `live|paper` 并注册支持 Paper 快照的 decision。
+
+**输入与步骤**：向 Router 发送带明确胜方的 `MatchOutcome`，等待 Paper 处理该场已入队的任务。
+
+**期望**：decision 收到已计入本场盈亏的只读统计。Registry 只在策略 ID 改变时返回换策 scope，Paper 据此推进对应轮次。只读旧配置或纯实盘场景继续支持原四参数 decision。
+
+**验收**：Paper 回调用例核对实际选择和轮次，Registry 既有用例核对原接口兼容。

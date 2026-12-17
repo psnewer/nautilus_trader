@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass
 from dataclasses import field
 from decimal import Decimal
+from types import MappingProxyType
 from types import SimpleNamespace
 
 from nautilus_trader.adapters.polymarket.common.parsing import calculate_commission
@@ -448,6 +449,28 @@ class _LiveResult:
         return profit
 
 
+@dataclass(frozen=True, slots=True)
+class PaperStrategyStats:
+    cumulative_profit: Decimal
+    cumulative_wins: int
+    cumulative_losses: int
+    since_switch_profit: Decimal
+    since_switch_wins: int
+    since_switch_losses: int
+
+
+@dataclass(slots=True)
+class _Performance:
+    profit: Decimal = Decimal(0)
+    wins: int = 0
+    losses: int = 0
+
+    def add(self, profit: Decimal) -> None:
+        self.profit += profit
+        self.wins += profit > 0
+        self.losses += profit < 0
+
+
 class ParallelPaper:
     """单 loop 内按场串行。每个候选策略独享一个余额和订单账户。"""
 
@@ -463,9 +486,27 @@ class ParallelPaper:
         self.accounts: dict[str, _Account] = {}
         self.live: dict[tuple[str, str], _LiveResult] = {}
         self.active: dict[str, str] = {}
-        self.tasks: dict[str, asyncio.Task] = {}
-        self._pending: dict[str, deque] = {}
+        self._active_candidates: dict[str, frozenset[str]] = {}
+        self.tasks: dict[int | str, asyncio.Task] = {}
+        self._pending: dict[int | str, deque] = {}
+        self._game_by_pair: dict[str, int] = {}
+        self._game_pairs: dict[int, set[str]] = defaultdict(set)
+        self._finished_games: set[int] = set()
+        self._finish_order: dict[int, tuple | None] = {}
+        self._totals: dict[str, _Performance] = defaultdict(_Performance)
+        self._rounds: dict[str, int] = defaultdict(int)
+        self._round_stats: dict[str, dict[str, _Performance]] = {}
+        self._game_rounds: dict[int, dict] = defaultdict(dict)
         self._stopping = False
+
+    def _queue_key(self, pair_id):
+        game_id = self._game_by_pair.get(pair_id)
+        if game_id is None:
+            game_id = self.pairs.game_id_for_pair(pair_id)
+            if game_id is not None and game_id not in self._finished_games:
+                self._game_by_pair[pair_id] = game_id
+                self._game_pairs[game_id].add(pair_id)
+        return pair_id if game_id is None else game_id
 
     def _enqueue(self, pair_id, operation, *args):
         if self._stopping:
@@ -516,20 +557,33 @@ class ParallelPaper:
             public_state=public_state,
         )
 
-    def evaluate(self, request, cache, timestamp):
+    def evaluate(self, request, cache, timestamp, *, has_live_inventory=False):
         pair_id = request.pair_id
+        key = self._queue_key(pair_id)
+        if key in self._finished_games:
+            return
         self.active[pair_id] = request.strategy.metadata["id"]
-        candidates = self.registry.paper_candidates(
+        bindings = self.registry.paper_bindings(
             pair_id, request.competition, request.sport, competition_pm=request.competition_pm,
         )
+        candidates = dict.fromkeys(sid for ids in bindings.values() for sid in ids)
+        self._active_candidates[pair_id] = frozenset(candidates)
         if candidates and (frame := self._capture_frame(pair_id, cache, timestamp)) is not None:
-            self._enqueue(pair_id, self._step, request, frame, candidates, self.active[pair_id])
+            rounds = {
+                scope: (self._rounds[scope], ids)
+                for scope, ids in bindings.items() if scope in self.registry.selection_snapshot()
+            }
+            self._enqueue(key, self._step, request, frame, tuple(self.definitions[sid] for sid in candidates),
+                          self.active[pair_id], key, rounds, has_live_inventory)
 
     def market(self, pair_id, cache, timestamp):
+        key = self._queue_key(pair_id)
+        if key in self._finished_games:
+            return
         if (
-            pair_id in self.tasks or any(pair_id in account.matches for account in self.accounts.values())
+            key in self.tasks or any(pair_id in account.matches for account in self.accounts.values())
         ) and (frame := self._capture_frame(pair_id, cache, timestamp)) is not None:
-            self._enqueue(pair_id, self._market, frame, self.active.get(pair_id))
+            self._enqueue(key, self._market, frame, self.active.get(pair_id))
 
     def _capture_frame(self, pair_id, cache, timestamp):
         try:
@@ -545,7 +599,9 @@ class ParallelPaper:
         )
         await self._step(None, frame, existing, selected)
 
-    async def _step(self, request, frame, candidates, selected):
+    async def _step(self, request, frame, candidates, selected, key=None, rounds=None, has_live_inventory=False):
+        if isinstance(key, int) and rounds:
+            self._enter_rounds(key, rounds, has_live_inventory)
         for strategy in candidates:
             sid = strategy.metadata["id"]
             if self.config.runtime_prior and sid == selected and not self._paper_has_inventory(frame.pair_id, sid):
@@ -557,6 +613,38 @@ class ParallelPaper:
                     lambda: self.router.arbitrage_params, self.pairs,
                 )
             await account.step(strategy, request, frame)
+
+    def _enter_rounds(self, game_id, scheduled_rounds, has_live_inventory):
+        rounds = self._game_rounds[game_id]
+        for scope, (current, ids) in scheduled_rounds.items():
+            previous = rounds.get(scope)
+            if previous is None:
+                rounds[scope] = (current, {})
+                continue
+            if previous[0] >= current:
+                continue
+            pair_ids = self._game_pairs[game_id]
+            if has_live_inventory or any(
+                self._has_inventory(pair_id, sid)
+                for pair_id in pair_ids for sid in self._active_candidates.get(pair_id, ())
+            ):
+                continue
+            rounds[scope] = (current, {
+                sid: sum(self._cash_flow(pair_id, sid) for pair_id in pair_ids) for sid in ids
+            })
+
+    def _has_inventory(self, pair_id, sid):
+        live = self.live.get((pair_id, sid))
+        return self._paper_has_inventory(pair_id, sid) or (
+            live is not None and any(abs(qty) > 1e-9 for qty in live.quantities.values())
+        )
+
+    def _cash_flow(self, pair_id, sid):
+        account = self.accounts.get(sid)
+        match = account.matches.get(pair_id) if account is not None else None
+        live = self.live.get((pair_id, sid))
+        total = (match.cash_flow if match else 0.0) + (live.cash_flow if live else 0.0)
+        return Decimal(str(round(total, 6)))
 
     def _paper_has_inventory(self, pair_id, strategy_id) -> bool:
         account = self.accounts.get(strategy_id)
@@ -576,7 +664,9 @@ class ParallelPaper:
         instrument = cache.instrument(event.instrument_id)
         if instrument is None:
             return
-        self._enqueue(pair_id, self._record_live_fill, pair_id, sid, event, instrument)
+        key = self._queue_key(pair_id)
+        if key not in self._finished_games and sid in self._active_candidates.get(pair_id, ()):
+            self._enqueue(key, self._record_live_fill, pair_id, sid, event, instrument)
 
     async def _record_live_fill(self, pair_id, sid, event, instrument):
         key = (str(event.client_order_id), str(event.trade_id))
@@ -601,17 +691,85 @@ class ParallelPaper:
         result.cash_flow -= signed_qty * float(event.last_px) + float(event.commission)
         _LOG.info("Paper comparison fill: source=live strategy=%s pair=%s trade=%s", sid, pair_id, key)
 
-    def finish(self, outcome):
-        for pair_id in dict.fromkeys(scope[0] for scope in outcome.scopes if scope[0] is not None):
-            self._enqueue(pair_id, self._finish_pair, pair_id, outcome.winner)
+    def finish(self, outcome, *, competitions_pm=(), on_ready=None):
+        game_id = outcome.game_id
+        if self._stopping or game_id in self._finished_games:
+            return
+        self._finished_games.add(game_id)
+        pair_ids = self._game_pairs[game_id]
+        pair_ids.update(pair for pair, _, _ in outcome.scopes if pair is not None)
+        for pair_id in pair_ids:
+            self._game_by_pair[pair_id] = game_id
+        self._finish_order[game_id] = None
+        self._enqueue(game_id, self._finish_game, outcome, sorted(pair_ids), competitions_pm, on_ready)
+
+    async def _finish_game(self, outcome, pair_ids, competitions_pm, on_ready):
+        profits = {}
+        game_id = outcome.game_id
+        for pair_id in pair_ids:
+            try:
+                if pending := self.tasks.get(pair_id):
+                    await pending
+                pair_profits = await self._finish_pair(pair_id, outcome.winner)
+                for sid, value in pair_profits.items():
+                    previous = profits.get(sid, Decimal(0))
+                    profits[sid] = None if value is None or previous is None else previous + value
+            except Exception:
+                _LOG.exception("Paper settlement failed: game=%s pair=%s", game_id, pair_id)
+                for sid in self._active_candidates.get(pair_id, ()):
+                    profits[sid] = None
+            finally:
+                self._game_by_pair.pop(pair_id, None)
+                self._active_candidates.pop(pair_id, None)
+                self.active.pop(pair_id, None)
+        self._game_pairs.pop(game_id, None)
+        self._finish_order[game_id] = (
+            outcome, competitions_pm, on_ready, profits, self._game_rounds.pop(game_id, {}),
+        )
+        while self._finish_order:
+            first = next(iter(self._finish_order))
+            if self._finish_order[first] is None:
+                break
+            self._publish_result(*self._finish_order.pop(first))
+
+    def _publish_result(self, outcome, competitions_pm, on_ready, profits, rounds):
+        for sid, profit in profits.items():
+            if profit is not None:
+                self._totals[sid].add(profit)
+        scopes = self.registry.result_scopes(outcome, competitions_pm=competitions_pm)
+        snapshot = {}
+        for scope in scopes:
+            stats = self._round_stats.setdefault(scope, {})
+            entered = rounds.get(scope)
+            candidates = {}
+            for sid in self.registry.decision_candidate_ids(scope):
+                total = self._totals[sid]
+                recent = stats.setdefault(sid, _Performance())
+                if entered is not None and entered[0] == self._rounds[scope]:
+                    profit = profits.get(sid)
+                    if profit is not None:
+                        recent.add(profit - entered[1].get(sid, Decimal(0)))
+                candidates[sid] = PaperStrategyStats(
+                    total.profit, total.wins, total.losses, recent.profit, recent.wins, recent.losses,
+                )
+            snapshot[scope] = MappingProxyType(candidates)
+        if on_ready is not None:
+            try:
+                for scope in on_ready(outcome, competitions_pm, MappingProxyType(snapshot)):
+                    self._rounds[scope] += 1
+                    self._round_stats.pop(scope, None)
+            except Exception:
+                _LOG.exception("Paper result callback failed: game=%s", outcome.game_id)
 
     async def _finish_pair(self, pair_id, winner):
+        profits = {}
         live = {sid: result for (pid, sid), result in self.live.items() if pid == pair_id}
         paper = {sid: acct for sid, acct in self.accounts.items() if pair_id in acct.matches}
         for sid in sorted(live.keys() | paper.keys()):
             paper_pnl = await paper[sid].finish(pair_id, winner) if sid in paper else 0.0
             live_pnl = live[sid].profit(winner) if sid in live else 0.0
             total = paper_pnl + live_pnl if paper_pnl is not None and live_pnl is not None else None
+            profits[sid] = Decimal(str(round(total, 6))) if total is not None else None
             _LOG.info("Paper comparison result: %s", json.dumps({
                 "pair_id": pair_id, "strategy_id": sid, "winner": winner,
                 "paper_pnl": paper_pnl, "live_pnl": live_pnl, "total_pnl": total,
@@ -620,10 +778,13 @@ class ParallelPaper:
             await account.evict(pair_id, finished=True)
         for sid in live:
             self.live.pop((pair_id, sid))
+        return profits
 
     def evict(self, pair_id):
         self.active.pop(pair_id, None)
-        self._enqueue(pair_id, self._evict, pair_id)
+        key = self._queue_key(pair_id)
+        if key not in self._finished_games:
+            self._enqueue(key, self._evict, pair_id)
 
     async def _evict(self, pair_id):
         for account in self.accounts.values():

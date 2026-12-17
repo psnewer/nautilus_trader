@@ -73,6 +73,7 @@ def test_parallel_paper_fans_out_switches_source_and_settles(monkeypatch, caplog
     monkeypatch.setitem(registry_module._DECISIONS, "parallel_test", BindingDecision(
         lambda params, ids: {},
         lambda result, active, data, params: ("b", data),
+        lambda result, active, data, params, stats: ("b", data),
     ))
     for sid in ("a", "b"):
         strategy = Strategy(
@@ -106,7 +107,7 @@ def test_parallel_paper_fans_out_switches_source_and_settles(monkeypatch, caplog
             lambda: ArbRiskParams(), {}, asyncio.get_running_loop(),
         )
         paper.evaluate(EvaluationRequest("p", "MatchedPair", definitions["a"], "Tennis", "ATP"), cache, 1)
-        await paper.tasks["p"]
+        await paper.tasks[123]
         assert set(paper.accounts) == ({"b"} if runtime_prior else {"a", "b"})
         event = SimpleNamespace(
             instrument_id=instrument.id, client_order_id="real-order", trade_id="real-trade",
@@ -116,7 +117,7 @@ def test_parallel_paper_fans_out_switches_source_and_settles(monkeypatch, caplog
         paper.live_fill(definitions["a"], event, cache)
         paper.evaluate(EvaluationRequest("p", "SportsGameUpdate", definitions["b"], "Tennis", "ATP"), cache, 2)
         paper.live_fill(definitions["b"], event, cache)
-        await paper.tasks["p"]
+        await paper.tasks[123]
         match = paper.accounts["b"].matches["p"]
         assert bool(match.orders_open()) == resting
         assert bool(match.positions) != resting
@@ -127,14 +128,29 @@ def test_parallel_paper_fans_out_switches_source_and_settles(monkeypatch, caplog
         paper.live_fill(definitions["b"], SimpleNamespace(**{
             **vars(event), "trade_id": "after-clear",
         }), cache)
-        await paper.tasks["p"]
+        await paper.tasks[123]
         assert not match.has_inventory
         if runtime_prior:
             assert paper.live[("p", "b")].fills == {("real-order", "after-clear")}
 
-        paper.finish(MatchOutcome(123, "home", "FLASHSCORE", 4, (("p", "ATP", "Tennis"),)))
+        snapshots = []
+
+        def on_ready(outcome, competitions_pm, snapshot):
+            snapshots.append(snapshot)
+            return registry.apply_result(outcome, pytest.fail, paper_snapshot=snapshot)
+
+        result = MatchOutcome(123, "home", "FLASHSCORE", 4, (("p", "ATP", "Tennis"),))
+        paper.finish(result, on_ready=on_ready)
+        paper.finish(result, on_ready=on_ready)
         paper.evict("p")
-        await paper.tasks["p"]
+        await paper.tasks[123]
+        assert len(snapshots) == 1
+        stats = snapshots[0]["sport:Tennis"]["a"]
+        assert stats.cumulative_profit == Decimal("5.664" if runtime_prior else "2.964")
+        assert stats.since_switch_profit == stats.cumulative_profit
+        assert stats.cumulative_wins == stats.since_switch_wins == 1
+        assert registry.selection_snapshot()["sport:Tennis"] == "b"
+        assert paper._rounds["sport:Tennis"] == 1
         assert paper.accounts["a"].exchange.store.balance_units() == 10_002_964_000
         for account in paper.accounts.values():
             assert not account.exchange.store.positions()
@@ -154,3 +170,66 @@ def test_parallel_paper_fans_out_switches_source_and_settles(monkeypatch, caplog
     paper_b = 0.0 if resting else -0.12169
     assert results["b"]["paper_pnl"] == pytest.approx(paper_b, abs=1e-5)
     assert results["b"]["live_pnl"] == pytest.approx(2.7 if runtime_prior else 0)
+
+
+def test_paper_combines_pairs_and_keeps_old_round_until_flat(monkeypatch):
+    scopes = ("competition:ATP", "sport:Tennis")
+    registry = StrategyRegistry()
+    for sid in ("a", "b", "manager"):
+        registry.add_definition(Strategy("", None, None, metadata={"id": sid}))
+    definitions = registry.definitions()
+    registry.register_sport("Tennis", definitions["a"])
+    registry.register_competition("ATP", definitions["a"])
+    monkeypatch.setitem(registry_module._DECISIONS, "round_test", BindingDecision(
+        lambda params, ids: {},
+        lambda result, active, data, params: (("b" if result.game_id == 1 and params["switch"] else active), data),
+    ))
+    for scope in scopes:
+        registry.configure_decision(scope, "a", {
+            "type": "round_test", "params": {"strategy_ids": ["a", "b"], "switch": scope == scopes[0]},
+        }, switch_strategy="manager")
+
+    async def run():
+        paper = ParallelPaper(
+            None, registry, PairRegistry(), PaperExecutionConfig(), None, {}, asyncio.get_running_loop(),
+        )
+        bindings = registry.paper_bindings("p", "ATP", "Tennis")
+        assert bindings == {scope: ("a", "b") for scope in scopes}
+        pair_profits = {"first": Decimal("5"), "p": Decimal("-4"), "q": Decimal("2")}
+
+        async def finish_pair(pair, winner):
+            return {"a": pair_profits[pair]}
+
+        monkeypatch.setattr(paper, "_finish_pair", finish_pair)
+        snapshots = []
+
+        def on_ready(result, competitions_pm, snapshot):
+            snapshots.append(snapshot)
+            return registry.apply_result(result, pytest.fail, paper_snapshot=snapshot)
+
+        def enter(game, *, occupied=False):
+            paper._enter_rounds(game, {
+                scope: (paper._rounds[scope], ids) for scope, ids in bindings.items()
+            }, occupied)
+
+        paper._game_pairs[2].update(("p", "q"))
+        enter(1)
+        enter(2)
+        paper.finish(MatchOutcome(1, "home", "FLASHSCORE", 1, (("first", "ATP", "Tennis"),)), on_ready=on_ready)
+        await paper.tasks[1]
+        enter(2, occupied=True)
+        assert paper._game_rounds[2][scopes[0]][0] == 0
+        monkeypatch.setattr(paper, "_cash_flow", lambda pair, sid: Decimal("-3") if pair == "p" and sid == "a" else Decimal(0))
+        enter(2)
+        result = MatchOutcome(2, "home", "FLASHSCORE", 2, (("p", "ATP", "Tennis"), ("q", "ATP", "Tennis")))
+        paper.finish(result, on_ready=on_ready)
+        await paper.tasks[2]
+        switched, unchanged = (snapshots[-1][scope]["a"] for scope in scopes)
+        assert switched.cumulative_profit == unchanged.cumulative_profit == Decimal("3")
+        assert switched.cumulative_wins == switched.cumulative_losses == 1
+        assert switched.since_switch_profit == Decimal("1")
+        assert (switched.since_switch_wins, switched.since_switch_losses) == (1, 0)
+        assert unchanged.since_switch_profit == Decimal("3")
+        assert (unchanged.since_switch_wins, unchanged.since_switch_losses) == (1, 1)
+
+    asyncio.run(run())

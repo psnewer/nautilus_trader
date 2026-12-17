@@ -143,12 +143,20 @@ class StrategyRouter(Actor):
 
     def _on_match_outcome(self, outcome: MatchOutcome) -> None:
         if self.is_running:
-            self._strategy_registry.apply_result(
-                outcome, self._log.error,
-                competitions_pm={self._pm_competition(pair) for pair, _, _ in outcome.scopes if pair},
+            competitions_pm = frozenset(
+                self._pm_competition(pair) for pair, _, _ in outcome.scopes if pair
             )
             if self.paper is not None:
-                self.paper.finish(outcome)
+                self.paper.finish(outcome, competitions_pm=competitions_pm, on_ready=self._on_paper_result)
+            else:
+                self._strategy_registry.apply_result(outcome, self._log.error, competitions_pm=competitions_pm)
+
+    def _on_paper_result(self, outcome, competitions_pm, snapshot) -> tuple[str, ...]:
+        if not self.is_running:
+            return ()
+        return self._strategy_registry.apply_result(
+            outcome, self._log.error, competitions_pm=competitions_pm, paper_snapshot=snapshot,
+        )
 
     def _pm_competition(self, pair_id: str) -> str | None:
         """读取 PM 原始分类；只在启用对应绑定时访问腿元数据。"""
@@ -304,14 +312,23 @@ class StrategyRouter(Actor):
                 f"order_books={self._pair_order_book_values(pair_id)}",
             )
         strategy_id = request.strategy.metadata.get("id", "")
+        has_live_inventory = False
+        if self.paper is not None and self._strategy_registry.has_decisions:
+            state = self._game_selections.get(request.game_id)
+            has_live_inventory = state is not None and (
+                bool(state.pending_orders or state.submissions)
+                or self._game_has_inventory(request.game_id, state)
+            )
+        if self.paper is not None:
+            self.paper.evaluate(
+                request, self.cache, self.clock.timestamp_ns(), has_live_inventory=has_live_inventory,
+            )
         evaluator = self._evaluators[strategy_id]
         if evaluator.is_running:
             self._msgbus.send(
                 endpoint=evaluator.evaluation_endpoint,
                 msg=request,
             )
-        if self.paper is not None:
-            self.paper.evaluate(request, self.cache, self.clock.timestamp_ns())
 
     def on_start(self) -> None:
         # slice 10d(#52)修 Gap A:`subscribe_data` 强制 SubscribeData cmd 路由,需 client_id/instrument_id;

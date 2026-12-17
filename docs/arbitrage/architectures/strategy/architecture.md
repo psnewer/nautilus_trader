@@ -202,6 +202,7 @@ class StrategyRegistry:
 - `strategy_id` 是启动策略。省略 `decision` 即为固定绑定。配置了 `decision` 时，`type` 查已注册的函数，`params` 由该函数定义和校验。装载时检查重复 scope、未知函数、参数和引用的策略 ID。
 - 路由 Actor 订阅独立的 [比赛结果事件](../matching/architecture.md#451-比赛结果通知2026-12-12已实现)，在结果回调中同步交给 `StrategyRegistry`。Registry 调用匹配绑定内的 `decision`。函数接口为 `decide(result, current_strategy_id, data, params) -> (next_strategy_id, next_data)`。函数读取本绑定的数据快照并返回整组新状态。返回当前策略 ID 可以只更新统计。行情和比分回调只读取当前选择。
 - 同一结果交给每条匹配的动态绑定。比如 ATP 的一场比赛可以分别更新 `competition:ATP` 和 `sport:Tennis` 的统计。Registry 在处理当前结果时合并同场多个 pair 命中的相同 scope，每条绑定执行一次。源事件按 `game_id` 去重由 Matching 负责。
+- **2026-12-17 并跑路径**：配置 `live|paper` 时，上一段的同步调用改为等待 [Paper §8.1](../paper/architecture.md#81-并跑统计与动态选策2026-12-17已实现) 更新统计后回调。函数可通过 `BindingDecision.decide_with_paper(result, current_strategy_id, data, params, stats)` 读取当前 scope 的只读策略统计。既有四参数 `decide` 继续支持，纯实盘与旧日志回放沿用该入口。Registry 返回实际换策的 scope 给 Paper。
 - Registry 校验返回的策略 ID 和数据后，一次替换活动策略和私有数据。函数异常或返回无效时保留旧值，记录 scope、game_id 和错误原因，其余绑定继续处理。
 - 各轮评估共享 Registry 的只读选策快照。新增或移除动态绑定时直接更新快照。同场结果处理完所有匹配绑定后，如果有活动策略变化，立即更新一次快照。只更新统计时继续复用当前快照，已持有的快照保留原选择。
 
@@ -222,7 +223,7 @@ class StrategyRegistry:
 
 - 只读取该 pair 命中的 binding。选策变化后，场次仍有实际挂单或持仓时，后续实盘评估进入 `switch_strategy`。清空后下一轮读取 binding 此时选中的策略。曾持仓的历史仍可供策略树读取。
 - 已调度的计划沿当前执行链路提交。接管策略生成的撤单或指定 `position_id` 的平仓计划由订单或仓位的原 NT 实例提交。实际回报仍交给该实例，其风控参数照常生效。接管树如果生成新开仓计划，就由接管策略自身提交。
-- `live|paper` 从同一命中 scope 获取候选策略。每个候选有独立的模拟账户，实盘选策变化按 `runtime_prior` 决定成交来源。模拟记账回报与原生订单处理隔离。见 [Paper §8](../paper/architecture.md#8-实盘与模拟并跑)。
+- `live|paper` 的候选合并、模拟账户及轮次统计见 [Paper §8](../paper/architecture.md#8-实盘与模拟并跑)。
 
 #### 3.3.2 使用 NT 原生实例的事件路由（2026-12-12，已实现）
 

@@ -100,3 +100,13 @@ OBD、不同比分和最近平局边界。
 outcome、同一完整比分只计一次。普通 OBD 统计当前盘全部历史；`current_draw` 只统计最近
 平局帧之前的 observation，平局时及之后不计；无有效比分或两边均为零时留空。
 **验收**：`test_trigger_ratio_uses_live_store_and_current_draw_boundary`。
+
+## paper-9：共享累计与换策后的统计
+
+**前置**：两个动态 binding 共享候选策略。只有一个 binding 换策，同场存在多个市场。
+
+**输入与步骤**：结算触发换策的比赛。下一场带挂单或持仓评估，再清空并评估，最后发布明确胜方的终场事件。
+
+**期望**：候选共用账本，单独配置的接管策略不作为候选。同场多个市场的净利润合并后只判一次胜负。换策绑定只统计清空后新增的盈亏，另一个绑定延续原轮次。重复终场只回调一次。
+
+**验收**：`test_parallel_paper_fans_out_switches_source_and_settles`、`test_paper_combines_pairs_and_keeps_old_round_until_flat`。
