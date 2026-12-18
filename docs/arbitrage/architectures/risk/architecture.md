@@ -412,3 +412,5 @@ sequenceDiagram
 **NT 子类化两个 cdef 可见性陷阱(写测试时发现,已修;production-affecting)**:
 1. **`Portfolio._cache` 是私有 `cdef`(非 `readonly`)→ Python 子类方法 `self._cache` 抛 AttributeError**(`RiskEngine._cache` 是 `readonly` 故引擎侧无此问题)。`ArbitragePortfolio` 改为**覆盖 `__init__`**(签名 `msgbus/cache/clock/config`,与 kernel 原生构造一致)`super().__init__(...)` 后自存 `self._arb_cache = cache`,所有腿提取走 `_arb_cache`。
 2. **`order.has_price_c()` 是 `cdef` 方法,Python 侧不可调** → `_check_balance` 必须用 **`order.has_price`(property)**。同理价格/数量用 `order.price` / `order.leaves_qty`(均 Python 可见)。旧 `_probability_open_notional` 属 probability venue 自扣实现,已随 Q17 accepted 本地预扣删除。
+
+逐腿放行模式下，Risk 对被拒订单产生正常拒单事件，省略通知 barrier 整组失败。

@@ -1362,3 +1362,5 @@ sequenceDiagram
 > - 钱真链路 live 验证:小 scope 配置跑通 evaluate → submit → Risk → barrier → execution。
 > - #250 的具体 publish policy 与准入 filter 规则另起设计,不要恢复旧 `strategy.signals` 配置表;
 >   无 sports 覆盖赛事的比赛状态判定(§3.8.1 第 5 点已知边界)另起实现。
+
+place_bets 支持布尔参数 `wait_for_legs`，默认 true。设为 false 时对本计划每一腿写入同名订单标记，执行端逐腿检查放行。

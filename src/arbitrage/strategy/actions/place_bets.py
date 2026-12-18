@@ -71,6 +71,7 @@ class PlaceBetsAction(Action):
         post_only: bool | None = None,
         time_in_force: str | None = None,
         net: bool = False,
+        wait_for_legs: bool = True,
     ) -> None:
         if enable_timeout is not None and not isinstance(enable_timeout, bool):
             raise ValueError("enable_timeout must be a boolean")
@@ -99,6 +100,9 @@ class PlaceBetsAction(Action):
         self._limit = bool(limit)
         self._post_only = post_only
         self._time_in_force = normalized_tif
+        if not isinstance(wait_for_legs, bool):
+            raise ValueError("wait_for_legs must be a boolean")
+        self._wait_for_legs = wait_for_legs
         self._net = net
 
     async def execute(self, ctx: EvalContext) -> None:
@@ -192,6 +196,8 @@ class PlaceBetsAction(Action):
                 "positions_digest": ctx.positions_digest,
                 "venue_required_balance": required_by_venue[draft["venue"]],
             }
+            if not self._wait_for_legs:
+                spec["wait_for_legs"] = False
             if origin is not None:
                 spec["origin"] = origin
             if magic is not None:

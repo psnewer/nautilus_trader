@@ -6,6 +6,7 @@ import asyncio
 import time
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 
 import pandas as pd
 
@@ -534,6 +535,9 @@ class ArbLiveExecutionEngine(LiveExecutionEngine):
             self._reject_cancel(command, reason)
 
     def _handle_opportunity_pass(self, meta: OpportunityMeta, command: SubmitOrder) -> None:
+        if not meta.wait_for_legs:
+            # 仅在 barrier 内按单腿收集；订单标签仍保留原机会及完整腿列表。
+            meta = replace(meta, opportunity_id=str(command.order.client_order_id), expected_legs=(meta.leg_key,))
         ctx = self._get_group(_SUBMIT_GROUP, meta.opportunity_id)
         if ctx is None:
             blocked = self._other_execution_in_flight_for_pair(meta.pair_id)

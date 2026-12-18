@@ -353,7 +353,8 @@ class _Account:
         if any(prepared.venue.upper() != POLYMARKET for prepared in plan.orders):
             _LOG.info("Paper plan skipped: pair=%s reason=non_pm_order", pair_id)
             return
-        await self._submit_plan(strategy, frame, match, cache, params, plan)
+        for group in plan.submit_groups():
+            await self._submit_plan(strategy, frame, match, cache, params, group)
 
     async def _submit_plan(self, strategy, frame, match, cache, params, plan):
         orders = []

@@ -1335,23 +1335,24 @@ async def _replay_pair_frames(  # noqa: C901
                 history_key=history_key,
                 when=when,
             )
-        rejected = await paper.submit(
-            plan,
-            source_tree=source_tree,
-            cache=cache,
-            risk_config=risk_by_strategy[strategy_id],
-            share=float(config["arbitrage"]["share"]),
-            timestamp=timestamp,
-            event=event,
-            score=score,
-            period=period,
-            phase=phase,
-            trigger_ratio=trigger_ratio,
-        )
+        for group in plan.submit_groups():
+            rejected = await paper.submit(
+                group,
+                source_tree=source_tree,
+                cache=cache,
+                risk_config=risk_by_strategy[strategy_id],
+                share=float(config["arbitrage"]["share"]),
+                timestamp=timestamp,
+                event=event,
+                score=score,
+                period=period,
+                phase=phase,
+                trigger_ratio=trigger_ratio,
+            )
+            denials.extend(rejected)
         portfolio.sync(cache)
         if game_selection is not None:
             game_selection.refresh(pair, snapshot, cache)
-        denials.extend(rejected)
 
     home, away = [*pair.split("|", 2), "", ""][1:3]
     frames = []

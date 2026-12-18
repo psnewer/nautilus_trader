@@ -110,6 +110,7 @@ class _Ctx:
         opportunity_id: str = "opp-1",
         pair_id: str = "pair-1",
         positions_digest: str | None = None,
+        wait_for_legs: bool = True,
     ) -> SubmitOrder:
         positions_baseline = positions_digest or pair_positions_digest(
             self.cache,
@@ -126,6 +127,7 @@ class _Ctx:
                 f"arb:leg_key={leg_key}",
                 f"arb:expected_legs={','.join(expected)}",
                 f"arb:intent={intent}",
+                *([] if wait_for_legs else ["arb:wait_for_legs=false"]),
                 f"arb:positions_digest={positions_baseline}",
             ],
         )
@@ -174,6 +176,17 @@ def test_barrier_waits_until_all_legs_pass_before_release():
 
     ctx.engine._execute_command(second)
     assert len(ctx.client.commands) == 2
+
+
+def test_independent_leg_release_requires_current_positions():
+    ctx = _Ctx()
+    stale = ctx.submit_cmd("pm:home:0", positions_digest="stale", wait_for_legs=False)
+    ctx.engine._execute_command(stale)
+    assert len(ctx.client.commands) == 0
+
+    sibling = ctx.submit_cmd("oe:away:1", wait_for_legs=False)
+    ctx.engine._execute_command(sibling)
+    assert len(ctx.client.commands) == 1
 
 
 def test_submit_pipeline_trace_preserves_single_leg_dispatch():

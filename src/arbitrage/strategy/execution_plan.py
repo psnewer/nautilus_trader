@@ -29,6 +29,14 @@ class ExecutionPlan:
     def submit(cls, pair_id: str, orders: list[PreparedOrder]) -> ExecutionPlan:
         return cls(kind="submit", pair_id=pair_id, orders=tuple(orders))
 
+    def submit_groups(self):
+        """供模拟路径按实盘的等待策略分组。"""
+        if self.orders and self.orders[0].spec.get("wait_for_legs") is False:
+            for order in self.orders:
+                yield ExecutionPlan.submit(self.pair_id, [order])
+        else:
+            yield self
+
     @classmethod
     def cancel_pair(
         cls,

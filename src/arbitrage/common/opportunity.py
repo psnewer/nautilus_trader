@@ -28,6 +28,7 @@ class OpportunityMeta:
     enable_timeout: bool | None = None
     market: bool | None = None
     magic: str | None = None
+    wait_for_legs: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +61,8 @@ def tags_from_meta(meta: OpportunityMeta) -> list[str]:
         tags.append(f"{TAG_PREFIX}enable_timeout={str(meta.enable_timeout).lower()}")
     if meta.market is not None:
         tags.append(f"{TAG_PREFIX}market={str(meta.market).lower()}")
+    if not meta.wait_for_legs:
+        tags.append(f"{TAG_PREFIX}wait_for_legs=false")
     if meta.magic is not None:
         tags.append(f"{TAG_PREFIX}magic={meta.magic}")
     return tags
@@ -110,6 +113,7 @@ def meta_from_tags(tags) -> OpportunityMeta | None:
             else None
         ),
         magic=values.get("magic"),
+        wait_for_legs=values.get("wait_for_legs") != "false",
     )
 
 

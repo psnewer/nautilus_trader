@@ -1358,3 +1358,5 @@ PRE/IN_PLAY/POST；OE/SE IN_PLAY 可在 PMS 首帧前阻止 first_price，但 ph
 前置：`live|paper` 已配对 PM 市场。
 输入与步骤：发送原生 `TradeTick`，随后驱逐比赛。
 验收：成交帧交给 Paper 撮合，撤销最后一个绑定引用时退订。普通实盘策略评估仍由其原行情和比分路径派发。
+
+place_bets.wait_for_legs：配置 false，检查生成的每条 spec 和订单标签均携带 false。

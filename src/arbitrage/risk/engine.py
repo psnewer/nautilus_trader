@@ -233,7 +233,7 @@ class ArbitrageLiveRiskEngine(LiveRiskEngine):
         self._arb_submit_dequeued_ns.pop(client_order_id, None)
         super()._deny_order(order, reason)
         meta = meta_from_order(order)
-        if meta is None:
+        if meta is None or not meta.wait_for_legs:
             return
         self._msgbus.publish(
             topic=RISK_LEG_DENIED_TOPIC,

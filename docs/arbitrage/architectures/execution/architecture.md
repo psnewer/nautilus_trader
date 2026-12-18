@@ -976,3 +976,5 @@ OE Exec config 的唯一 NT 节点构造入口是项目 dispatcher;adapter 旧 `
 - 测试:`tests/arbitrage/execution/test_session.py`(13 passed);宿主接线随 PM/OE/SE 客户端落地
 
 > **待核实**:~~OE `CURRENT_BETS` 单 bet item 字段~~(2026-06-06 已实测确认,见 §3.2:`offerId` 是订单 join key);**仍待**:matched 态填充值 + liquidity=MAKER 假设(真成交验);merge/redeem 频率是否要低于健康检查 tick。
+
+带 `arb:wait_for_legs=false` 的提交命令按 client_order_id 单独进入 barrier，保留同场在途检查、残留订单处理和仓位基线检查。

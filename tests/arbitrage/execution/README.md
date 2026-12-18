@@ -467,3 +467,5 @@ PM 侧验收:`test_polymarket_client.py::test_arb_pm_accepted_reserve_is_noop`�
 - 验收：`tests/arbitrage/launchers/test_arb_node.py::
   test_paper_mode_keeps_live_data_and_routes_only_pm_execution_locally` 与
   `test_register_factories_paper_mode_keeps_other_execution_clients`。
+
+test_independent_leg_release_requires_current_positions：两腿分别抵达，仓位基线过期的一腿被拒，基线有效的一腿独立放行。

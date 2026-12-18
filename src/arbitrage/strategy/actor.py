@@ -92,6 +92,7 @@ def make_submitter(*, cache, order_factory, submit_order, log, score_snapshot=No
                 enable_timeout=spec.get("enable_timeout"),
                 market=spec.get("market"),
                 magic=spec.get("magic"),
+                wait_for_legs=spec.get("wait_for_legs", True),
             ))
         tags.extend(_score_tags(score_snapshot, spec, log))
         # PM 下单量统一保留到 order_size_increment 网格：SELL 向下取整保证不超卖，
