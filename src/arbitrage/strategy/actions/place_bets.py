@@ -70,6 +70,7 @@ class PlaceBetsAction(Action):
         limit: bool | None = None,
         post_only: bool | None = None,
         time_in_force: str | None = None,
+        net: bool = False,
     ) -> None:
         if enable_timeout is not None and not isinstance(enable_timeout, bool):
             raise ValueError("enable_timeout must be a boolean")
@@ -79,6 +80,8 @@ class PlaceBetsAction(Action):
             raise ValueError("limit must be a boolean")
         if post_only is not None and not isinstance(post_only, bool):
             raise ValueError("post_only must be a boolean")
+        if not isinstance(net, bool):
+            raise ValueError("net must be a boolean")
         normalized_tif = str(time_in_force).upper() if time_in_force is not None else None
         if normalized_tif not in (None, "GTC", "IOC"):
             raise ValueError("time_in_force must be GTC or IOC")
@@ -96,6 +99,7 @@ class PlaceBetsAction(Action):
         self._limit = bool(limit)
         self._post_only = post_only
         self._time_in_force = normalized_tif
+        self._net = net
 
     async def execute(self, ctx: EvalContext) -> None:
         ctx.scratch.pop("execution_plan", None)
@@ -165,7 +169,7 @@ class PlaceBetsAction(Action):
             if leg.get("position_id") is not None:
                 draft["position_id"] = leg["position_id"]
             spread = 0.0 if self._limit else self._spread
-            drafts.extend(_expand_probability_inventory(draft, leg, ctx, spread))
+            drafts.extend(_expand_probability_inventory(draft, leg, ctx, spread, net=self._net))
 
         if self._limit and not _apply_book_limit_to_drafts(drafts, ctx):
             return
@@ -390,9 +394,12 @@ def _is_non_tradable_leg(leg: dict) -> bool:
     return leg.get("tradable") is False or leg.get("anchor") is True
 
 
-def _expand_probability_inventory(draft: dict, leg: dict, ctx, spread: float = 0.0) -> list[dict]:
+def _expand_probability_inventory(
+    draft: dict, leg: dict, ctx, spread: float = 0.0, *, net: bool = False,
+) -> list[dict]:
     """把 probability BUY 优先转换成“卖互斥仓位 + 买剩余量”。
 
+    net=true 时按原 BUY 数量上限减仓，并保留完整的原 BUY。
     当前不要求应用 spread 后的 SELL 参考价与 best bid 交叉，因此转换出的 SELL 可能只是挂单；
     limit=true 时最终 SELL 会在拆单后与 best ask 取较高价。暂不按盘口深度限制数量。
     在 Action 执行时读取 live Cache；之后挂单变化由 Execution barrier 基线比较收口。
@@ -442,9 +449,9 @@ def _expand_probability_inventory(draft: dict, leg: dict, ctx, spread: float = 0
     #     return [draft]
 
     opposite_constraints = instrument_constraints(ctx.cache, opposite_iid)
-    target_constraints = instrument_constraints(ctx.cache, draft["instrument_id"])
     sell_min = _minimum_quantity(opposite_constraints)
-    buy_min = _minimum_quantity(target_constraints)
+    # 单独提交完整 BUY 时，SELL 的数量不受 BUY 剩余量下限约束。
+    buy_min = 0.0 if net else _minimum_quantity(instrument_constraints(ctx.cache, draft["instrument_id"]))
     sell_qty = _reduction_quantity(target_qty, available, sell_min, buy_min)
     if sell_qty <= 0:
         return [draft]
@@ -473,6 +480,9 @@ def _expand_probability_inventory(draft: dict, leg: dict, ctx, spread: float = 0
             "key_suffix": f"reduce:{index}" if multiple else "reduce",
         })
         sells.append(sell)
+
+    if net:
+        return [*sells, draft]
 
     remainder = target_qty - sum(quantity for _, quantity in reductions)
     if remainder <= 1e-9:

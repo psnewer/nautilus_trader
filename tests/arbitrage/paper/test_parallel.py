@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.enums import OrderSide
 from src.arbitrage.common.pair_registry import PairRegistry
 from src.arbitrage.common.params import ArbitrageParams
@@ -231,5 +232,88 @@ def test_paper_combines_pairs_and_keeps_old_round_until_flat(monkeypatch):
         assert (switched.since_switch_wins, switched.since_switch_losses) == (1, 0)
         assert unchanged.since_switch_profit == Decimal("3")
         assert (unchanged.since_switch_wins, unchanged.since_switch_losses) == (1, 1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("complementary", [False, True])
+def test_paper_trade_matches_resting_order_before_later_cancel(complementary):
+    instrument = pm_instrument("ATP", "home")
+    opposite = pm_instrument("ATP", "away", token="tok2")
+    pairs = PairRegistry()
+    pairs.register("p", [instrument.id, opposite.id], game_id=123)
+    registry = StrategyRegistry()
+    strategy = Strategy(
+        scope_key="sport:Tennis",
+        arbitrage_tree=Condition(self_hits=AndExpr(), actions=[_BuyOnce(instrument.id, resting=True)]),
+        compensation_tree=Condition(self_hits=AndExpr()),
+        metadata={"id": "a"},
+    )
+    registry.add_definition(strategy)
+    registry.register_sport("Tennis", strategy)
+    cache = SimpleNamespace(
+        instrument={instrument.id: instrument, opposite.id: opposite}.get,
+        order_book=lambda _: SimpleNamespace(best_bid_price=lambda: 0.37, best_ask_price=lambda: 0.4),
+        get=lambda _: None,
+    )
+
+    async def run():
+        subscriptions = set()
+        router = SimpleNamespace(
+            arbitrage_params=ArbitrageParams(),
+            subscribe_trade_ticks=subscriptions.add,
+            unsubscribe_trade_ticks=subscriptions.remove,
+        )
+        paper = ParallelPaper(router, registry, pairs, PaperExecutionConfig(),
+                              lambda: ArbRiskParams(), {}, asyncio.get_running_loop())
+        paper.subscribe_trades("p")
+        assert subscriptions == {instrument.id, opposite.id}
+        paper.evaluate(EvaluationRequest("p", "MatchedPair", strategy, "Tennis", "ATP"), cache, 1_000_000)
+        tick = SimpleNamespace(
+            instrument_id=opposite.id if complementary else instrument.id,
+            price=0.62 if complementary else 0.38,
+            aggressor_side=AggressorSide.BUYER if complementary else AggressorSide.SELLER,
+            ts_init=2_000_000, ts_event=2_000_000,
+        )
+        def send_trade():
+            views = (tick,)
+            if complementary:
+                views += (SimpleNamespace(**{
+                    **vars(tick),
+                    "instrument_id": instrument.id,
+                    "price": 0.38,
+                    "aggressor_side": (
+                        AggressorSide.SELLER if tick.aggressor_side == AggressorSide.BUYER
+                        else AggressorSide.BUYER
+                    ),
+                }),)
+            paper.trade(SimpleNamespace(tick=tick, ticks=views), cache, 2_000_000)
+
+        send_trade()  # 忙时不积压。
+        await paper.tasks[123]
+        account = paper.accounts["a"]
+        match = account.matches["p"]
+        assert len(match.orders_open()) == 1
+        tick.ts_event = 0
+        send_trade()
+        await paper.tasks[123]
+        assert len(match.orders_open()) == 1
+        tick.ts_event = 2_000_000
+        side = tick.aggressor_side
+        tick.aggressor_side = AggressorSide.SELLER if complementary else AggressorSide.BUYER
+        send_trade()
+        await paper.tasks[123]
+        assert len(match.orders_open()) == 1
+        tick.aggressor_side = side
+        send_trade()
+        await paper.tasks[123]
+        await account._cancel(match)
+        assert not match.orders_open()
+        assert match.positions[str(instrument.id)].avg_px_open == pytest.approx(0.38)
+        assert match.cash_flow == pytest.approx(-1.90)
+        paper.evict("p")
+        await paper.tasks[123]
+        assert not subscriptions
+        await account.exchange.stop()
 
     asyncio.run(run())

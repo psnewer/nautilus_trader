@@ -87,6 +87,25 @@ class TestLiveDataEngine:
         self.engine.dispose()
 
     @pytest.mark.asyncio
+    async def test_trade_frame_publishes_native_tick_before_ack(self):
+        from nautilus_trader.live.trade_frame import TRADE_FRAME_PROCESSED
+        from nautilus_trader.live.trade_frame import TradeFrame
+
+        tick = TestDataStubs.trade_tick()
+        frame = TradeFrame(tick)
+        seen = []
+        self.msgbus.subscribe("data.trades.*", seen.append)
+        self.msgbus.subscribe(TRADE_FRAME_PROCESSED, seen.append)
+        self.engine.start()
+        try:
+            self.engine.process(frame)
+            await eventually(lambda: len(seen) == 2)
+            assert seen == [tick, frame]
+            assert self.cache.trade_tick(tick.instrument_id) == tick
+        finally:
+            self.engine.stop()
+
+    @pytest.mark.asyncio
     async def test_start_when_loop_not_running_logs(self):
         # Arrange, Act
         self.engine.start()

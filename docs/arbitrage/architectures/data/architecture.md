@@ -529,3 +529,11 @@ Store 写入成功且阶段发生跃迁后才发布通知。单个通道发布�
 - [x] ~~真 PM matching info extraction~~ 已落地(见上)。OE NT discovery 已迁移到 `OrbitExchDiscoveryClient` + `sport/details`;`start_ts` 从 `marketStartTime` / `event.openDate` 解析后只用于 NT instrument 时间字段,不写入 `instrument.info`。旧 `OrbitExchScraper` DOM 路径仅供 services 栈使用,不再作为当前待办。
 - [x] OE competition 页存活封装进 `OrbitExchWebSocketHandler` + `on_disconnect` 事件化 reload;旧 `HealthCheckLoop` staleness / 补开已退役
 - [ ] /live-test:双 venue OrderBookDelta 全链路 → strategy 收
+
+### PM 公开成交帧限流
+
+PM Market WS 的 `last_trade_price` 在 DataClient 入队前按已订阅 token 过滤。同价丢弃。每个 PM 来源市场最多一个成交帧在途，每个 token 最多保留一个最新待发帧。DataEngine 处理后确认，DataClient 方可发下一笔。引擎仍走原生 `TradeTick` 缓存和主题发布，回执在处理结束时产生。退订或分片断线清除相关 token 的比较基准与待发帧。合并可能省略中间触价的成交。
+
+本机制独立于[盘口源帧回执](../_cross-cutting/order-book-frame.md#32-源市场-single-flight-与完成回执362)。
+
+DataClient 复用盘口的 `condition_id → InstrumentId` 成员索引。发送成交帧时，以 `1 − 成交价` 和反向主动方向构造对手 token 的视图，与原始成交一起送达 Paper。原始 `TradeTick` 继续写入 NT Cache 和原生主题，互补视图仅在内部成交帧消费。

@@ -15,6 +15,7 @@ from nautilus_trader.adapters.polymarket.sports import SportsGameStateStore
 from nautilus_trader.adapters.polymarket.sports import SportsGameUpdate
 from nautilus_trader.adapters.polymarket.sports import sports_data_type
 from nautilus_trader.common.actor import Actor
+from nautilus_trader.live.trade_frame import TRADE_FRAME_READY
 from nautilus_trader.model.identifiers import ClientId
 from nautilus_trader.model.identifiers import ClientOrderId
 from nautilus_trader.model.identifiers import InstrumentId
@@ -345,6 +346,8 @@ class StrategyRouter(Actor):
         )
         self._msgbus.subscribe(topic=TOPIC_ARBITRAGE_PARAMS, handler=self._on_set_arbitrage_params_cmd)
         self._msgbus.subscribe(topic=TOPIC_MATCH_OUTCOME, handler=self._on_match_outcome)
+        if self.paper is not None:
+            self._msgbus.subscribe(topic=TRADE_FRAME_READY, handler=self._on_paper_trade_frame)
 
     def on_stop(self) -> None:
         for topic, handler in (
@@ -360,7 +363,13 @@ class StrategyRouter(Actor):
             self._release_market(key)
         self._pair_market_obd.clear()
         if self.paper is not None:
+            self._msgbus.unsubscribe(topic=TRADE_FRAME_READY, handler=self._on_paper_trade_frame)
+            self.paper.unsubscribe_trades()
             self.paper.stop()
+
+    def _on_paper_trade_frame(self, frame) -> None:
+        if self.is_running:
+            self.paper.trade(frame, self.cache, self.clock.timestamp_ns())
 
     def on_data(self, data) -> None:
         if isinstance(data, PairEvicted):
@@ -382,6 +391,8 @@ class StrategyRouter(Actor):
             self._initialize_pair_prices(data)
             self._ensure_obd_subscribed(data)
             self._ensure_sports_subscribed(data)
+            if self.paper is not None:
+                self.paper.subscribe_trades(data.pair_id)
         # 2. score 预处理已完成，在默认优先级按 game 派发评估。
         if isinstance(data, SportsGameUpdate):
             if not data.ended:

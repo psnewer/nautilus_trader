@@ -30,6 +30,9 @@ from nautilus_trader.data.messages import DataCommand
 from nautilus_trader.data.messages import DataResponse
 from nautilus_trader.data.messages import RequestData
 from nautilus_trader.live.enqueue import ThrottledEnqueuer
+from nautilus_trader.live.trade_frame import TRADE_FRAME_PROCESSED
+from nautilus_trader.live.trade_frame import TRADE_FRAME_READY
+from nautilus_trader.live.trade_frame import TradeFrame
 
 
 class LiveDataEngine(DataEngine):
@@ -483,7 +486,14 @@ class LiveDataEngine(DataEngine):
                     if data is self._sentinel:
                         break
 
-                    self._handle_data(data)
+                    if isinstance(data, TradeFrame):
+                        try:
+                            self._handle_data(data.tick)
+                            self._msgbus.publish(TRADE_FRAME_READY, data, external_pub=False)
+                        finally:
+                            self._msgbus.publish(TRADE_FRAME_PROCESSED, data)
+                    else:
+                        self._handle_data(data)
                 except asyncio.CancelledError:
                     self._log.warning("Data message queue canceled")
                     break

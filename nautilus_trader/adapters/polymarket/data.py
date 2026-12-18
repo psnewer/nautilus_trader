@@ -13,6 +13,7 @@
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
 import asyncio
+from decimal import Decimal
 from typing import Any
 
 import msgspec
@@ -58,11 +59,15 @@ from nautilus_trader.data.messages import UnsubscribeQuoteTicks
 from nautilus_trader.data.messages import UnsubscribeTradeTicks
 from nautilus_trader.live.data_client import LiveMarketDataClient
 from nautilus_trader.live.market_frame import MarketFrameConflater
+from nautilus_trader.live.trade_frame import TRADE_FRAME_PROCESSED
+from nautilus_trader.live.trade_frame import TradeFrame
 from nautilus_trader.model.book import OrderBook
 from nautilus_trader.model.data import BookOrder
 from nautilus_trader.model.data import OrderBookDelta
 from nautilus_trader.model.data import OrderBookDeltas
 from nautilus_trader.model.data import QuoteTick
+from nautilus_trader.model.data import TradeTick
+from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.enums import BookAction
 from nautilus_trader.model.enums import BookType
 from nautilus_trader.model.enums import OrderSide
@@ -159,6 +164,11 @@ class PolymarketDataClient(LiveMarketDataClient):
 
         # Hot caches
         self._last_quotes: dict[InstrumentId, QuoteTick] = {}
+        self._trade_tokens: dict[InstrumentId, str] = {}
+        self._last_trade_prices: dict[InstrumentId, Decimal] = {}
+        self._trade_inflight: dict[str, TradeFrame] = {}
+        self._trade_pending: dict[str, dict[InstrumentId, tuple[BinaryOption, PolymarketTrade, int]]] = {}
+        self._msgbus.subscribe(TRADE_FRAME_PROCESSED, self._on_trade_frame_processed)
         self._local_books: dict[InstrumentId, OrderBook] = {}
         self._market_order_book_members: dict[str, tuple[InstrumentId, ...]] = {}
         self._market_snapshot_buffer: dict[str, dict[InstrumentId, OrderBookDeltas]] = {}
@@ -191,6 +201,8 @@ class PolymarketDataClient(LiveMarketDataClient):
 
     async def _disconnect(self) -> None:
         self._disconnecting = True
+        self._last_trade_prices.clear()
+        self._trade_pending.clear()
 
         if self._update_instruments_task:
             self._update_instruments_task.cancel()
@@ -254,6 +266,9 @@ class PolymarketDataClient(LiveMarketDataClient):
             return
 
         disconnected_tokens = set(token_ids)
+        for instrument_id in self._trade_tokens:
+            if get_polymarket_token_id(instrument_id) in disconnected_tokens:
+                self._clear_pending_trade(instrument_id)
         instrument_ids = {
             instrument_id
             for instrument_id in self._local_books
@@ -509,6 +524,7 @@ class PolymarketDataClient(LiveMarketDataClient):
 
         if command.instrument_id not in self.subscribed_trade_ticks():
             return
+        self._trade_tokens[command.instrument_id] = get_polymarket_condition_id(command.instrument_id)
 
         token_id = get_polymarket_token_id(command.instrument_id)
 
@@ -532,8 +548,20 @@ class PolymarketDataClient(LiveMarketDataClient):
         await self._ws_client.unsubscribe(token_id)
 
     async def _unsubscribe_trade_ticks(self, command: UnsubscribeTradeTicks) -> None:
+        self._clear_pending_trade(command.instrument_id)
+        if self._trade_tokens.pop(command.instrument_id, None) is None:
+            return
         token_id = get_polymarket_token_id(command.instrument_id)
         await self._ws_client.unsubscribe(token_id)
+
+    def _clear_pending_trade(self, instrument_id: InstrumentId) -> None:
+        self._last_trade_prices.pop(instrument_id, None)
+        market_id = self._trade_tokens.get(instrument_id)
+        pending = self._trade_pending.get(market_id)
+        if pending is not None:
+            pending.pop(instrument_id, None)
+            if not pending:
+                self._trade_pending.pop(market_id, None)
 
     async def _unsubscribe_bars(self, command: UnsubscribeBars) -> None:
         self._log.error(
@@ -628,6 +656,8 @@ class PolymarketDataClient(LiveMarketDataClient):
             self._handle_book_snapshot(instrument=instrument, ws_message=msg)
         elif isinstance(msg, PolymarketTrade):
             instrument_id = get_polymarket_instrument_id(msg.market, msg.asset_id)
+            if instrument_id not in self._trade_tokens:
+                return
             instrument = self._cache.instrument(instrument_id)
             if instrument is None:
                 self._log.error(f"Cannot find instrument for {instrument_id}")
@@ -907,9 +937,67 @@ class PolymarketDataClient(LiveMarketDataClient):
         instrument: BinaryOption,
         ws_message: PolymarketTrade,
     ) -> None:
-        now_ns = self._clock.timestamp_ns()
-        trade = ws_message.parse_to_trade_tick(instrument=instrument, ts_init=now_ns)
-        self._handle_data(trade)
+        market_id = self._trade_tokens.get(instrument.id)
+        if market_id is None or self._disconnecting:
+            return
+        price = Decimal(ws_message.price)
+        if not price.is_finite() or not 0 < price < 1 or self._last_trade_prices.get(instrument.id) == price:
+            return
+        self._last_trade_prices[instrument.id] = price
+        received = self._clock.timestamp_ns()
+        if market_id in self._trade_inflight:
+            pending = self._trade_pending.setdefault(market_id, {})
+            pending.pop(instrument.id, None)
+            pending[instrument.id] = (instrument, ws_message, received)
+            return
+        self._send_trade_frame(market_id, instrument, ws_message, received)
+
+    def _send_trade_frame(self, market_id, instrument, ws_message, received) -> None:
+        tick = ws_message.parse_to_trade_tick(instrument=instrument, ts_init=received)
+        complement = None
+        members = self._market_order_book_members.get(market_id, ())
+        if len(members) == 2 and tick.instrument_id in members:
+            opposite_id = members[1] if members[0] == tick.instrument_id else members[0]
+            opposite = self._cache.instrument(opposite_id)
+            if opposite is not None:
+                complement = TradeTick(
+                    instrument_id=opposite_id,
+                    price=opposite.make_price(Decimal(1) - Decimal(ws_message.price)),
+                    size=opposite.make_qty(float(tick.size)),
+                    aggressor_side=(
+                        AggressorSide.SELLER if tick.aggressor_side == AggressorSide.BUYER
+                        else AggressorSide.BUYER
+                    ),
+                    trade_id=tick.trade_id,
+                    ts_event=tick.ts_event,
+                    ts_init=tick.ts_init,
+                )
+        frame = TradeFrame(tick, complement)
+        self._trade_inflight[market_id] = frame
+        try:
+            self._handle_data(frame)
+        except Exception:
+            self._trade_inflight.pop(market_id, None)
+            raise
+
+    def _on_trade_frame_processed(self, frame: TradeFrame) -> None:
+        market_id = get_polymarket_condition_id(frame.tick.instrument_id)
+        if self._trade_inflight.get(market_id) is not frame:
+            return
+        self._trade_inflight.pop(market_id)
+        pending = self._trade_pending.get(market_id)
+        if not pending or self._disconnecting:
+            return
+        while pending:
+            instrument, ws_message, received = pending.pop(next(iter(pending)))
+            if not pending:
+                self._trade_pending.pop(market_id)
+            try:
+                self._send_trade_frame(market_id, instrument, ws_message, received)
+            except Exception as exc:
+                self._log.warning(f"Cannot publish PM trade frame for {instrument.id}: {exc!r}")
+            else:
+                break
 
     def _handle_instrument_update(
         self,

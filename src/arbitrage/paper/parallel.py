@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 from nautilus_trader.adapters.polymarket.common.parsing import calculate_commission
 from nautilus_trader.adapters.polymarket.sports import SportsGameStateStore
+from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.enums import LiquiditySide
 from nautilus_trader.model.enums import OrderStatus
 from nautilus_trader.model.identifiers import InstrumentId
@@ -279,6 +280,36 @@ class _Account:
         if request is not None:
             await self._evaluate(strategy, request, frame, match)
         filled.extend(self._sync_fills(match, frame.timestamp))
+        await self._after_fills(strategy, request, frame, match, filled)
+
+    async def trade(self, strategy, frame, ticks):
+        match = self.matches[frame.pair_id]
+        for order in match.orders_open():
+            tick = ticks.get(order.instrument_id)
+            if tick is None:
+                continue
+            # PM 上游时间只有毫秒精度；同毫秒用本地接收时间判断先后。
+            submitted = order.ts_submitted
+            if tick.ts_init <= submitted or tick.ts_event < submitted // 1_000_000 * 1_000_000:
+                continue
+            buyer = tick.aggressor_side == AggressorSide.BUYER
+            if (order.side.name == "SELL") != buyer:
+                continue
+            if order.time_in_force.name in {"IOC", "FAK", "FOK"}:
+                continue
+            stored = self.exchange.store.order(order.venue_order_id)
+            if stored is None:
+                continue
+            price = float(tick.price)
+            trade = self.exchange._match_order(
+                stored, price if buyer else None, None if buyer else price,
+                immediate=False,
+            )
+            if trade is not None:
+                self.exchange._placement_sent.discard(order.venue_order_id)
+        await self._after_fills(strategy, None, frame, match, self._sync_fills(match, frame.timestamp))
+
+    async def _after_fills(self, strategy, request, frame, match, filled):
         while filled and strategy.order_filled_tree is not None:
             order, event = filled.pop(0)
             await self._evaluate(
@@ -379,7 +410,7 @@ class _Account:
         order.filled_qty = 0.0
         order.status = OrderStatus.ACCEPTED
         order.ts_init = frame.timestamp
-        order.ts_submitted = frame.timestamp
+        order.ts_submitted = frame.now_ns() if frame.now_ns is not None else frame.timestamp
         order.account = strategy_id
         order.pair_id = frame.pair_id
         client_id = str(order.client_order_id)
@@ -487,6 +518,8 @@ class ParallelPaper:
         self.live: dict[tuple[str, str], _LiveResult] = {}
         self.active: dict[str, str] = {}
         self._active_candidates: dict[str, frozenset[str]] = {}
+        self._trade_subscriptions: dict[str, set[InstrumentId]] = {}
+        self._trade_refcounts: dict[InstrumentId, int] = {}
         self.tasks: dict[int | str, asyncio.Task] = {}
         self._pending: dict[int | str, deque] = {}
         self._game_by_pair: dict[str, int] = {}
@@ -498,6 +531,32 @@ class ParallelPaper:
         self._round_stats: dict[str, dict[str, _Performance]] = {}
         self._game_rounds: dict[int, dict] = defaultdict(dict)
         self._stopping = False
+
+    def subscribe_trades(self, pair_id):
+        members = self._trade_subscriptions.setdefault(pair_id, set())
+        for raw in self.pairs.instrument_ids_for_pair(pair_id):
+            if venue_id_from_instrument_id(raw) != POLYMARKET:
+                continue
+            iid = InstrumentId.from_str(str(raw))
+            if iid not in members:
+                count = self._trade_refcounts.get(iid, 0)
+                if count == 0:
+                    self.router.subscribe_trade_ticks(iid)
+                self._trade_refcounts[iid] = count + 1
+                members.add(iid)
+
+    def unsubscribe_trades(self):
+        for pair_id in tuple(self._trade_subscriptions):
+            self._release_trades(pair_id)
+
+    def _release_trades(self, pair_id):
+        for iid in self._trade_subscriptions.pop(pair_id, ()):
+            count = self._trade_refcounts[iid] - 1
+            if count:
+                self._trade_refcounts[iid] = count
+            else:
+                self._trade_refcounts.pop(iid)
+                self.router.unsubscribe_trade_ticks(iid)
 
     def _queue_key(self, pair_id):
         game_id = self._game_by_pair.get(pair_id)
@@ -554,13 +613,15 @@ class ParallelPaper:
         return SimpleNamespace(
             pair_id=pair_id, instruments=instruments, books=books, timestamp=timestamp,
             sports_store=sports, phase_store=SportsPhaseStore(public_cache), score=score,
-            public_state=public_state,
+            public_state=public_state, now_ns=getattr(getattr(self.router, "clock", None), "timestamp_ns", None),
         )
 
     def evaluate(self, request, cache, timestamp, *, has_live_inventory=False):
         pair_id = request.pair_id
         key = self._queue_key(pair_id)
-        if key in self._finished_games:
+        if key in self._finished_games or (
+            request.event_name in {"MarketOrderBookDeltas", "OrderBookDeltas"} and key in self.tasks
+        ):
             return
         self.active[pair_id] = request.strategy.metadata["id"]
         bindings = self.registry.paper_bindings(
@@ -578,12 +639,36 @@ class ParallelPaper:
 
     def market(self, pair_id, cache, timestamp):
         key = self._queue_key(pair_id)
-        if key in self._finished_games:
+        if key in self._finished_games or key in self.tasks:
             return
         if (
-            key in self.tasks or any(pair_id in account.matches for account in self.accounts.values())
+            any(pair_id in account.matches for account in self.accounts.values())
         ) and (frame := self._capture_frame(pair_id, cache, timestamp)) is not None:
             self._enqueue(key, self._market, frame, self.active.get(pair_id))
+
+    def trade(self, trade_frame, cache, timestamp):
+        tick = trade_frame.tick
+        if tick.aggressor_side not in {AggressorSide.BUYER, AggressorSide.SELLER}:
+            return
+        pair_id = self.pairs.get(tick.instrument_id)
+        members = self._trade_subscriptions.get(pair_id)
+        if members is None or tick.instrument_id not in members:
+            return
+        key = self._queue_key(pair_id)
+        if key in self._finished_games or key in self.tasks:
+            return
+        ticks = {item.instrument_id: item for item in trade_frame.ticks if item.instrument_id in members}
+        accounts = tuple(
+            (sid, account) for sid, account in self.accounts.items()
+            if (match := account.matches.get(pair_id)) is not None
+            and any(order.instrument_id in ticks for order in match.orders_open())
+        )
+        if accounts and (frame := self._capture_frame(pair_id, cache, timestamp)) is not None:
+            self._enqueue(key, self._trade, frame, ticks, accounts)
+
+    async def _trade(self, frame, ticks, accounts):
+        for sid, account in accounts:
+            await account.trade(self.definitions[sid], frame, ticks)
 
     def _capture_frame(self, pair_id, cache, timestamp):
         try:
@@ -781,6 +866,7 @@ class ParallelPaper:
         return profits
 
     def evict(self, pair_id):
+        self._release_trades(pair_id)
         self.active.pop(pair_id, None)
         key = self._queue_key(pair_id)
         if key not in self._finished_games:

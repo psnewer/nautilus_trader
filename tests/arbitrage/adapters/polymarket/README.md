@@ -813,3 +813,9 @@ test_user_channel_keeps_default_idle_timeout_for_live`。
 outcome 与比分；回写失败只告警，不改变已接受订单的 ACK/终态。Live 模式不调用该端点。
 **验收**：`test_paper_order_metadata_preserves_pair_origin_intent_and_score` /
 `test_persist_paper_order_metadata_posts_to_local_service`。
+
+## pm-data-trade-frame：成交源帧限流
+
+前置：同一个 PM 市场的两个 token 已订阅。
+输入与步骤：首帧入队后暂缓 DataEngine 回执，连续推送同价和变价消息，再逐一回执。退订一个 token 后重复。
+验收：市场最多一帧在途，各 token 只保留最新待发帧，退订清掉该 token 待发状态。DataEngine 将获准入队的事件按原生 `TradeTick` 发布。

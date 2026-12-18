@@ -224,6 +224,7 @@ class StrategyRegistry:
 - 只读取该 pair 命中的 binding。选策变化后，场次仍有实际挂单或持仓时，后续实盘评估进入 `switch_strategy`。清空后下一轮读取 binding 此时选中的策略。曾持仓的历史仍可供策略树读取。
 - 已调度的计划沿当前执行链路提交。接管策略生成的撤单或指定 `position_id` 的平仓计划由订单或仓位的原 NT 实例提交。实际回报仍交给该实例，其风控参数照常生效。接管树如果生成新开仓计划，就由接管策略自身提交。
 - `live|paper` 的候选合并、模拟账户及轮次统计见 [Paper §8](../paper/architecture.md#8-实盘与模拟并跑)。
+- Router 将 PM DataClient 归一的内部成交帧送给并跑 Paper，见 [Paper §8.2](../paper/architecture.md#82-公开成交触发模拟挂单2026-12-18已实现)。
 
 #### 3.3.2 使用 NT 原生实例的事件路由（2026-12-12，已实现）
 
@@ -825,6 +826,7 @@ score 显式绕过该闸，不增加 pending/replay 队列；
 - 冷启动安全:`cache.instrument(iid)` 返 None → warning + skip,不 raise
 
 **PlaceBetsAction 规划边界**:
+- `net` 默认为 `false`。设为 `true` 时，概率市场 BUY 保留原标的和完整计划数量，并额外生成对向仓位的 SELL 减仓腿。SELL 总量以原 BUY 数量和可用对向仓位为上限，并满足 SELL 最低数量要求。例如计划买入 5 份 YES 且持有 5 份 NO 时，计划包含卖出 5 份 NO 和买入 5 份 YES。
 - 汇总日志为 `PlaceBets[prepare]`；只表示计划已构造，不表示订单已经提交。
 - 只有统一分发器输出的 `ExecutionPlan[submit]` / `ExecutionPlan[cancel]` 才表示某个计划
   已被选中并开始执行；同轮未胜出的树可以有 `PlaceBets[prepare]`，但不会有执行副作用。

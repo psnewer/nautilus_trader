@@ -347,6 +347,12 @@ result / fire 分支输出 INFO 级低噪声日志,用于 skip=true NT-node smok
 **Slice 9.5 in-process e2e smoke**(`test_mean_rebate_e2e.py`):
 - ✅ 完整 e2e:JSON config → JSON loader → Strategy(Check/Action registry)→ `evaluate_tree` 命中(rate=0.25,3-way 套利) → `PlaceBetsAction.execute` log 3 leg(`would submit: ... qty=5.6250 price=4.0` × 3)
 
+### strategy-4.place-bets.net 对向仓位拆单
+
+- 前置与输入：准备概率市场 BUY 输入腿和对向 LONG 仓位，分别覆盖全量转换、部分转换和无对向仓位。
+- 步骤：分别用 `net=true` 和缺省参数生成执行计划。
+- 验收：`net=true` 时，输入 `BUY YES 5` 且持有 `NO 5`，生成 `SELL NO 5` 和 `BUY YES 5`。对向仓位不足时按可下单数量减仓，BUY 仍为 5。无可减仓数量时仅生成原 BUY。缺省时对向 SELL 仍抵扣原 BUY 份数。
+
 ### strategy-4.29:PlaceBetsAction spread 限价偏移
 - **.1**:`spread=0.02` 时最终订单先转成 YES 隐含概率，BUY 概率减 0.02、SELL 概率加
   0.02；`spread=-0.02` 时反向偏移，BUY 概率加 0.02、SELL 概率减 0.02。随后反算为 venue
@@ -1346,3 +1352,9 @@ PRE/IN_PLAY/POST；OE/SE IN_PLAY 可在 PMS 首帧前阻止 first_price，但 ph
 **期望**：decision 收到已计入本场盈亏的只读统计。Registry 只在策略 ID 改变时返回换策 scope，Paper 据此推进对应轮次。只读旧配置或纯实盘场景继续支持原四参数 decision。
 
 **验收**：Paper 回调用例核对实际选择和轮次，Registry 既有用例核对原接口兼容。
+
+## strategy-paper-trade：路由公开成交帧
+
+前置：`live|paper` 已配对 PM 市场。
+输入与步骤：发送原生 `TradeTick`，随后驱逐比赛。
+验收：成交帧交给 Paper 撮合，撤销最后一个绑定引用时退订。普通实盘策略评估仍由其原行情和比分路径派发。

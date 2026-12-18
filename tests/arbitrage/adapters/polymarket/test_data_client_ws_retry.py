@@ -15,12 +15,14 @@ from nautilus_trader.adapters.polymarket.schemas.book import PolymarketQuotes
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock
 from nautilus_trader.common.component import MessageBus
+from nautilus_trader.live.trade_frame import TradeFrame
 from nautilus_trader.model.book import OrderBook
 from nautilus_trader.model.currencies import USDC
 from nautilus_trader.model.data import BookOrder
 from nautilus_trader.model.data import CustomData
 from nautilus_trader.model.data import OrderBookDelta
 from nautilus_trader.model.data import OrderBookDeltas
+from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.enums import AssetClass
 from nautilus_trader.model.enums import BookAction
 from nautilus_trader.model.enums import BookType
@@ -208,6 +210,52 @@ def test_publish_deltas_records_first_pm_obd() -> None:
 
         assert c._book_deltas_published == 2
         assert emitted == [deltas, deltas]
+    finally:
+        loop.close()
+
+
+def test_trade_frames_keep_latest_pending_tick_per_token() -> None:
+    loop = asyncio.new_event_loop()
+    try:
+        client = _client(loop)
+        yes = _instrument(token_id="1")
+        no = _instrument(token_id="2", outcome="NO")
+        for instrument in (yes, no):
+            client._cache.add_instrument(instrument)
+            client._trade_tokens[instrument.id] = "0xCONDITION"
+        client._market_order_book_members["0xCONDITION"] = (yes.id, no.id)
+        emitted = []
+        client._handle_data = emitted.append
+
+        def receive(asset, price):
+            client._handle_raw_ws_message((
+                '{"event_type":"last_trade_price","market":"0xCONDITION",'
+                f'"asset_id":"{asset}","price":"{price}",'
+                '"fee_rate_bps":"0","side":"SELL","size":"5","timestamp":"1000"}'
+            ).encode())
+
+        receive("1", "0.40")
+        receive("1", "0.400")
+        receive("1", "0.41")
+        receive("2", "0.60")
+        receive("1", "0.42")
+        assert len(emitted) == 1
+        assert isinstance(emitted[0], TradeFrame)
+        assert float(emitted[0].tick.price) == 0.4
+        assert len(emitted[0].ticks) == 2
+        assert emitted[0].ticks[1].instrument_id == no.id
+        assert float(emitted[0].ticks[1].price) == 0.6
+        assert emitted[0].ticks[1].aggressor_side == AggressorSide.BUYER
+        client._on_trade_frame_processed(emitted[0])
+        assert emitted[1].tick.instrument_id == no.id
+        client._on_trade_frame_processed(emitted[0])
+        assert len(emitted) == 2
+        client._on_trade_frame_processed(emitted[1])
+        assert emitted[2].tick.instrument_id == yes.id
+        assert float(emitted[2].tick.price) == 0.42
+        client._on_trade_frame_processed(emitted[2])
+        assert not client._trade_inflight
+        assert not client._trade_pending
     finally:
         loop.close()
 
