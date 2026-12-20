@@ -64,6 +64,7 @@ class ShareLimitModification(Action):
         self._current_position_gate = current_position_gate
         self._opposite_position = position_gate["enable"]
         self._opposite_position_different_game = position_gate["different_game"]
+        self._opposite_position_different_set = position_gate["different_set"]
         self._opposite_position_break_tp = position_gate["break_tp"]
         self._opposite_position_tp_reverse = self._opposite_position and position_gate["position_tp_reverse"]
         self._opposite_position_tp = position_gate["position_tp"] or self._opposite_position_tp_reverse
@@ -230,16 +231,18 @@ class ShareLimitModification(Action):
                 if float(share) > 0.0
             }
             eligible_held_outcomes = current_outcomes
-            if current_outcomes and self._opposite_position:
-                if self._opposite_position_break_tp is not None:
-                    eligible_held_outcomes &= _different_game_position_outcomes(
-                        ctx,
-                        break_tp=self._opposite_position_break_tp,
-                    )
-                elif self._opposite_position_tp:
-                    eligible_held_outcomes &= _different_game_position_outcomes(ctx, position_tp=True)
-                elif self._opposite_position_different_game:
-                    eligible_held_outcomes &= _different_game_position_outcomes(ctx)
+            if current_outcomes and self._opposite_position and (
+                self._opposite_position_break_tp is not None
+                or self._opposite_position_tp
+                or self._opposite_position_different_game
+                or self._opposite_position_different_set
+            ):
+                eligible_held_outcomes &= _score_filtered_position_outcomes(
+                    ctx,
+                    different_set=self._opposite_position_different_set,
+                    position_tp=self._opposite_position_tp,
+                    break_tp=self._opposite_position_break_tp,
+                )
         except (AttributeError, TypeError, ValueError, PositionOutcomeInvariantError) as exc:
             _LOG.error(
                 f"ShareLimitModification[{gate_name}]: pair={ctx.pair_id} "
@@ -513,9 +516,10 @@ class ShareLimitModification(Action):
         return float(value) if value is not None else None
 
 
-def _different_game_position_outcomes(
+def _score_filtered_position_outcomes(
     ctx: EvalContext,
     *,
+    different_set: bool = False,
     position_tp: bool = False,
     break_tp: int | None = None,
 ) -> set[str]:
@@ -537,6 +541,8 @@ def _different_game_position_outcomes(
     for position in pair_positions(ctx):
         opening_score = _opening_score_key(ctx, position)
         if opening_score is None or opening_score == current_score:
+            continue
+        if different_set and len(opening_score) == len(current_score):
             continue
         if require_break and (
             not same_set(opening_score, current_score)
@@ -601,7 +607,13 @@ def _normalize_opposite_position(raw: dict | bool) -> dict[str, bool | int | Non
         raw = {"enable": raw}
     if not isinstance(raw, dict):
         raise ValueError("share_limit: opposite_position must be a boolean or an object")
-    params = {"enable": False, "different_game": False, "position_tp": False, "position_tp_reverse": False}
+    params = {
+        "enable": False,
+        "different_game": False,
+        "different_set": False,
+        "position_tp": False,
+        "position_tp_reverse": False,
+    }
     unknown = set(raw) - params.keys() - {"break_tp"}
     if unknown:
         raise ValueError(f"share_limit: opposite_position has unknown fields: {sorted(unknown)}")
