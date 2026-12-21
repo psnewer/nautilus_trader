@@ -309,7 +309,8 @@ class StrategyRouter(Actor):
         if self._log_evaluations:
             self._log.info(
                 f"Strategy evaluate scheduled: pair_id={pair_id}, sport={sport}, "
-                f"competition={competition}, event={event_name}, "
+                f"competition={competition}, strategy_id={request.strategy.metadata.get('id', '')}, "
+                f"handover={request.handover}, event={event_name}, "
                 f"order_books={self._pair_order_book_values(pair_id)}",
             )
         strategy_id = request.strategy.metadata.get("id", "")

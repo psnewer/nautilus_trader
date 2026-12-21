@@ -75,10 +75,15 @@ def _decide_enjure(_result, current, data, params, stats):
         return stats[sid].since_switch_wins - stats[sid].since_switch_losses
 
     lowest = min(alternatives, key=profit)
-    if net_wins(current) >= 3 or (profit(current) > 0 and profit(lowest) < 0):
-        return lowest, data
+    if net_wins(current) >= 3:
+        return lowest, {"rule": "net_wins"}
+    if profit(current) > 0 and profit(lowest) < 0:
+        return lowest, {"rule": "positive_profit"}
     losing = [sid for sid in alternatives if net_wins(sid) <= -3]
-    return (min(losing, key=profit) if losing else current), data
+    return (
+        (min(losing, key=profit), {"rule": "alternative_net_losses"})
+        if losing else (current, {"rule": "hold"})
+    )
 
 
 register_binding_decision("enjure", BindingDecision(_initialize_enjure, _keep_current, _decide_enjure))
@@ -237,6 +242,16 @@ class StrategyRegistry:
     def decision_candidate_ids(self, scope: str) -> tuple[str, ...]:
         state = self._decisions[scope]
         return state.candidates or (state.strategy_id,)
+
+    def decision_rule(self, scope: str) -> str | None:
+        state = self._decisions[scope]
+        if state.function.decide_with_paper is _decide_enjure:
+            return state.data.get("rule")
+        return None
+
+    @property
+    def uses_paper_decisions(self) -> bool:
+        return any(state.function.decide_with_paper is not None for state in self._decisions.values())
 
     @staticmethod
     def _scope_keys(pair_id, competition, sport, competition_pm=None):

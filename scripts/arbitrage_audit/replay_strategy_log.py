@@ -32,6 +32,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from decimal import Decimal
 from heapq import heappop
 from heapq import heappush
 from pathlib import Path
@@ -41,15 +42,18 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from launchers.arb_node import register_builtin_checks_and_actions
+from nautilus_trader.adapters.polymarket.common.parsing import calculate_commission
 from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_PHASE
 from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_SCORE
 from nautilus_trader.adapters.polymarket.sports import SportsGameDataFilter
 from nautilus_trader.adapters.polymarket.sports import SportsGameDataProcessor
 from nautilus_trader.adapters.polymarket.sports import SportsGameStateStore
 from nautilus_trader.adapters.polymarket.sports import SportsGameUpdate
+from nautilus_trader.model.enums import LiquiditySide
 from src.arbitrage.common.pair_prices import PairPriceStore
 from src.arbitrage.common.sports_phase import SportsPhaseStore
 from src.arbitrage.matching.events import MatchOutcome
+from src.arbitrage.paper.parallel import ParallelPaper
 from src.arbitrage.paper.polymarket import PaperServerConfig
 from src.arbitrage.paper.polymarket import PaperStore
 from src.arbitrage.paper.polymarket import PolymarketPaperExchange
@@ -120,7 +124,10 @@ def _open_text(path: Path):
 def _timestamp_ns(line: str) -> int | None:
     match = ISO_TS.search(line)
     if match:
-        return int(datetime.fromisoformat(match.group(1) + "+00:00").timestamp() * 1_000_000_000)
+        whole, fraction = match.group(1).split(".")
+        return int(datetime.fromisoformat(whole + "+00:00").timestamp()) * 1_000_000_000 + int(
+            fraction[:9].ljust(9, "0"),
+        )
     match = LOCAL_TS.search(line)
     if match:
         value = datetime.strptime(".".join(match.groups()), "%Y-%m-%d %H:%M:%S.%f").replace(
@@ -199,6 +206,7 @@ class _Order:
     trigger_ratio: str = ""
     fill_ts_ns: int | None = None
     fill_price: float | None = None
+    fill_fee: float = 0.0
     fill_score: str = ""
     fill_period: str = ""
     cancel_ts_ns: int | None = None
@@ -206,6 +214,7 @@ class _Order:
     cancel_period: str = ""
     cancel_reason: str = ""
     source_tree: str = ""
+    strategy_id: str = ""
 
     def is_closed(self) -> bool:
         return self.status in {"FILLED", "CANCELED", "DENIED", "REJECTED", "EXPIRED"}
@@ -700,10 +709,23 @@ def _update_price_state(price_store, cache, registry, pair, books, event, phase,
 class _ReplayPaperExchange(PolymarketPaperExchange):
     """关闭外部 WS,只接收日志帧的现有 PM paper exchange。"""
 
-    def __init__(self, config, store, condition_id: str) -> None:
+    def __init__(self, config, store, condition_id: str, fees=None) -> None:
         super().__init__(config, store)
         self._condition_id = condition_id
         self.events = []
+        self.fees = fees or {}
+
+    def _fill_commission(self, order, price, *, immediate):
+        if not immediate:
+            return 0.0
+        rate = self.fees.get(order["asset_id"], self.fees.get("*", Decimal(0)))
+        if rate is None:
+            raise ValueError(
+                f"{self._condition_id}: 即时成交缺少 PM 费率，请提供带费率日志、目录或 --assume-pm-taker-fee",
+            )
+        return calculate_commission(
+            Decimal(str(order["original_size"])), Decimal(str(price)), rate, LiquiditySide.TAKER,
+        )
 
     async def resolve_market(self, token_id: str) -> str:
         return self._condition_id
@@ -716,7 +738,7 @@ class _ReplayPaperExchange(PolymarketPaperExchange):
 
 
 class _PaperReplay:
-    def __init__(self, pair: str, starting_balance: float) -> None:
+    def __init__(self, pair: str, starting_balance: float, fees=None) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="arb-paper-replay-")
         database = str(Path(self._tmp.name) / "paper.sqlite3")
         self.store = PaperStore(database, starting_balance, reset=True)
@@ -724,6 +746,7 @@ class _PaperReplay:
             PaperServerConfig(database_path=database, starting_balance=starting_balance),
             self.store,
             condition_id=pair,
+            fees=fees,
         )
         self._pair = pair
         self._starting_balance = float(starting_balance)
@@ -820,6 +843,7 @@ class _PaperReplay:
         source_tree: str,
         cache: _Cache,
         risk_config: dict,
+        risk_by_order=None,
         share: float,
         timestamp: int,
         event: str,
@@ -829,20 +853,15 @@ class _PaperReplay:
         trigger_ratio: str,
     ) -> list[dict]:
         specs = [prepared.spec for prepared in plan.orders]
-        if not _probability_risk_allows(specs, risk_config):
+        risks = [risk_config] * len(specs) if risk_by_order is None else risk_by_order
+        if any(not _probability_risk_allows([spec], risk) for spec, risk in zip(specs, risks, strict=True)):
             return [_denial(timestamp, event, score, period, phase, source_tree, "probability_denied", specs)]
-        profit_allowed, profit_reason = self.profit_gate_allows(specs, risk_config, share)
-        if not profit_allowed:
-            return [_denial(
-                timestamp,
-                event,
-                score,
-                period,
-                phase,
-                source_tree,
-                profit_reason,
-                specs,
-            )]
+        for spec, risk in zip(specs, risks, strict=True):
+            profit_allowed, profit_reason = self.profit_gate_allows([spec], risk, share)
+            if not profit_allowed:
+                return [_denial(
+                    timestamp, event, score, period, phase, source_tree, profit_reason, specs,
+                )]
         for prepared in plan.orders:
             spec = prepared.spec
             if str(prepared.venue).upper() != "POLYMARKET":
@@ -956,6 +975,7 @@ class _PaperReplay:
                 trade = trades.get(str(row["id"])) or {}
                 order.fill_ts_ns = timestamp
                 order.fill_price = float(trade.get("price") or order.price)
+                order.fill_fee = float(trade.get("commission", 0.0))
                 order.fill_score = score
                 order.fill_period = period
                 if order.side == "BUY" and order.instrument_id not in previously_open:
@@ -1048,6 +1068,7 @@ def _order_record(order: _Order) -> dict:
         "intent": _tag_value(order, "intent"),
         "magic": _tag_value(order, "magic"),
         "source_tree": order.source_tree,
+        "strategy_id": order.strategy_id,
         "status": order.status,
         "submit_ts_ns": order.ts_submitted,
         "submit_score": order.submit_score,
@@ -1057,6 +1078,7 @@ def _order_record(order: _Order) -> dict:
         "trigger_ratio": order.trigger_ratio,
         "fill_ts_ns": order.fill_ts_ns,
         "fill_price": order.fill_price,
+        "fill_fee": order.fill_fee,
         "fill_score": order.fill_score,
         "fill_period": order.fill_period,
         "cancel_ts_ns": order.cancel_ts_ns,
@@ -1182,6 +1204,8 @@ class _ReplayGameSelection:
     snapshot: Mapping[str, str] | None = None
     held_position: bool = False
     pairs_with_open_orders: set[str] = field(default_factory=set)
+    pairs_with_positions: set[str] = field(default_factory=set)
+    handover_scopes: set[str] = field(default_factory=set)
     evicted: bool = False
 
     def refresh(self, pair: str, snapshot: Mapping[str, str], cache: _Cache) -> None:
@@ -1189,12 +1213,37 @@ class _ReplayGameSelection:
             self.pairs_with_open_orders.add(pair)
         else:
             self.pairs_with_open_orders.discard(pair)
+        if cache.positions_open():
+            self.pairs_with_positions.add(pair)
+        else:
+            self.pairs_with_positions.discard(pair)
         self.held_position |= any(order.filled_qty > 0 for order in cache.orders())
         if self.held_position or self.pairs_with_open_orders:
             if self.snapshot is None:
                 self.snapshot = snapshot
         else:
             self.snapshot = None
+            self.handover_scopes.clear()
+
+    def select(self, registry, pair, competition, competition_pm):
+        current = registry.selection_snapshot()
+        scope = registry.decision_scope(pair, competition, "Tennis", competition_pm=competition_pm)
+        switch = registry.switch_strategy(scope)
+        if switch is not None:
+            if self.snapshot is not None and (
+                scope in self.handover_scopes or self.snapshot.get(scope) != current.get(scope)
+            ):
+                if self.pairs_with_open_orders or self.pairs_with_positions:
+                    self.handover_scopes.add(scope)
+                    return switch, True
+                self.handover_scopes.discard(scope)
+                self.snapshot = {**self.snapshot, scope: current[scope]}
+            snapshot = current
+        else:
+            snapshot = self.snapshot
+        return registry.get_for(
+            pair, competition, "Tennis", competition_pm=competition_pm, snapshot=snapshot,
+        ), False
 
 
 def _load_match_outcomes(path: Path) -> list[MatchOutcome]:
@@ -1234,8 +1283,12 @@ async def _replay_pair_frames(  # noqa: C901
     competition,
     *,
     pair_trades=(),
+    fixed_strategy=None,
+    candidate_state=None,
+    fees=None,
     strategy_registry=None,
     game_selection: _ReplayGameSelection | None = None,
+    routing_audit=None,
 ):
     cache = _Cache(competition)
     registry = _Registry(pair, game_id)
@@ -1255,7 +1308,10 @@ async def _replay_pair_frames(  # noqa: C901
     paper = _PaperReplay(
         pair,
         float(config.get("execution", {}).get("paper", {}).get("starting_balance", 10_000.0)),
+        fees,
     )
+    if candidate_state is not None:
+        candidate_state.update(paper=paper, cache=cache)
     portfolio = _Portfolio(paper)
     price_store = PairPriceStore(cache)
     price_store.initialize(pair, ("yes", "no"))
@@ -1271,12 +1327,15 @@ async def _replay_pair_frames(  # noqa: C901
         "fx": float(config["arbitrage"]["fx"]),
     }
     denials = []
+    if candidate_state is not None:
+        candidate_state["denials"] = denials
     previous_books = None
     current_books = None
     has_logged_draw_prices = any(update for _, update, _, _ in pair_start_prices)
+    last_route = None
 
     async def evaluate(timestamp: int, event: str, books, *, market_frame: bool) -> None:
-        nonlocal previous_books
+        nonlocal previous_books, last_route
         if books is None:
             return
         state = sports.get(game_id)
@@ -1308,14 +1367,23 @@ async def _replay_pair_frames(  # noqa: C901
         snapshot = strategy_registry.selection_snapshot() if game_selection is not None else None
         if game_selection is not None:
             game_selection.refresh(pair, snapshot, cache)
-        strategy = strategy_registry.get_for(
-            sport="Tennis", competition=competition if game_selection is not None else None,
-            pair_id=pair, competition_pm=competition,
-            snapshot=game_selection.snapshot if game_selection is not None else None,
-        )
+        handover = False
+        if game_selection is not None and fixed_strategy is None:
+            strategy, handover = game_selection.select(strategy_registry, pair, competition, competition)
+        else:
+            strategy = fixed_strategy or strategy_registry.get_for(
+                sport="Tennis", competition=None, pair_id=pair, competition_pm=competition,
+            )
         if strategy is None:
             return
         strategy_id = strategy.metadata["id"]
+        route = (strategy_id, handover)
+        if routing_audit is not None and route != last_route:
+            routing_audit.append({
+                "kind": "route", "pair_id": pair, "game_id": game_id, "ts_event": timestamp,
+                "strategy_id": strategy_id, "handover": handover,
+            })
+            last_route = route
         trigger_store = trigger_stores[strategy_id]
         base_context = {
             "pair_id": pair,
@@ -1359,12 +1427,28 @@ async def _replay_pair_frames(  # noqa: C901
                 history_key=history_key,
                 when=when,
             )
+        position_owners = {}
+        if handover:
+            positions = {str(position.id): position for position in cache.positions_open()}
+            for prepared in plan.orders:
+                if (position_id := prepared.spec.get("position_id")) is not None:
+                    position = positions.get(str(position_id))
+                    opening = cache.order(position.opening_order_id) if position is not None else None
+                    if opening is None or opening.strategy_id not in risk_by_strategy:
+                        return
+                    position_owners[str(position_id)] = opening.strategy_id
         for group in plan.submit_groups():
+            owners = [
+                position_owners.get(str(prepared.spec.get("position_id")), strategy_id)
+                for prepared in group.orders
+            ]
+            order_count = len(cache.orders())
             rejected = await paper.submit(
                 group,
                 source_tree=source_tree,
                 cache=cache,
                 risk_config=risk_by_strategy[strategy_id],
+                risk_by_order=[risk_by_strategy[owner] for owner in owners] if handover else None,
                 share=float(config["arbitrage"]["share"]),
                 timestamp=timestamp,
                 event=event,
@@ -1373,6 +1457,8 @@ async def _replay_pair_frames(  # noqa: C901
                 phase=phase,
                 trigger_ratio=trigger_ratio,
             )
+            for order, owner in zip(cache.orders()[order_count:], owners):
+                order.strategy_id = owner
             denials.extend(rejected)
         portfolio.sync(cache)
         if game_selection is not None:
@@ -1507,46 +1593,168 @@ async def _replay_pair_frames(  # noqa: C901
     orders = cache.orders()
     positions = cache.positions_open()
     balance = paper.store.balance_units() / 1_000_000
+    if candidate_state is not None:
+        candidate_state["balance"] = balance
     await paper.close()
     yield None, (orders, denials, positions, balance, price_store.get(pair))
 
 
-async def _replay_dynamic(inputs, registry, outcomes, trades=None):
+class _ReplayCandidateRounds(ParallelPaper):
+    """用离线候选账本为现有 Paper 轮次统计提供输入。"""
+
+    def __init__(self, registry):
+        super().__init__(None, registry, None, SimpleNamespace(runtime_prior=False), None, {}, None)
+        self.states = {}
+
+    def _has_inventory(self, pair_id, sid):
+        state = self.states.get((pair_id, sid))
+        return state is not None and bool(state["cache"].positions_open() or state["cache"].orders_open())
+
+    def _cash_flow(self, pair_id, sid):
+        state = self.states.get((pair_id, sid))
+        if state is None:
+            return Decimal(0)
+        paper = state["paper"]
+        balance = state["balance"] if "balance" in state else paper.store.balance_units() / 1_000_000
+        return Decimal(str(round(balance - paper._starting_balance, 6)))
+
+    def result(self, outcome, competitions_pm, audit):
+        pair_ids = self._game_pairs.pop(outcome.game_id, set())
+        profits = defaultdict(Decimal)
+        for pair in sorted(pair_ids):
+            for sid in self._active_candidates.pop(pair, ()):
+                state = self.states.get((pair, sid))
+                if state is None:
+                    continue
+                token = INSTRUMENT_IDS[("POLYMARKET", "yes" if outcome.winner == "home" else "no")]
+                payout = sum(
+                    position.quantity for position in state["cache"].positions_open(token)
+                )
+                cash = self._cash_flow(pair, sid)
+                profit = cash + Decimal(str(payout))
+                profits[sid] += profit
+                if audit is not None:
+                    audit.append({
+                        "kind": "candidate_settlement", "pair_id": pair, "game_id": outcome.game_id,
+                        "strategy_id": sid, "ts_event": outcome.ts_event, "winner": outcome.winner,
+                        "cash_flow": cash, "payout": payout, "profit": profit,
+                    })
+        return self._publish_result(
+            outcome, competitions_pm,
+            lambda result, pm, stats: self.registry.apply_result(
+                result, logging.getLogger("arb-replay-strategy").error,
+                competitions_pm=pm, paper_snapshot=stats,
+            ),
+            profits, self._game_rounds.pop(outcome.game_id, {}),
+        )
+
+
+async def _replay_dynamic(inputs, registry, outcomes, trades=None, *, fees=None, audit=None):
     """按时间归并评估帧和所有比赛结果，同场的多个 pair 共享保留状态。"""
     game_selections = defaultdict(_ReplayGameSelection)
     next_frames = []
     results = {}
+    candidate_rounds = _ReplayCandidateRounds(registry) if registry.uses_paper_decisions else None
+    runners = defaultdict(dict)
+    bindings_by_pair = {}
+    finished = set()
+    definitions = registry.definitions()
     for pair, args in inputs.items():
         game_id = args[1]
+        pair_trades = () if trades is None else trades.get(pair, ())
+        pair_fees = None if fees is None else fees.get(pair)
         frames = _replay_pair_frames(
             *args, strategy_registry=registry,
-            pair_trades=() if trades is None else trades.get(pair, ()),
+            pair_trades=pair_trades, fees=pair_fees,
             game_selection=game_selections[game_id] if game_id else None,
+            routing_audit=audit if registry.has_switch_strategies else None,
         )
         timestamp, result = await anext(frames)
         if result is None:
             heappush(next_frames, (timestamp, pair, frames))
         else:
             results[pair] = result
+        if candidate_rounds is not None and result is None:
+            bindings = registry.paper_bindings(pair, args[-1], "Tennis", competition_pm=args[-1])
+            bindings_by_pair[pair] = {scope: ids for scope, ids in bindings.items()
+                                      if scope in registry.selection_snapshot()}
+            for sid in dict.fromkeys(sid for ids in bindings.values() for sid in ids):
+                state = {}
+                candidate = _replay_pair_frames(
+                    *args, strategy_registry=registry, pair_trades=pair_trades,
+                    fixed_strategy=definitions[sid], candidate_state=state, fees=pair_fees,
+                )
+                await anext(candidate)
+                runners[pair][sid] = candidate
+                candidate_rounds.states[pair, sid] = state
     pending_outcomes = iter(outcomes)
     outcome = next(pending_outcomes, None)
     log = logging.getLogger("arb-replay-strategy")
-    while next_frames:
-        timestamp, pair, frames = heappop(next_frames)
-        while outcome is not None and outcome.ts_event <= timestamp:
-            registry.apply_result(
-                outcome, log.error,
-                competitions_pm={inputs[pair][-1] for pair, _, _ in outcome.scopes if pair in inputs},
-            )
-            if outcome.game_id in game_selections:
-                game_selections[outcome.game_id].evicted = True
+    while next_frames or outcome is not None:
+        if outcome is not None and (not next_frames or outcome.ts_event <= next_frames[0][0]):
+            pm = {inputs[pair][-1] for pair, _, _ in outcome.scopes if pair in inputs}
+            if candidate_rounds is None:
+                registry.apply_result(outcome, log.error, competitions_pm=pm)
+            else:
+                pairs = sorted(candidate_rounds._game_pairs.get(outcome.game_id, ()))
+                records = candidate_rounds.result(outcome, pm, audit)
+                if audit is not None:
+                    audit.extend(records)
+                for pair in pairs:
+                    for sid, candidate in runners.pop(pair, {}).items():
+                        state = candidate_rounds.states[pair, sid]
+                        if audit is not None:
+                            audit.append(_candidate_orders(
+                                pair, outcome.game_id, sid, (state["cache"].orders(), state["denials"]),
+                            ))
+                        await state["paper"].close()
+                        await candidate.aclose()
+                    for sid in definitions:
+                        candidate_rounds.states.pop((pair, sid), None)
+            finished.add(outcome.game_id)
+            game_selections[outcome.game_id].evicted = True
             outcome = next(pending_outcomes, None)
+            continue
+        timestamp, pair, frames = heappop(next_frames)
+        game = inputs[pair][1]
+        if candidate_rounds is not None and game not in finished and runners.get(pair):
+            if timestamp in inputs[pair][2] and timestamp not in inputs[pair][7]:
+                candidate_rounds._game_pairs[game].add(pair)
+                candidate_rounds._active_candidates[pair] = frozenset(runners[pair])
+                candidate_rounds._enter_rounds(game, {
+                    scope: (candidate_rounds._rounds[scope], ids)
+                    for scope, ids in bindings_by_pair[pair].items()
+                }, False)
+            for sid, candidate in tuple(runners[pair].items()):
+                _, candidate_result = await anext(candidate)
+                if candidate_result is not None:
+                    del runners[pair][sid]
+                    if audit is not None:
+                        audit.append(_candidate_orders(pair, game, sid, candidate_result))
         next_timestamp, result = await anext(frames)
         if result is None:
             heappush(next_frames, (next_timestamp, pair, frames))
         else:
             results[pair] = result
+    if candidate_rounds is not None:
+        for pair, candidates in runners.items():
+            for sid, candidate in candidates.items():
+                state = candidate_rounds.states[pair, sid]
+                paper, cache = state["paper"], state["cache"]
+                if audit is not None:
+                    audit.append(_candidate_orders(
+                        pair, inputs[pair][1], sid, (cache.orders(), state["denials"]),
+                    ))
+                await paper.close()
+                await candidate.aclose()
     return results
+
+
+def _candidate_orders(pair, game, sid, result):
+    return {
+        "kind": "candidate_orders", "pair_id": pair, "game_id": game, "strategy_id": sid,
+        "orders": [_order_record(order) for order in result[0]], "denials": result[1],
+    }
 
 
 def _sha256(path: Path) -> str:
@@ -1728,6 +1936,68 @@ def _load_public_trade_frames(path: Path, pairs: set[str]) -> dict[str, list[dic
     return dict(trades)
 
 
+def _load_replay_fees(path, inputs, catalog, assumed):
+    rates = {pair: {"*": assumed} for pair in inputs}
+    for pair in inputs:
+        if (rate := catalog.get(pair, {}).get("taker_fee_rate")) is not None:
+            rates[pair]["*"] = Decimal(str(rate))
+    with _open_text(path) as stream:
+        for line in stream:
+            if "Paper market fees: " not in line:
+                continue
+            record = json.loads(ANSI.sub("", line).split("Paper market fees: ", 1)[1])
+            if record["pair_id"] not in rates:
+                continue
+            pair_rates = rates[record["pair_id"]]
+            for outcome, _, rate in record["markets"]:
+                outcome = {"home": "yes", "away": "no"}.get(outcome, outcome)
+                if outcome in {"yes", "no"}:
+                    token = INSTRUMENT_IDS["POLYMARKET", outcome]
+                    value = Decimal(rate)
+                    if token in pair_rates and pair_rates[token] != value:
+                        raise ValueError(f"{record['pair_id']}: 日志期间 PM 费率变更，暂无法回放动态选策")
+                    pair_rates[token] = value
+    return rates
+
+
+def _export_logged_paper_audit(path, output):
+    markers = {
+        "Paper order accepted: ": "order_accepted",
+        "Paper order canceled: ": "order_canceled",
+        "Paper fill: ": "fill",
+        "Paper comparison fill: ": "live_fill",
+        "Paper comparison result: ": "pair_result",
+        "Paper decision input: ": "decision_input",
+        "Paper decision result: ": "decision_result",
+        "Paper market fees: ": "market_fees",
+        "Binding decision failed: ": "decision_error",
+    }
+    count = 0
+    with _open_text(path) as source, output.open("w") as target:
+        for number, raw in enumerate(source, 1):
+            for marker, kind in markers.items():
+                if marker not in raw:
+                    continue
+                line = ANSI.sub("", raw.rstrip())
+                payload = line.split(marker, 1)[1]
+                record = {
+                    "kind": kind, "line": number, "ts_ns": _timestamp_ns(line),
+                    "data": json.loads(payload) if payload.startswith("{") else payload,
+                }
+                target.write(json.dumps(record, ensure_ascii=False) + "\n")
+                count += 1
+                break
+            else:
+                if "Strategy evaluate scheduled: " in raw and ", handover=" in raw:
+                    line = ANSI.sub("", raw.rstrip())
+                    data = line.split("Strategy evaluate scheduled: ", 1)[1].split(", order_books=", 1)[0]
+                    target.write(json.dumps({
+                        "kind": "route", "line": number, "ts_ns": _timestamp_ns(line), "data": data,
+                    }, ensure_ascii=False) + "\n")
+                    count += 1
+    print(f"在线 Paper 审计: {output}（{count} 条）")
+
+
 async def _main(args) -> int:
     config = json.loads(args.config.read_text())
     catalog = _load_pair_catalog(args.pair_catalog) if args.pair_catalog else {}
@@ -1766,6 +2036,7 @@ async def _main(args) -> int:
     }
     confirmed_winners = {}
     dynamic_results = {}
+    decision_audit = []
     if any(binding.get("decision") is not None for binding in config["strategy"]["bindings"]):
         registry = build_strategy_registry(SimpleNamespace(**config["strategy"]))
         outcomes = _load_match_outcomes(args.log)
@@ -1774,7 +2045,16 @@ async def _main(args) -> int:
         if any(not game_ids.get(pair) for pair in inputs):
             raise ValueError("动态选策回放需要 pair catalog 提供每场比赛的 game_id")
         confirmed_winners = {outcome.game_id: outcome.winner for outcome in outcomes}
-        dynamic_results = await _replay_dynamic(inputs, registry, outcomes, trades)
+        fees = None
+        if registry.uses_paper_decisions:
+            if config.get("execution", {}).get("paper", {}).get("runtime_prior", False):
+                raise ValueError("离线候选选策回放仅支持 runtime_prior=false")
+            if any(strategy.order_filled_tree is not None for strategy in registry.definitions().values()):
+                raise ValueError("离线候选选策回放暂不支持 order_filled_tree")
+            fees = _load_replay_fees(args.log, inputs, catalog, getattr(args, "assume_pm_taker_fee", None))
+        dynamic_results = await _replay_dynamic(
+            inputs, registry, outcomes, trades, fees=fees, audit=decision_audit,
+        )
     rows = []
     for pair, replay_args in inputs.items():
         if dynamic_results:
@@ -1835,6 +2115,12 @@ async def _main(args) -> int:
     if args.output:
         args.output.write_text(json.dumps(rows, ensure_ascii=False, indent=2))
         print(f"JSON: {args.output}")
+    audit_path = getattr(args, "decision_audit", None)
+    if audit_path is None and decision_audit and (report := args.output or args.xlsx):
+        audit_path = report.with_suffix(".decisions.json")
+    if audit_path is not None:
+        audit_path.write_text(json.dumps(decision_audit, ensure_ascii=False, indent=2, default=str))
+        print(f"选策审计: {audit_path}")
     if args.xlsx:
         metadata = {
             "日志": str(args.log.resolve()),
@@ -1849,6 +2135,7 @@ async def _main(args) -> int:
             "生成时间": datetime.now(timezone(timedelta(hours=8))).isoformat(),
             "历史 pair_in_flight": "复用" if args.use_historical_pair_in_flight else "忽略",
             "公开成交帧": sum(map(len, trades.values())),
+            "动态选策审计": str(audit_path) if audit_path is not None else "-",
             "start_price": (
                 "优先采用实盘价格记录。中途接入且无平局价格记录时用非零平局前最近的合格盘口重建。"
             ),
@@ -1875,8 +2162,20 @@ def main() -> int:
         help="复用旧进程的 pair_in_flight 跳帧;反事实回放默认关闭",
     )
     parser.add_argument("--output", type=Path, help="可选 JSON 输出")
+    parser.add_argument("--decision-audit", type=Path, help="候选订单、轮次统计和选策结果 JSON")
+    parser.add_argument("--export-logged-paper-audit", type=Path, help="只提取在线 Paper 审计日志到 JSONL")
+    parser.add_argument("--assume-pm-taker-fee", type=Decimal, help="日志和目录缺少费率时使用的显式估算系数")
     parser.add_argument("--xlsx", type=Path, help="可选 Excel 输出")
     args = parser.parse_args()
+    if args.export_logged_paper_audit is not None:
+        if args.log.resolve() == args.export_logged_paper_audit.resolve():
+            parser.error("审计输出不能覆盖源日志")
+        _export_logged_paper_audit(args.log, args.export_logged_paper_audit)
+        return 0
+    if args.assume_pm_taker_fee is not None and (
+        not args.assume_pm_taker_fee.is_finite() or not 0 <= args.assume_pm_taker_fee <= 1
+    ):
+        parser.error("--assume-pm-taker-fee 必须在 0 到 1 之间")
     register_builtin_checks_and_actions()
     logging.disable(logging.INFO)
     return asyncio.run(_main(args))

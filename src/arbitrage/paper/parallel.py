@@ -7,6 +7,7 @@ import json
 import logging
 from collections import defaultdict
 from collections import deque
+from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
 from decimal import Decimal
@@ -257,8 +258,9 @@ class _Account:
                 client_order_id=order.client_order_id, instrument_id=order.instrument_id,
                 last_qty=quantity, last_px=price, ts_event=timestamp,
             )))
-            _LOG.info("Paper fill: account=%s pair=%s order=%s price=%s qty=%s fee=%s",
-                      order.account, order.pair_id, order.client_order_id, price, quantity, fee)
+            _LOG.info("Paper fill: account=%s pair=%s order=%s side=%s token=%s price=%s qty=%s fee=%s ts_ns=%s",
+                      order.account, order.pair_id, order.client_order_id, order.side.name,
+                      order.instrument_id, price, quantity, fee, timestamp)
         return filled
 
     async def step(self, strategy, request, frame):
@@ -429,6 +431,10 @@ class _Account:
         match.orders[client_id] = order
         if position_id is not None:
             match.order_positions[client_id] = position_id
+        _LOG.info("Paper order accepted: strategy=%s pair=%s order=%s token=%s side=%s price=%s qty=%s "
+                  "position=%s tif=%s post_only=%s tags=%s ts_ns=%s",
+                  strategy_id, frame.pair_id, client_id, order.instrument_id, order.side.name,
+                  price, qty, position_id, order.time_in_force.name, order.post_only, order.tags, order.ts_submitted)
         if order.time_in_force.name == "IOC" and order.venue_order_id not in self.exchange.fills:
             await self._cancel(match, (client_id,))
 
@@ -441,6 +447,8 @@ class _Account:
                 order.is_open = False
                 order.is_closed = True
                 order.status = OrderStatus.CANCELED
+                _LOG.info("Paper order canceled: strategy=%s pair=%s order=%s",
+                          order.account, order.pair_id, order.client_order_id)
 
     async def finish(self, pair_id, winner):
         match = self.matches.get(pair_id)
@@ -530,6 +538,7 @@ class ParallelPaper:
         self.live: dict[tuple[str, str], _LiveResult] = {}
         self.active: dict[str, str] = {}
         self._active_candidates: dict[str, frozenset[str]] = {}
+        self._logged_market_metadata: dict[str, tuple] = {}
         self._trade_subscriptions: dict[str, set[InstrumentId]] = {}
         self._trade_refcounts: dict[InstrumentId, int] = {}
         self.tasks: dict[int | str, asyncio.Task] = {}
@@ -642,6 +651,16 @@ class ParallelPaper:
         candidates = dict.fromkeys(sid for ids in bindings.values() for sid in ids)
         self._active_candidates[pair_id] = frozenset(candidates)
         if candidates and (frame := self._capture_frame(pair_id, cache, timestamp)) is not None:
+            markets = tuple(
+                (_role(instrument), token, str(getattr(instrument, "taker_fee", 0)))
+                for token, instrument in frame.instruments.items()
+                if venue_id_from_instrument_id(token) == POLYMARKET
+            )
+            if markets and self._logged_market_metadata.get(pair_id) != markets:
+                self._logged_market_metadata[pair_id] = markets
+                _LOG.info("Paper market fees: %s", json.dumps({
+                    "pair_id": pair_id, "ts_ns": timestamp, "markets": markets,
+                }, ensure_ascii=False))
             rounds = {
                 scope: (self._rounds[scope], ids)
                 for scope, ids in bindings.items() if scope in self.registry.selection_snapshot()
@@ -860,6 +879,8 @@ class ParallelPaper:
                 self._totals[sid].add(profit)
         scopes = self.registry.result_scopes(outcome, competitions_pm=competitions_pm)
         snapshot = {}
+        before = self.registry.selection_snapshot()
+        records = {}
         for scope in scopes:
             stats = self._round_stats.setdefault(scope, {})
             entered = rounds.get(scope)
@@ -875,13 +896,33 @@ class ParallelPaper:
                     total.profit, total.wins, total.losses, recent.profit, recent.wins, recent.losses,
                 )
             snapshot[scope] = MappingProxyType(candidates)
+            records[scope] = {
+                "kind": "decision",
+                "game_id": outcome.game_id, "scope": scope, "winner": outcome.winner,
+                "ts_event": outcome.ts_event, "round": self._rounds[scope], "entered": entered,
+                "current": before.get(scope), "profits": profits,
+                "stats": {sid: asdict(stat) for sid, stat in candidates.items()},
+            }
+            _LOG.info("Paper decision input: %s", json.dumps(records[scope], ensure_ascii=False, default=str))
         if on_ready is not None:
             try:
-                for scope in on_ready(outcome, competitions_pm, MappingProxyType(snapshot)):
+                changed = on_ready(outcome, competitions_pm, MappingProxyType(snapshot))
+                after = self.registry.selection_snapshot()
+                for scope in scopes:
+                    result = {
+                        "game_id": outcome.game_id, "scope": scope, "round": self._rounds[scope],
+                        "previous": before.get(scope), "selected": after.get(scope),
+                        "changed": scope in changed,
+                        "rule": self.registry.decision_rule(scope),
+                    }
+                    records[scope].update(result)
+                    _LOG.info("Paper decision result: %s", json.dumps(result, ensure_ascii=False))
+                for scope in changed:
                     self._rounds[scope] += 1
                     self._round_stats.pop(scope, None)
             except Exception:
                 _LOG.exception("Paper result callback failed: game=%s", outcome.game_id)
+        return list(records.values())
 
     async def _finish_pair(self, pair_id, winner):
         profits = {}
@@ -903,6 +944,7 @@ class ParallelPaper:
         return profits
 
     def evict(self, pair_id):
+        self._logged_market_metadata.pop(pair_id, None)
         self._release_trades(pair_id)
         self.active.pop(pair_id, None)
         key = self._queue_key(pair_id)

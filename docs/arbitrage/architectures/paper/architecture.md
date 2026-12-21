@@ -205,6 +205,12 @@ reconcile。仅有这条路径实际执行后，
 - Paper 同时为各动态 binding 计算换策后的累计利润和胜负场。换策成功时推进对应 binding 的轮次并清零这两项。有模拟挂单或持仓的比赛留在原轮次。仅在 `runtime_prior=true` 时，实盘在途订单、挂单或持仓也会延后该场进入新轮次。相关订单和仓位清空后，从下一次调度且轮次检查通过的评估进入最新轮次，并以此前累计净现金流为基线。终场只把当前轮次的增量计入该 binding 的轮次统计。
 - Paper 将只读快照交给 Router。各 decision 共用策略总累计，并通过自身 scope 读取轮次视图。Router 交回实际换策的 scope。统计随 Paper 的进程内生命周期保留，终场回收该场的临时轮次与结算状态，场次去重记录保留到进程退出。
 
+**审计与离线回放**
+
+- 在线 Paper 写出接单、撤单、成交、市场费率及逐市场结算记录。`Paper decision input:` 记录结算后的候选统计、当前轮次及该场进入轮次时的现金流基线。`Paper decision result:` 记录本轮决策前后的策略 ID 和 `enjure` 命中的规则，即使策略保留也记录。Router 的评估日志另含当时实际路由到的策略及接管状态。
+- `replay_strategy_log.py --export-logged-paper-audit <输出.jsonl>` 按原日志顺序提取在线记录。用不同配置重新模拟时，按历史事件运行各候选，终场按胜负及含费现金流入账，复用在线 Paper 的轮次统计，再用快照调用 decision。可用 `--decision-audit <输出.json>` 保存候选订单、结算和决策记录。
+- 离线候选回放支持 `runtime_prior=false`，沿用逐市场独立余额，以日志盘口、公开成交与比分近似撮合。线上各策略跨场共用账户余额，因此离线无法复现跨场资金占用。依次从市场日志、pair catalog 的 `taker_fee_rate`、显式 `--assume-pm-taker-fee` 取 PM 费率。即时成交缺少费率或日志中费率变化时停止。接管仅作用于所选策略的回放账本，独立候选仍按各自策略模拟，参见 [策略接管](../strategy/architecture.md#配置-switch_strategy-时的换策)。订单成交终态树暂不支持。
+
 ### 8.2 公开成交触发模拟挂单（2026-12-18，已实现）
 
 并跑 Paper 随配对订阅 PM token 的原生 `TradeTick`，同 token 只订一次，最后一个引用移除时退订。行情接收端的限流见 [Data 架构](../data/architecture.md#pm-公开成交帧限流)。成交帧只驱动模拟驻留单撮合与已有成交回调。
