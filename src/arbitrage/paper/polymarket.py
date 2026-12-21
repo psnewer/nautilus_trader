@@ -685,6 +685,9 @@ class PolymarketPaperExchange:
             taker_price = bid
         if not marketable or taker_price is None:
             return None
+        return self._fill_order(order, taker_price, immediate=immediate)
+
+    def _fill_order(self, order, taker_price, *, immediate):
         match_price = float(taker_price) if immediate else float(order["price"])
         trade = self._trade_event(order, float(match_price), immediate=immediate)
         commission = self._fill_commission(order, match_price, immediate=immediate)
@@ -702,6 +705,28 @@ class PolymarketPaperExchange:
             match_price,
         )
         return trade
+
+    @staticmethod
+    def public_trade_crosses(side, order_type, limit, price, buyer, submitted_ns, event_ns, received_ns):
+        """判定公开成交是否触及当时已生效的挂单。"""
+        # PM 事件时间只有毫秒精度，同毫秒按本地接收时间比较。
+        if received_ns <= submitted_ns or event_ns < submitted_ns // 1_000_000 * 1_000_000:
+            return False
+        if (side == "SELL") != buyer or order_type in {"IOC", "FAK", "FOK"}:
+            return False
+        return price >= limit if buyer else price <= limit
+
+    def fill_public_trade(self, order, price):
+        """入账已判定触价的挂单，账本按订单状态防止重复成交。"""
+        return self._fill_order(order, price, immediate=False)
+
+    def match_public_trade(self, order, price, buyer, submitted_ns, event_ns, received_ns):
+        if not self.public_trade_crosses(
+            order["side"], order["order_type"], float(order["price"]), price, buyer,
+            submitted_ns, event_ns, received_ns,
+        ):
+            return None
+        return self.fill_public_trade(order, price)
 
     def _fill_commission(self, order, price: float, *, immediate: bool) -> float:
         return 0.0

@@ -289,23 +289,26 @@ def test_paper_trade_matches_resting_order_before_later_cancel(complementary):
                 }),)
             paper.trade(SimpleNamespace(tick=tick, ticks=views), cache, 2_000_000)
 
-        send_trade()  # 忙时不积压。
+        send_trade()  # 订单尚未生效，旧成交不能触发它。
         await paper.tasks[123]
         account = paper.accounts["a"]
         match = account.matches["p"]
         assert len(match.orders_open()) == 1
         tick.ts_event = 0
         send_trade()
-        await paper.tasks[123]
+        assert 123 not in paper.tasks
         assert len(match.orders_open()) == 1
         tick.ts_event = 2_000_000
         side = tick.aggressor_side
         tick.aggressor_side = AggressorSide.SELLER if complementary else AggressorSide.BUYER
         send_trade()
-        await paper.tasks[123]
+        assert 123 not in paper.tasks
         assert len(match.orders_open()) == 1
         tick.aggressor_side = side
+        paper._enqueue(123, asyncio.sleep, 0)
         send_trade()
+        send_trade()
+        assert len(paper._pending[123]) == 2  # 前一任务加一次撮合。
         await paper.tasks[123]
         await account._cancel(match)
         assert not match.orders_open()

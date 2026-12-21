@@ -50,6 +50,40 @@ def register_binding_decision(name: str, decision: BindingDecision) -> None:
     _DECISIONS[name] = decision
 
 
+def _initialize_enjure(params: dict, _strategy_ids: frozenset[str]) -> dict:
+    if set(params) != {"strategy_ids"} or len(params["strategy_ids"]) < 2:
+        raise ValueError("enjure requires at least two decision.params.strategy_ids")
+    return {}
+
+
+def _keep_current(_result, current, data, _params):
+    return current, data
+
+
+def _decide_enjure(_result, current, data, params, stats):
+    """只按本 binding 当前轮次选择，利润并列时沿用候选配置顺序。"""
+    if current not in stats:
+        return current, data
+    alternatives = [sid for sid in params["strategy_ids"] if sid != current and sid in stats]
+    if not alternatives:
+        return current, data
+
+    def profit(sid):
+        return stats[sid].since_switch_profit
+
+    def net_wins(sid):
+        return stats[sid].since_switch_wins - stats[sid].since_switch_losses
+
+    lowest = min(alternatives, key=profit)
+    if net_wins(current) >= 3 or (profit(current) > 0 and profit(lowest) < 0):
+        return lowest, data
+    losing = [sid for sid in alternatives if net_wins(sid) <= -3]
+    return (min(losing, key=profit) if losing else current), data
+
+
+register_binding_decision("enjure", BindingDecision(_initialize_enjure, _keep_current, _decide_enjure))
+
+
 @dataclass(slots=True)
 class _DecisionState:
     function: BindingDecision

@@ -1356,6 +1356,8 @@ PRE/IN_PLAY/POST；OE/SE IN_PLAY 可在 PMS 首帧前阻止 first_price，但 ph
 
 Router 的实盘状态传入随 `runtime_prior` 切换，轮次验收见 [paper-9](../paper/README.md#paper-9共享累计与换策后的统计)。
 
+**strategy-paper-enjure**。前置为绑定 `enjure`，候选 A、B、C，初始 A。按场提交含当前轮次统计的 Paper 快照，分别覆盖 A 胜 4 负 1 且其余候选利润非负、A 盈利且多个候选亏损、A 未盈利而 B 胜 1 负 4、仅 A 自身净负 3 场以及无快照。验收依次为强制选最低利润、选最大亏损、切到 B、保持 A、保持 A。另将候选利润设为并列，核对按配置顺序选择；仅改变总累计数据时选择不变。
+
 ## strategy-paper-trade：路由公开成交帧
 
 前置：`live|paper` 已配对 PM 市场。

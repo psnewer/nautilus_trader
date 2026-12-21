@@ -57,6 +57,7 @@ class _Match:
     orders: dict = field(default_factory=dict)
     positions: dict = field(default_factory=dict)
     order_positions: dict = field(default_factory=dict)
+    pending_trade_orders: set = field(default_factory=set)
     skipped_live_fills: set[tuple[str, str]] = field(default_factory=set)
     cash_flow: float = 0.0
     trigger_store: ConsecutiveTriggerStore = field(default_factory=ConsecutiveTriggerStore)
@@ -174,8 +175,8 @@ class _LocalExchange(PolymarketPaperExchange):
             elif order and order["status"] == "LIVE":
                 self._placement_sent.add(order_id)
 
-    def _match_order(self, order, bid, ask, *, immediate):
-        trade = super()._match_order(order, bid, ask, immediate=immediate)
+    def _fill_order(self, order, taker_price, *, immediate):
+        trade = super()._fill_order(order, taker_price, immediate=immediate)
         if trade is not None:
             self.fills[order["id"]] = trade
         return trade
@@ -237,7 +238,8 @@ class _Account:
                 new_qty = previous_qty + quantity
                 cost = (previous_qty * position.avg_px_open if position else 0.0) + quantity * price
                 match.positions[token] = SimpleNamespace(
-                    id=PositionId(f"PAPER-{order.client_order_id}"), instrument_id=order.instrument_id, side="LONG",
+                    id=position.id if position else PositionId(f"PAPER-{order.client_order_id}"),
+                    instrument_id=order.instrument_id, side="LONG",
                     quantity=new_qty, avg_px_open=cost / new_qty,
                     opening_order_id=position.opening_order_id if position else order.client_order_id,
                 )
@@ -282,29 +284,38 @@ class _Account:
         filled.extend(self._sync_fills(match, frame.timestamp))
         await self._after_fills(strategy, request, frame, match, filled)
 
-    async def trade(self, strategy, frame, ticks):
-        match = self.matches[frame.pair_id]
+    def trade_candidates(self, match, ticks):
+        candidates = []
         for order in match.orders_open():
+            if order.venue_order_id in match.pending_trade_orders:
+                continue
             tick = ticks.get(order.instrument_id)
             if tick is None:
                 continue
-            # PM 上游时间只有毫秒精度；同毫秒用本地接收时间判断先后。
-            submitted = order.ts_submitted
-            if tick.ts_init <= submitted or tick.ts_event < submitted // 1_000_000 * 1_000_000:
+            price = float(tick.price)
+            if self.exchange.public_trade_crosses(
+                order.side.name, order.time_in_force.name, float(order.price), price,
+                tick.aggressor_side == AggressorSide.BUYER, order.ts_submitted,
+                tick.ts_event, tick.ts_init,
+            ):
+                candidates.append((order, price))
+        return candidates
+
+    async def trade(self, strategy, frame, match, candidates):
+        if self.matches.get(frame.pair_id) is not match:
+            return
+        for order, price in candidates:
+            if not order.is_open or match.order(order.client_order_id) is not order:
                 continue
-            buyer = tick.aggressor_side == AggressorSide.BUYER
-            if (order.side.name == "SELL") != buyer:
-                continue
-            if order.time_in_force.name in {"IOC", "FAK", "FOK"}:
-                continue
+            position_id = match.position_id(order.client_order_id)
+            if position_id is not None:
+                position = match.positions.get(str(order.instrument_id))
+                if position is None or position.id != position_id:
+                    continue
             stored = self.exchange.store.order(order.venue_order_id)
             if stored is None:
                 continue
-            price = float(tick.price)
-            trade = self.exchange._match_order(
-                stored, price if buyer else None, None if buyer else price,
-                immediate=False,
-            )
+            trade = self.exchange.fill_public_trade(stored, price)
             if trade is not None:
                 self.exchange._placement_sent.discard(order.venue_order_id)
         await self._after_fills(strategy, None, frame, match, self._sync_fills(match, frame.timestamp))
@@ -656,20 +667,43 @@ class ParallelPaper:
         if members is None or tick.instrument_id not in members:
             return
         key = self._queue_key(pair_id)
-        if key in self._finished_games or key in self.tasks:
+        if self._stopping or key in self._finished_games:
             return
         ticks = {item.instrument_id: item for item in trade_frame.ticks if item.instrument_id in members}
+        if _LOG.isEnabledFor(logging.INFO):
+            _LOG.info("Paper trade frame: %s", json.dumps({
+                "pair_id": pair_id,
+                "ts_processed": timestamp,
+                "ts_event": tick.ts_event,
+                "ts_received": tick.ts_init,
+                "ticks": [
+                    {
+                        "instrument_id": str(item.instrument_id),
+                        "outcome": _role(instrument),
+                        "price": str(item.price),
+                        "aggressor": item.aggressor_side.name,
+                    }
+                    for item in ticks.values()
+                    if (instrument := cache.instrument(item.instrument_id)) is not None
+                ],
+            }, ensure_ascii=False, separators=(",", ":")))
         accounts = tuple(
-            (sid, account) for sid, account in self.accounts.items()
+            (sid, account, match, candidates) for sid, account in self.accounts.items()
             if (match := account.matches.get(pair_id)) is not None
-            and any(order.instrument_id in ticks for order in match.orders_open())
+            and (candidates := account.trade_candidates(match, ticks))
         )
         if accounts and (frame := self._capture_frame(pair_id, cache, timestamp)) is not None:
-            self._enqueue(key, self._trade, frame, ticks, accounts)
+            for _, _, match, candidates in accounts:
+                match.pending_trade_orders.update(order.venue_order_id for order, _ in candidates)
+            self._enqueue(key, self._trade, frame, accounts)
 
-    async def _trade(self, frame, ticks, accounts):
-        for sid, account in accounts:
-            await account.trade(self.definitions[sid], frame, ticks)
+    async def _trade(self, frame, accounts):
+        try:
+            for sid, account, match, candidates in accounts:
+                await account.trade(self.definitions[sid], frame, match, candidates)
+        finally:
+            for _, _, match, candidates in accounts:
+                match.pending_trade_orders.difference_update(order.venue_order_id for order, _ in candidates)
 
     def _capture_frame(self, pair_id, cache, timestamp):
         try:

@@ -98,6 +98,7 @@ MATCH_OUTCOME_RE = re.compile(
     r"Match outcome confirmed: game=(\d+) winner=(home|away) "
     r"source=(\S+) event_id=\S+ scopes=(\(.*\))$",
 )
+TRADE_FRAME_MARKER = "Paper trade frame: "
 INSTRUMENT_IDS = {
     ("POLYMARKET", "yes"): "pmyes.POLYMARKET",
     ("POLYMARKET", "no"): "pmno.POLYMARKET",
@@ -790,6 +791,28 @@ class _PaperReplay:
             await self.exchange._on_market_prices(instrument_id, bid, ask)
         self.sync_cache(cache, timestamp, score, period)
 
+    def feed_trade(self, cache: _Cache, frame: dict, score: str, period: str) -> None:
+        ticks = {
+            INSTRUMENT_IDS[("POLYMARKET", outcome)]: tick
+            for tick in frame["ticks"]
+            if (outcome := {"home": "yes", "away": "no"}.get(tick["outcome"], tick["outcome"]))
+            in {"yes", "no"}
+        }
+        for order in cache.orders():
+            tick = ticks.get(order.instrument_id)
+            if order.status != "OPEN" or tick is None:
+                continue
+            venue_order_id = self._venue_order_by_client[order.client_order_id]
+            stored = self.store.order(venue_order_id)
+            if stored is not None:
+                trade = self.exchange.match_public_trade(
+                    stored, float(tick["price"]), tick["aggressor"] == "BUYER",
+                    order.ts_submitted, frame["ts_event"], frame["ts_received"],
+                )
+                if trade is not None:
+                    self.exchange._placement_sent.discard(venue_order_id)
+        self.sync_cache(cache, frame["ts_processed"], score, period)
+
     async def submit(
         self,
         plan,
@@ -1210,6 +1233,7 @@ async def _replay_pair_frames(  # noqa: C901
     config,
     competition,
     *,
+    pair_trades=(),
     strategy_registry=None,
     game_selection: _ReplayGameSelection | None = None,
 ):
@@ -1366,10 +1390,23 @@ async def _replay_pair_frames(  # noqa: C901
         frames.append((timestamp, 25, "serve", (external_score, first_serve)))
     for timestamp, update, source, prices in pair_start_prices:
         frames.append((timestamp, 27, "start_price", (update, source, prices)))
+    for index, frame in enumerate(pair_trades):
+        frames.append((frame["ts_processed"], 30, "trade", (index, frame)))
 
     for timestamp, _priority, kind, payload in sorted(frames):
         yield timestamp, None
         if game_selection is not None and game_selection.evicted:
+            continue
+        if kind == "trade":
+            _, trade = payload
+            state = sports.get(game_id)
+            paper.feed_trade(
+                cache, trade, str(getattr(state, "score", "") or ""),
+                str(getattr(state, "period", "") or ""),
+            )
+            portfolio.sync(cache)
+            if game_selection is not None:
+                game_selection.refresh(pair, strategy_registry.selection_snapshot(), cache)
             continue
         if kind == "start_price":
             update, source, prices = payload
@@ -1474,7 +1511,7 @@ async def _replay_pair_frames(  # noqa: C901
     yield None, (orders, denials, positions, balance, price_store.get(pair))
 
 
-async def _replay_dynamic(inputs, registry, outcomes):
+async def _replay_dynamic(inputs, registry, outcomes, trades=None):
     """按时间归并评估帧和所有比赛结果，同场的多个 pair 共享保留状态。"""
     game_selections = defaultdict(_ReplayGameSelection)
     next_frames = []
@@ -1483,6 +1520,7 @@ async def _replay_dynamic(inputs, registry, outcomes):
         game_id = args[1]
         frames = _replay_pair_frames(
             *args, strategy_registry=registry,
+            pair_trades=() if trades is None else trades.get(pair, ()),
             game_selection=game_selections[game_id] if game_id else None,
         )
         timestamp, result = await anext(frames)
@@ -1677,6 +1715,19 @@ def _write_xlsx(path: Path, rows: list[dict], metadata: dict) -> None:
     workbook.save(path)
 
 
+def _load_public_trade_frames(path: Path, pairs: set[str]) -> dict[str, list[dict]]:
+    trades = defaultdict(list)
+    with _open_text(path) as stream:
+        for line in stream:
+            if TRADE_FRAME_MARKER not in line:
+                continue
+            _, _, payload = ANSI.sub("", line).partition(TRADE_FRAME_MARKER)
+            frame = json.loads(payload)
+            if frame["pair_id"] in pairs:
+                trades[frame["pair_id"]].append(frame)
+    return dict(trades)
+
+
 async def _main(args) -> int:
     config = json.loads(args.config.read_text())
     catalog = _load_pair_catalog(args.pair_catalog) if args.pair_catalog else {}
@@ -1696,6 +1747,7 @@ async def _main(args) -> int:
         historical_trends,
         all_pairs,
     ) = _parse_log(args.log, selected_pairs, catalog)
+    trades = _load_public_trade_frames(args.log, set(evaluations))
     inputs = {
         pair: (
             pair,
@@ -1722,10 +1774,15 @@ async def _main(args) -> int:
         if any(not game_ids.get(pair) for pair in inputs):
             raise ValueError("动态选策回放需要 pair catalog 提供每场比赛的 game_id")
         confirmed_winners = {outcome.game_id: outcome.winner for outcome in outcomes}
-        dynamic_results = await _replay_dynamic(inputs, registry, outcomes)
+        dynamic_results = await _replay_dynamic(inputs, registry, outcomes, trades)
     rows = []
     for pair, replay_args in inputs.items():
-        result = dynamic_results[pair] if dynamic_results else await _replay_pair(*replay_args)
+        if dynamic_results:
+            result = dynamic_results[pair]
+        elif pair in trades:
+            result = await _replay_pair(*replay_args, pair_trades=trades[pair])
+        else:
+            result = await _replay_pair(*replay_args)
         all_orders, denials, positions, balance, final_price_state = result
         pair_score_rows = scores.get(pair) or [(None, "", "", "")]
         final_score = pair_score_rows[-1][1]
@@ -1791,6 +1848,7 @@ async def _main(args) -> int:
             "排除 pair": len(all_pairs - set(evaluations)),
             "生成时间": datetime.now(timezone(timedelta(hours=8))).isoformat(),
             "历史 pair_in_flight": "复用" if args.use_historical_pair_in_flight else "忽略",
+            "公开成交帧": sum(map(len, trades.values())),
             "start_price": (
                 "优先采用实盘价格记录。中途接入且无平局价格记录时用非零平局前最近的合格盘口重建。"
             ),
