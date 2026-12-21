@@ -109,6 +109,8 @@ outcome、同一完整比分只计一次。普通 OBD 统计当前盘全部历�
 
 **期望**：候选共用账本，单独配置的接管策略不作为候选。同场多个市场的净利润合并后只判一次胜负。换策绑定只统计清空后新增的盈亏，另一个绑定延续原轮次。重复终场只回调一次。
 
+**轮次验收**：binding 换策后，构造同场实盘仍有在途订单、挂单或仓位，但 Paper 已无挂单和仓位的状态，再派发一次评估。`runtime_prior=false` 时该场进入新轮次，`true` 时继续留在旧轮次。两种设置下，若 Paper 仍有挂单或仓位，该场都留在旧轮次。
+
 **验收**：`test_parallel_paper_fans_out_switches_source_and_settles`、`test_paper_combines_pairs_and_keeps_old_round_until_flat`。
 
 ## paper-10：公开成交触发挂单

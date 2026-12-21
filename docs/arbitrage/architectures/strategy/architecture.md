@@ -223,7 +223,7 @@ class StrategyRegistry:
 
 - 只读取该 pair 命中的 binding。选策变化后，场次仍有实际挂单或持仓时，后续实盘评估进入 `switch_strategy`。清空后下一轮读取 binding 此时选中的策略。曾持仓的历史仍可供策略树读取。
 - 已调度的计划沿当前执行链路提交。接管策略生成的撤单或指定 `position_id` 的平仓计划由订单或仓位的原 NT 实例提交。实际回报仍交给该实例，其风控参数照常生效。接管树如果生成新开仓计划，就由接管策略自身提交。
-- `live|paper` 的候选合并、模拟账户及轮次统计见 [Paper §8](../paper/architecture.md#8-实盘与模拟并跑)。
+- `live|paper` 时，Router 仅在 `runtime_prior=true` 且配置了动态选策时读取并传入实盘订单和仓位状态，供 Paper 判断能否进入新轮次。候选合并、模拟账户及轮次统计见 [Paper §8](../paper/architecture.md#8-实盘与模拟并跑)。
 - Router 将 PM DataClient 归一的内部成交帧送给并跑 Paper，见 [Paper §8.2](../paper/architecture.md#82-公开成交触发模拟挂单2026-12-18已实现)。
 
 #### 3.3.2 使用 NT 原生实例的事件路由（2026-12-12，已实现）

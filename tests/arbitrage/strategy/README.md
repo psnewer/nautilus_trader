@@ -1354,6 +1354,8 @@ PRE/IN_PLAY/POST；OE/SE IN_PLAY 可在 PMS 首帧前阻止 first_price，但 ph
 
 **验收**：Paper 回调用例核对实际选择和轮次，Registry 既有用例核对原接口兼容。
 
+Router 的实盘状态传入随 `runtime_prior` 切换，轮次验收见 [paper-9](../paper/README.md#paper-9共享累计与换策后的统计)。
+
 ## strategy-paper-trade：路由公开成交帧
 
 前置：`live|paper` 已配对 PM 市场。

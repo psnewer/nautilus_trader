@@ -314,7 +314,11 @@ class StrategyRouter(Actor):
             )
         strategy_id = request.strategy.metadata.get("id", "")
         has_live_inventory = False
-        if self.paper is not None and self._strategy_registry.has_decisions:
+        if (
+            self.paper is not None
+            and self.paper.config.runtime_prior
+            and self._strategy_registry.has_decisions
+        ):
             state = self._game_selections.get(request.game_id)
             has_live_inventory = state is not None and (
                 bool(state.pending_orders or state.submissions)

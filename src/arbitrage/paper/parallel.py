@@ -710,7 +710,7 @@ class ParallelPaper:
             if previous[0] >= current:
                 continue
             pair_ids = self._game_pairs[game_id]
-            if has_live_inventory or any(
+            if (self.config.runtime_prior and has_live_inventory) or any(
                 self._has_inventory(pair_id, sid)
                 for pair_id in pair_ids for sid in self._active_candidates.get(pair_id, ())
             ):
@@ -722,7 +722,9 @@ class ParallelPaper:
     def _has_inventory(self, pair_id, sid):
         live = self.live.get((pair_id, sid))
         return self._paper_has_inventory(pair_id, sid) or (
-            live is not None and any(abs(qty) > 1e-9 for qty in live.quantities.values())
+            self.config.runtime_prior
+            and live is not None
+            and any(abs(qty) > 1e-9 for qty in live.quantities.values())
         )
 
     def _cash_flow(self, pair_id, sid):
