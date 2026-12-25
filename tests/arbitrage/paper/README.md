@@ -128,6 +128,6 @@ wait_for_legs=false：构造 BUY 超过概率上限且 SELL 合法的计划，�
 
 接管策略只作用于所选策略账本。候选账本隔离验收见 [strategy-replay-handover](../strategy/README.md#strategy-paper-decision结算完成后调用动态选策)。
 
-**paper-replay-pacify**。前置为两场匹配同一动态 binding，配置 `pacify: true`。先回放第一场未下单的策略评估，再插入触发 A 切到 B 的赛果，随后回放两场的评估帧。验收为首场始终经 A，第二场首次评估经 B，独立 Paper 候选账本继续各自模拟。
+**paper-replay-pacify**。前置为两场匹配同一动态 binding，配置 `pacify: true`。先在 A 下回放第一场的赛中评估和第二场未下单的赛前评估，再插入触发 A 切到 B 的赛果。验收为首场继续经 A，第二场首次赛中评估锁定 B，独立 Paper 候选账本继续各自模拟。
 
 **paper-decision-match-profit**。前置为三候选绑定，单场分别产生正利润、零利润和无法结算的记录。发布赛果时核对回调和审计中三个候选的 `match_profit` 为对应数值、零和空。改用离线候选账本重复，核对同一发布路径。

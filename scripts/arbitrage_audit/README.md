@@ -29,7 +29,7 @@
 
 `replay_strategy_log.py` 的 `--pair-catalog` 可在同一次回放中同时纳入 ATP 与 WTA；每场按 catalog 的原始 `competition` 执行当前配置树，Excel 使用通用赛中订单标题并展示全部已纳入 pair。
 
-动态 binding 启用 `pacify` 时，主路径按首次策略评估锁定场次归属，并在动态选策审计中记录评估路由。场次锁定规则见 [Strategy §3.3.1](../../docs/arbitrage/architectures/strategy/architecture.md#331-动态策略绑定2026-12-12已实现)。
+动态 binding 启用 `pacify` 时，主路径按首次赛中评估锁定场次归属，并在动态选策审计中记录评估路由。场次锁定规则见 [Strategy §3.3.1](../../docs/arbitrage/architectures/strategy/architecture.md#331-动态策略绑定2026-12-12已实现)。
 
 旧日志中途接入的场次若缺少赛前 `first_price` 和实盘平局价格记录，回放在新的非零平局比分到达时用此前最近的日志盘口重建 `start_price`，并执行相同的赛中阶段与报价完整性校验。
 

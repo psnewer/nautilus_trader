@@ -1250,11 +1250,14 @@ class _ReplayGameSelection:
             self.snapshot = None
             self.handover_scopes.clear()
 
-    def select(self, registry, pair, competition, competition_pm):
+    def select(self, registry, pair, competition, competition_pm, *, in_play=False):
         current = registry.selection_snapshot()
         scope = registry.decision_scope(pair, competition, "Tennis", competition_pm=competition_pm)
         if registry.pacifies(scope):
-            strategy_id = self.pacified_strategies.setdefault(scope, current[scope])
+            snapshot = current if self.snapshot is None else self.snapshot
+            strategy_id = self.pacified_strategies.get(scope, snapshot.get(scope, current[scope]))
+            if in_play:
+                self.pacified_strategies.setdefault(scope, strategy_id)
             return registry.get_for(
                 pair, competition, "Tennis", competition_pm=competition_pm,
                 snapshot={**current, scope: strategy_id},
@@ -1404,7 +1407,9 @@ async def _replay_pair_frames(  # noqa: C901
             return
         handover = False
         if game_selection is not None and fixed_strategy is None:
-            strategy, handover = game_selection.select(strategy_registry, pair, competition, competition)
+            strategy, handover = game_selection.select(
+                strategy_registry, pair, competition, competition, in_play=phase == "IN_PLAY",
+            )
         else:
             strategy = fixed_strategy or strategy_registry.get_for(
                 sport="Tennis", competition=None, pair_id=pair, competition_pm=competition,

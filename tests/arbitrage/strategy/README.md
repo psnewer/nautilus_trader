@@ -1376,6 +1376,6 @@ place_bets.wait_for_legs：配置 false，检查生成的每条 spec 和订单�
 
 - **strategy-replay-request-id**。同场连续派发两次评估，再写第一条请求的忙帧记录，同时输入一组旧格式派发与忙帧。验收要求新格式只标记 ID 对应的请求，旧格式继续按时间关联。见 `test_historical_skip_matches_request_id_and_supports_old_logs`。
 
-**strategy-binding-pacify**。前置为动态 binding 初始选 A，开启 `pacify`。先向 A 派发一场评估且不产生订单，将全局选策改到 B，再评估旧场、同场的另一 pair 和新场。验收为旧场与同 scope 的另一 pair 继续走 A，新场走 B。成交后平仓或全撤时重复旧场评估，仍走 A。最后一个 pair 清理时释放锁。分别验证省略和 `false` 仍按原规则执行，以及与 `switch_strategy` 同配时装载拒绝。
+**strategy-binding-pacify**。前置为动态 binding 初始选 A，开启 `pacify`。先向 A 派发一场赛中评估和另一场无订单的赛前评估，再将全局选策改到 B。验收为已锁定场次和同 scope 的另一 pair 继续走 A，赛前场次首次赛中评估锁定 B。赛前已有订单或仓位的场次首次赛中评估沿用原归属。赛中锁定后撤单、平仓仍保持归属，最后一个 pair 清理时释放锁。省略和 `false` 沿用原规则，与 `switch_strategy` 同配时装载拒绝。
 
 **strategy-rolling-profit**。前置为初始策略 A、候选 A/B、两场窗口。依次送入缺少 B、B 收益为零和 B 利润领先的赛果，再填入收益相同的赛果。核对缺失场略过、零利润占样本、窗口填满前保持 A、优势等于门槛时保持当前、超过门槛才换 B、换策后下一场继续滚动。无 Paper 快照时保持原策略。

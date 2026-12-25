@@ -291,7 +291,10 @@ class StrategyRouter(Actor):
                 if self._strategy_registry.pacifies(scope):
                     pacify_scope = scope
                     locked = state.pacified_strategies.get(scope) if state is not None else None
-                    snapshot = {**current, scope: locked} if locked is not None else current
+                    if locked is not None:
+                        snapshot = {**current, scope: locked}
+                    elif state is not None and (state.pending_orders or state.submissions):
+                        snapshot = state.snapshot
             if switch is not None:
                 snapshot = current
                 if definition is None and state is not None and (
@@ -326,10 +329,13 @@ class StrategyRouter(Actor):
         strategy_id = request.strategy.metadata.get("id", "")
         evaluator = self._evaluators[strategy_id]
         if request.pacify_scope is not None and evaluator.is_running:
-            state = self._game_selections.get(request.game_id)
-            if state is None:
-                state = self._game_selections[request.game_id] = _GameSelection(request.snapshot)
-            state.pacified_strategies.setdefault(request.pacify_scope, strategy_id)
+            phase_store = self._get_phase_store()
+            phase = phase_store.get(request.game_id) if phase_store is not None else None
+            if phase is not None and phase.phase == PHASE_IN_PLAY:
+                state = self._game_selections.get(request.game_id)
+                if state is None:
+                    state = self._game_selections[request.game_id] = _GameSelection(request.snapshot)
+                state.pacified_strategies.setdefault(request.pacify_scope, strategy_id)
         if self._log_evaluations:
             self._evaluation_sequence += 1
             request = replace(request, request_id=self._evaluation_sequence)

@@ -227,10 +227,10 @@ class StrategyRegistry:
 - 每场 eviction 释放该场的路由状态。绑定的活动策略和私有统计继续跨场保留。私有数据的窗口或清理方式由决策函数定义。
 - 移除绑定或销毁 Registry 时，释放对应运行状态。重启后按配置重新初始化。
 
-**按首次派发锁定场次（`pacify: true`，2026-12-24 已实现）**
+**按首次赛中评估锁定场次（`pacify: true`，2026-12-25 已修改）**
 
-- 动态 binding 可设 `pacify: true`。首次向运行中的策略实例派发评估时，Router 按 `game_id` 和实际命中的 binding scope 锁定策略。命中同一 binding 的多个 pair 共享锁定；场次无挂单、无仓位、撤完单或平仓后仍沿用该策略，直到最后一个 pair 清理。重启时可从 NT Cache 的已知订单、仓位恢复归属；没有这些记录的首次派发锁定仅存于进程内。
-- Binding 的 decision 继续更新全局选择，后续首次派发的场次读取最新选择。离线动态回放在首个参与策略评估的帧锁定同一 scope。独立 Paper 候选和轮次统计沿用现有规则。
+- Router 首次在 `IN_PLAY` 阶段向运行中的策略实例派发评估时，按 `game_id` 和实际命中的 binding scope 锁定策略。赛前评估可随全局选策更新。已有挂单、曾持仓或还有提交在途的场次优先沿用其策略归属。命中同一 binding 的多个 pair 共享锁定；赛中锁定后，即使撤完单或平仓，也沿用原策略直到最后一个 pair 清理。重启时可从 NT Cache 的已知订单、仓位恢复归属；无此类记录的锁定只保存在进程内。
+- Binding 的 decision 继续更新全局选择。离线动态回放在首个参与策略评估且阶段为 `IN_PLAY` 的帧执行相同锁定。独立 Paper 候选和轮次统计沿用现有规则。
 - `pacify: false` 或省略时沿用下述原规则。配置加载时拒绝在同一 binding 中同时使用 `pacify: true` 和 `switch_strategy`。
 
 **按订单和仓位保留策略（省略 `switch_strategy`，且未启用 `pacify`）**

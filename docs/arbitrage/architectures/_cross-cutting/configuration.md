@@ -609,7 +609,7 @@ def to_strategy_registry(cfg: ArbConfig) -> StrategyRegistry:
 
 Binding 可填 `decision: {"type": "...", "params": {...}}`。装载器校验 scope 别名归一后是否重复、函数是否注册、参数及策略引用。并跑模式的动态 binding 必须在 `decision.params.strategy_ids` 列出所有候选，包含初始 `strategy_id`。配置了候选时，选策函数只能返回列表中的 ID。动态 binding 可选 `switch_strategy`，值为已声明的策略 ID。函数注册、选策和接管规则见 [Strategy §3.3.1](../strategy/architecture.md#331-动态策略绑定2026-12-12已实现)。
 
-Binding 可选布尔字段 `pacify`，默认 `false`。启用后，动态 binding 按首次派发锁定整场策略，详见 [Strategy §3.3.1](../strategy/architecture.md#331-动态策略绑定2026-12-12已实现)。
+Binding 可选布尔字段 `pacify`，默认 `false`。启用后，动态 binding 按首次赛中评估锁定整场策略，详见 [Strategy §3.3.1](../strategy/architecture.md#331-动态策略绑定2026-12-12已实现)。
 
 **错误路径**:Check/Action `type` 不在 registry → `ConfigError(unknown check type: ...)`;Check/Action
 `params` 传入目标构造器不支持的字段 → `ConfigError(invalid params for ...)`;binding 引用未知 strategy_id → `ConfigError`。
