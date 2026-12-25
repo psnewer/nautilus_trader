@@ -64,17 +64,17 @@ def test_explicit_pre_is_pre_game_only():
     assert PreGameQuery().matches(_ctx(_state("PRE"))) is True
 
 
-def test_oe_start_time_promotes_pre_phase_to_in_game():
+def test_oe_start_time_keeps_explicit_pre_phase():
     ctx = _ctx(_state("PRE"), start_ns=100, now_ns=100)
 
-    assert InGameQuery().matches(ctx) is True
-    assert PreGameQuery().matches(ctx) is False
+    assert InGameQuery().matches(ctx) is False
+    assert PreGameQuery().matches(ctx) is True
 
 
-def test_oe_start_time_promotes_unknown_phase_to_in_game():
+def test_oe_start_time_keeps_unknown_phase():
     ctx = _ctx(None, start_ns=100, now_ns=101)
 
-    assert InGameQuery().matches(ctx) is True
+    assert InGameQuery().matches(ctx) is False
     assert PreGameQuery().matches(ctx) is False
 
 

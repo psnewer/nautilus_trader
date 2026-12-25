@@ -118,10 +118,10 @@ def test_origin_absent_when_phase_unknown():
     assert "origin" not in spec
 
 
-def test_origin_derived_as_in_game_after_oe_start_time():
+def test_origin_keeps_pre_game_after_oe_start_time():
     ctx = _derive_ctx_with_oe_start(phase=PHASE_PRE, start_ns=100, now_ns=100)
 
-    assert _first_spec(PlaceBetsAction(), ctx)["origin"] == "in_game"
+    assert _first_spec(PlaceBetsAction(), ctx)["origin"] == "pre_game"
 
 
 def test_explicit_origin_overrides_phase_derivation():

@@ -49,8 +49,8 @@ def test_start_game_matches_in_play_pair_without_any_order_history():
     assert StartGameQuery().matches(_ctx()) is True
 
 
-def test_start_game_matches_after_oe_market_start_time():
-    assert StartGameQuery().matches(_ctx_after_oe_start()) is True
+def test_start_game_requires_in_play_after_oe_market_start_time():
+    assert StartGameQuery().matches(_ctx_after_oe_start()) is False
 
 
 def test_start_game_allows_initialized_or_risk_denied_order_without_submission():
