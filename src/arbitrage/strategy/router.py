@@ -83,6 +83,8 @@ class EvaluationRequest:
     competition_pm: str | None = None
     switch_enabled: bool = False
     handover: bool = False
+    request_id: int | None = None
+    pacify_scope: str | None = None
 
 
 @dataclass(slots=True)
@@ -93,6 +95,7 @@ class _GameSelection:
     had_position: bool = False
     submissions: int = 0
     handover_scopes: set[str] = field(default_factory=set)
+    pacified_strategies: dict[str, str] = field(default_factory=dict)
 
     @property
     def pinned(self) -> bool:
@@ -115,6 +118,7 @@ class StrategyRouter(Actor):
         self._strategy_registry = strategy_registry
         self._arbitrage_params = arbitrage_params
         self._log_evaluations = log_evaluations
+        self._evaluation_sequence = 0
         self._evaluators: dict[str, StrategyEvaluator] = {}
         self._configured_id_by_native: dict[StrategyId, str] = {}
         self._game_selections: dict[int, _GameSelection] = {}
@@ -189,10 +193,17 @@ class StrategyRouter(Actor):
         state = self._game_selections.get(request.game_id)
         if state is None:
             state = self._game_selections[request.game_id] = _GameSelection(request.snapshot)
+        elif state.pacified_strategies and not (state.pinned or state.pending_orders or state.submissions):
+            # 仅有 pacify 锁时，其它 binding 仍按本轮请求建立订单归属。
+            state.snapshot = request.snapshot
         if not request.switch_enabled:
             selected = self._strategy_registry.get_for(
                 request.pair_id, request.competition, request.sport,
-                competition_pm=request.competition_pm, snapshot=state.snapshot,
+                competition_pm=request.competition_pm,
+                snapshot=(
+                    {**state.snapshot, **state.pacified_strategies}
+                    if state.pacified_strategies else state.snapshot
+                ),
             )
             if selected is None or selected.metadata["id"] != request.strategy.metadata["id"]:
                 self._log.info(
@@ -237,7 +248,7 @@ class StrategyRouter(Actor):
             self._release_unused_selection(request.game_id, state)
 
     def _release_unused_selection(self, game_id: int, state: _GameSelection) -> None:
-        if not (state.pinned or state.pending_orders or state.submissions):
+        if not (state.pinned or state.pending_orders or state.submissions or state.pacified_strategies):
             self._game_selections.pop(game_id, None)
 
     def _game_has_inventory(self, game_id: int, state: _GameSelection) -> bool:
@@ -268,14 +279,19 @@ class StrategyRouter(Actor):
         snapshot = None
         switch = None
         handover = False
+        pacify_scope = None
         if self._strategy_registry.has_decisions and game_id is not None:
             current = self._strategy_registry.selection_snapshot()
             snapshot = state.snapshot if state is not None and state.pinned else current
-            if self._strategy_registry.has_switch_strategies:
+            if self._strategy_registry.has_switch_strategies or self._strategy_registry.has_pacify_bindings:
                 scope = self._strategy_registry.decision_scope(
                     pair_id, competition, sport, competition_pm=competition_pm,
                 )
                 switch = self._strategy_registry.switch_strategy(scope)
+                if self._strategy_registry.pacifies(scope):
+                    pacify_scope = scope
+                    locked = state.pacified_strategies.get(scope) if state is not None else None
+                    snapshot = {**current, scope: locked} if locked is not None else current
             if switch is not None:
                 snapshot = current
                 if definition is None and state is not None and (
@@ -294,6 +310,7 @@ class StrategyRouter(Actor):
             return EvaluationRequest(
                 pair_id, event_name, strategy, sport, competition, game_id, snapshot,
                 competition_pm, switch_enabled=switch is not None, handover=handover,
+                pacify_scope=pacify_scope,
             )
         return None
 
@@ -306,14 +323,22 @@ class StrategyRouter(Actor):
                     f"competition={competition}, reason=no_strategy",
                 )
             return
+        strategy_id = request.strategy.metadata.get("id", "")
+        evaluator = self._evaluators[strategy_id]
+        if request.pacify_scope is not None and evaluator.is_running:
+            state = self._game_selections.get(request.game_id)
+            if state is None:
+                state = self._game_selections[request.game_id] = _GameSelection(request.snapshot)
+            state.pacified_strategies.setdefault(request.pacify_scope, strategy_id)
         if self._log_evaluations:
+            self._evaluation_sequence += 1
+            request = replace(request, request_id=self._evaluation_sequence)
             self._log.info(
                 f"Strategy evaluate scheduled: pair_id={pair_id}, sport={sport}, "
                 f"competition={competition}, strategy_id={request.strategy.metadata.get('id', '')}, "
-                f"handover={request.handover}, event={event_name}, "
+                f"handover={request.handover}, request_id={request.request_id}, event={event_name}, "
                 f"order_books={self._pair_order_book_values(pair_id)}",
             )
-        strategy_id = request.strategy.metadata.get("id", "")
         has_live_inventory = False
         if (
             self.paper is not None
@@ -329,7 +354,6 @@ class StrategyRouter(Actor):
             self.paper.evaluate(
                 request, self.cache, self.clock.timestamp_ns(), has_live_inventory=has_live_inventory,
             )
-        evaluator = self._evaluators[strategy_id]
         if evaluator.is_running:
             self._msgbus.send(
                 endpoint=evaluator.evaluation_endpoint,
@@ -649,6 +673,8 @@ class StrategyRouter(Actor):
             state.snapshot = {
                 **state.snapshot, scope: self._configured_id_by_native[first.strategy_id],
             }
+            if self._strategy_registry.pacifies(scope):
+                state.pacified_strategies.setdefault(scope, self._configured_id_by_native[first.strategy_id])
         state.had_position |= bool(positions)
         state.resting_orders.update(order.client_order_id for order in orders)
 
@@ -705,8 +731,9 @@ class StrategyRouter(Actor):
         if prices is None or set(prices) != set(state.outcomes):
             return
         total = sum(prices.values())
-        if 1.0 < total < 1.02:
-            store.update_trend(pair_id, prices)
+        if 1.0 < total < 1.02 and prices != state.trend_price:
+            if store.update_trend(pair_id, prices) and self._log_evaluations:
+                self._log.info(f"Trend price updated: pair={pair_id} prices={prices}")
 
     def _capture_start_prices(self, update: SportsGameUpdate) -> None:
         """在比分评估派发前同步维护开赛价。"""

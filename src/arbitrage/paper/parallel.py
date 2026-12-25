@@ -508,6 +508,7 @@ class PaperStrategyStats:
     since_switch_profit: Decimal
     since_switch_wins: int
     since_switch_losses: int
+    match_profit: Decimal | None = None
 
 
 @dataclass(slots=True)
@@ -539,6 +540,7 @@ class ParallelPaper:
         self.active: dict[str, str] = {}
         self._active_candidates: dict[str, frozenset[str]] = {}
         self._logged_market_metadata: dict[str, tuple] = {}
+        self._logged_market_books: dict[str, tuple] = {}
         self._trade_subscriptions: dict[str, set[InstrumentId]] = {}
         self._trade_refcounts: dict[InstrumentId, int] = {}
         self.tasks: dict[int | str, asyncio.Task] = {}
@@ -639,6 +641,8 @@ class ParallelPaper:
 
     def evaluate(self, request, cache, timestamp, *, has_live_inventory=False):
         pair_id = request.pair_id
+        # 评估记录也带盘口。后续纯撮合帧需能覆盖这段期间的盘口变化。
+        self._logged_market_books.pop(pair_id, None)
         key = self._queue_key(pair_id)
         if key in self._finished_games or (
             request.event_name in {"MarketOrderBookDeltas", "OrderBookDeltas"} and key in self.tasks
@@ -670,11 +674,23 @@ class ParallelPaper:
 
     def market(self, pair_id, cache, timestamp):
         key = self._queue_key(pair_id)
-        if key in self._finished_games or key in self.tasks:
+        if self._stopping or key in self._finished_games or key in self.tasks:
             return
         if (
             any(pair_id in account.matches for account in self.accounts.values())
         ) and (frame := self._capture_frame(pair_id, cache, timestamp)) is not None:
+            if _LOG.isEnabledFor(logging.INFO):
+                books = tuple(
+                    (_role(frame.instruments[token]), float(book.bid) if book.bid is not None else None,
+                     float(book.ask) if book.ask is not None else None)
+                    for token, book in sorted(frame.books.items())
+                    if venue_id_from_instrument_id(token) == POLYMARKET
+                )
+                if books and self._logged_market_books.get(pair_id) != books:
+                    self._logged_market_books[pair_id] = books
+                    _LOG.info("Paper market frame: %s", json.dumps({
+                        "pair_id": pair_id, "ts_processed": timestamp, "books": books,
+                    }, ensure_ascii=False, separators=(",", ":")))
             self._enqueue(key, self._market, frame, self.active.get(pair_id))
 
     def trade(self, trade_frame, cache, timestamp):
@@ -894,6 +910,7 @@ class ParallelPaper:
                         recent.add(profit - entered[1].get(sid, Decimal(0)))
                 candidates[sid] = PaperStrategyStats(
                     total.profit, total.wins, total.losses, recent.profit, recent.wins, recent.losses,
+                    match_profit=profits.get(sid),
                 )
             snapshot[scope] = MappingProxyType(candidates)
             records[scope] = {
@@ -945,6 +962,7 @@ class ParallelPaper:
 
     def evict(self, pair_id):
         self._logged_market_metadata.pop(pair_id, None)
+        self._logged_market_books.pop(pair_id, None)
         self._release_trades(pair_id)
         self.active.pop(pair_id, None)
         key = self._queue_key(pair_id)

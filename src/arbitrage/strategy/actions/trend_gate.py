@@ -146,7 +146,7 @@ def _filter_legs(
         ):
             kept.append(leg)
             continue
-        _LOG.info(
+        _LOG.debug(
             f"TrendGate: pair={ctx.pair_id} drop leg={leg.get('instrument_id')} "
             f"outcome={outcome} direction={directions.get(outcome)} "
             f"effective_direction={effective_directions.get(outcome)} target={target} "
@@ -181,6 +181,10 @@ def _directions(ctx: EvalContext) -> dict[str, str]:
     if state is None or not state.trend_price:
         return {}
     current = best_probabilities_by_outcome(ctx.cache, ctx.pair_registry, ctx.pair_id)
+    if ctx.trend_observations is not None:
+        observation = (dict(state.trend_price), current)
+        if observation not in ctx.trend_observations:
+            ctx.trend_observations.append(observation)
     if current is None or set(current) != set(state.trend_price):
         return {}
     result = {}

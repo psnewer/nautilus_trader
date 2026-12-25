@@ -29,6 +29,9 @@
 
 `replay_strategy_log.py` 的 `--pair-catalog` 可在同一次回放中同时纳入 ATP 与 WTA；每场按 catalog 的原始 `competition` 执行当前配置树，Excel 使用通用赛中订单标题并展示全部已纳入 pair。
 
+动态 binding 启用 `pacify` 时，主路径按首次策略评估锁定场次归属，并在动态选策审计中记录评估路由。场次锁定规则见 [Strategy §3.3.1](../../docs/arbitrage/architectures/strategy/architecture.md#331-动态策略绑定2026-12-12已实现)。
+
 旧日志中途接入的场次若缺少赛前 `first_price` 和实盘平局价格记录，回放在新的非零平局比分到达时用此前最近的日志盘口重建 `start_price`，并执行相同的赛中阶段与报价完整性校验。
 
 这些脚本源自一次性审计，仍保留当次报告日期、桌面文件名和 `/private/tmp` 输入路径。再次运行前必须先检查文件顶部的路径常量；脚本不包含凭证，也不会主动连接远端或下单。新写的可复用审计脚本应在本回合结束前保存到本目录，`/private/tmp` 仅存日志、缓存和中间产物。
+新日志的 `Trend price updated` 提供趋势基准更新，`Paper market frame` 提供纯撮合盘口，`Paper trade frame` 提供公开成交。回放用 `request_id` 关联历史忙帧，旧日志继续按时间关联。按旧版逐腿 `TrendGate` 记录推断 venue 的 Excel 审计依赖历史日志或 DEBUG 明细。

@@ -1,4 +1,4 @@
-"""StartPriceGateAction:只保留 start_price 最大 outcome 的执行腿。"""
+"""验证 start_price 极值与阈值筛选。"""
 
 import asyncio
 import math
@@ -25,8 +25,8 @@ def _ctx(start_price=None):
     return ctx
 
 
-def _run(ctx, value=None):
-    asyncio.run(StartPriceGateAction(value=value).execute(ctx))
+def _run(ctx, value=None, min_price=False):
+    asyncio.run(StartPriceGateAction(value=value, min_price=min_price).execute(ctx))
 
 
 def _candidate(outcome):
@@ -41,6 +41,29 @@ def test_keeps_only_max_start_price_candidate():
 
     kept = [c["candidate_id"] for c in ctx.scratch["candidates"]]
     assert kept == ["yes"]
+
+
+@pytest.mark.parametrize(
+    ("start_price", "value", "expected"),
+    [
+        ({"yes": 0.7, "no": 0.3}, None, ["no"]),
+        ({"yes": 0.5, "no": 0.5}, None, ["yes", "no"]),
+        ({"yes": 0.7, "no": 0.3}, 0.3, ["no"]),
+        ({"yes": 0.7, "no": 0.3}, 0.4, []),
+    ],
+)
+def test_min_price_keeps_only_minimum_subject_to_threshold(start_price, value, expected):
+    ctx = _ctx(start_price=start_price)
+    ctx.scratch["candidates"] = [_candidate("yes"), _candidate("no")]
+
+    _run(ctx, value=value, min_price=True)
+
+    assert [c["candidate_id"] for c in ctx.scratch["candidates"]] == expected
+
+
+def test_invalid_min_price_fails_fast():
+    with pytest.raises(ValueError, match="start_price_gate: min_price must be a boolean"):
+        StartPriceGateAction(min_price="true")
 
 
 def test_bare_legs_filtered_to_max():

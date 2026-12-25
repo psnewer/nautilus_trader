@@ -63,6 +63,8 @@ class EvalContext:
     # 本轮评估所属的树种类:"arbitrage" / "compensation";供 Action 推导默认 intent
     # (补偿树默认 recovery、套利树默认 arbitrage)。None 时按 arbitrage 兜底。
     tree_kind: str | None = None
+    # 诊断记录独立于 scratch 回滚，两棵树共用本轮记录。
+    trend_observations: list | None = None
 
     @cached_property
     def set_games(self) -> int:

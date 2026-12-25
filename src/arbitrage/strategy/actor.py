@@ -309,7 +309,10 @@ class StrategyEvaluator(Strategy):
         use_pair_gate = event_name != "SportsGameUpdate" and self._pair_inflight is not None
         if use_pair_gate and not self._pair_inflight.try_enter(pair_id):
             if self._log_evaluations:
-                self._log.info(f"Strategy evaluate skipped: pair_id={pair_id}, reason=pair_in_flight")
+                self._log.info(
+                    f"Strategy evaluate skipped: pair_id={pair_id}, reason=pair_in_flight, "
+                    f"request_id={request.request_id}",
+                )
             return
         # acquire 与 release 同层对称 —— 闸在此置位,由本次 task 的 done-callback 唯一释放。
         # #261/#484:闸只管同 pair 非 score 评估；全局 ≤1 执行由 barrier 判定。
@@ -394,6 +397,7 @@ class StrategyEvaluator(Strategy):
             "strategy_defaults": self._strategy_defaults(),
             "event_name": request.event_name,
             "ts_now_ns": self.clock.timestamp_ns(),
+            "trend_observations": [] if self._log_evaluations else None,
         }
         arb_ctx = EvalContext(**base_ctx, tree_kind="arbitrage")
         comp_ctx = EvalContext(**base_ctx, tree_kind="compensation")
@@ -402,29 +406,27 @@ class StrategyEvaluator(Strategy):
             self._aevaluate(strategy.arbitrage_tree, arb_ctx),
             self._aevaluate(strategy.compensation_tree, comp_ctx),
         )
-        if self._log_evaluations:
-            arb_actions_str = [type(a).__name__ for a in arb_res.pending_actions] if arb_res.pending_actions else None
-            comp_actions_str = [type(a).__name__ for a in comp_res.pending_actions] if comp_res.pending_actions else None
-            self._log.info(
-                f"Strategy evaluate result: pair_id={pair_id}, arb_hit={arb_res.hit}, "
-                f"arb_actions={arb_actions_str}, "
-                f"comp_hit={comp_res.hit}, "
-                f"comp_actions={comp_actions_str}",
-            )
-        # 两树只生成 execution_plan，不产生下单/撤单副作用；顶层仍按补偿 > 套利统一分发。
+        # 两树只生成执行计划；补偿计划优先。
         arb_plan = arb_ctx.scratch.get("execution_plan")
         comp_plan = comp_ctx.scratch.get("execution_plan")
         plan = comp_plan or arb_plan
         source = "compensation" if comp_plan is not None else "arbitrage"
-        if plan is None:
-            if self._log_evaluations:
-                self._log.info(f"Strategy action skipped: pair_id={pair_id}, reason=no_execution_plan")
-            return
         if self._log_evaluations:
+            arb_actions_str = [type(a).__name__ for a in arb_res.pending_actions] if arb_res.pending_actions else None
+            comp_actions_str = [type(a).__name__ for a in comp_res.pending_actions] if comp_res.pending_actions else None
+            trend = base_ctx["trend_observations"]
+            trend_summary = f", trend={trend}" if trend else ""
             self._log.info(
-                f"Strategy execution selected: pair_id={pair_id}, "
-                f"source={source}, kind={plan.kind}",
+                f"Strategy evaluate result: pair_id={pair_id}, arb_hit={arb_res.hit}, "
+                f"arb_actions={arb_actions_str}, "
+                f"comp_hit={comp_res.hit}, "
+                f"comp_actions={comp_actions_str}, "
+                f"plan={plan.kind if plan is not None else 'none'}, "
+                f"source={source if plan is not None else 'none'}, "
+                f"request_id={request.request_id}{trend_summary}",
             )
+        if plan is None:
+            return
         await self._dispatch_plan(request, plan, submitter, base_ctx["pair_order_canceler"], source)
 
     async def _evaluate_order_filled_tree(self, request: EvaluationRequest, order, event) -> None:

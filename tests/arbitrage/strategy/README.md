@@ -276,6 +276,8 @@ result / fire 分支输出 INFO 级低噪声日志,用于 skip=true NT-node smok
 - ✅ `test_scheduled_log_includes_pair_top_of_book_values`:scheduled 日志按 instrument id 稳定排序，携带
   该 pair 全部 tradable legs 的 `venue/outcome/best_bid/best_ask`；断言 OBD 触发源与盘口值位于
   同一条日志。这里只记录 top-of-book，不打印整本深度。
+- **strategy-evaluation-result-log**：启用 `log_evaluations`，分别输入无计划、提交计划和撤单计划的评估帧。验收为每轮只有一条 `Strategy evaluate result`，原有命中及 Action 字段仍可解析，`plan` 和 `source` 与最终计划一致。评估前跳过仍单独记录原因。
+- **strategy-trend-replay**：开启评估日志，输入一帧能更新趋势基准但被 `pair_in_flight` 跳过的盘口，再输入一帧正常评估的盘口。验收为前一帧保留基准更新日志，后一帧的结果包含实读趋势输入。用历史跳帧开关回放时，前一帧仍推进盘口、价格状态和模拟撮合，仅后一帧执行策略树。另覆盖未触发评估的基准更新及没有新格式记录的旧日志。
 - ✅ `test_evaluator.py::test_running_loop_task_dispatch_uses_current_loop`:已注册 NT executor 且回调处于同一
   running loop 内时,`StrategyEvaluator` 必须把 evaluate/action task 派发到 `register_executor` 注入的 loop;
   注入 fake loop 只作为未注册 executor 的单测 fallback。验收:触发 `MatchedPair` 后 fake loop 无挂起 task,
@@ -502,6 +504,8 @@ result / fire 分支输出 INFO 级低噪声日志,用于 skip=true NT-node smok
   显式配置后逐 outcome 比较其自身 start price，`>= value`（含等号）即通过，不再要求全 pair 最大；
   非法非有限阈值 fail-fast，缺完整向量或存在 `NaN/±Inf` 时清除下单腿。
   `selected_candidate` 过滤后必须与 `scratch["legs"]` 同步。
+- `min_price: true` 输入高低价候选或同价候选时，分别保留最低价及并列最低价；同时配置 `value` 时，
+  最低价达到门槛才放行。验收见 `test_min_price_keeps_only_minimum_subject_to_threshold`。
 - 验收：`test_query_competition.py`、`test_action_start_price_gate.py`、`test_action_trigger_count.py`，以及
   `scenarios/pre_rebate/test_pre_rebate_scenarios.py::test_wta_score_branch_keeps_most_triggered_outcome_with_max_start_price`。
 
@@ -1369,3 +1373,9 @@ Router 的实盘状态传入随 `runtime_prior` 切换，轮次验收见 [paper-
 验收：成交帧交给 Paper 撮合，撤销最后一个绑定引用时退订。普通实盘策略评估仍由其原行情和比分路径派发。
 
 place_bets.wait_for_legs：配置 false，检查生成的每条 spec 和订单标签均携带 false。
+
+- **strategy-replay-request-id**。同场连续派发两次评估，再写第一条请求的忙帧记录，同时输入一组旧格式派发与忙帧。验收要求新格式只标记 ID 对应的请求，旧格式继续按时间关联。见 `test_historical_skip_matches_request_id_and_supports_old_logs`。
+
+**strategy-binding-pacify**。前置为动态 binding 初始选 A，开启 `pacify`。先向 A 派发一场评估且不产生订单，将全局选策改到 B，再评估旧场、同场的另一 pair 和新场。验收为旧场与同 scope 的另一 pair 继续走 A，新场走 B。成交后平仓或全撤时重复旧场评估，仍走 A。最后一个 pair 清理时释放锁。分别验证省略和 `false` 仍按原规则执行，以及与 `switch_strategy` 同配时装载拒绝。
+
+**strategy-rolling-profit**。前置为初始策略 A、候选 A/B、两场窗口。依次送入缺少 B、B 收益为零和 B 利润领先的赛果，再填入收益相同的赛果。核对缺失场略过、零利润占样本、窗口填满前保持 A、优势等于门槛时保持当前、超过门槛才换 B、换策后下一场继续滚动。无 Paper 快照时保持原策略。

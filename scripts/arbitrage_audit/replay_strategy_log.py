@@ -90,10 +90,12 @@ SCHEDULE_RE = re.compile(
 )
 SKIP_RE = re.compile(r"evaluate skipped: pair_id=(Tennis\|.+?), reason=pair_in_flight")
 RESULT_RE = re.compile(r"Strategy evaluate result: pair_id=(Tennis\|.+?), arb_hit=")
+REQUEST_ID_RE = re.compile(r", request_id=(\d+)(?:,|$)")
 TREND_RE = re.compile(
     r"TrendGate: pair=(Tennis\|.+?) drop leg=.*? "
     r"outcome=([^ ]+) direction=([^ ]+)",
 )
+TREND_PRICE_RE = re.compile(r"Trend price updated: pair=(Tennis\|.+?) prices=(\{.*\})$")
 START_PRICE_RE = re.compile(
     r"Start price (captured|updated at draw): pair=(Tennis\|.+?) "
     r"game=\d+ source=([^ ]+) prices=(\{.*\})$",
@@ -103,6 +105,7 @@ MATCH_OUTCOME_RE = re.compile(
     r"source=(\S+) event_id=\S+ scopes=(\(.*\))$",
 )
 TRADE_FRAME_MARKER = "Paper trade frame: "
+MARKET_FRAME_MARKER = "Paper market frame: "
 INSTRUMENT_IDS = {
     ("POLYMARKET", "yes"): "pmyes.POLYMARKET",
     ("POLYMARKET", "no"): "pmno.POLYMARKET",
@@ -401,6 +404,8 @@ def _parse_log(path: Path, selected_pairs: set[str], catalog: dict[str, dict]): 
     serves_by_game = defaultdict(list)
     game_ids = {pair: row["game_id"] for pair, row in catalog.items()}
     skip_times = defaultdict(list)
+    scheduled_requests = {}
+    skipped = defaultdict(set)
     result_times = defaultdict(list)
     trend_rows = defaultdict(list)
     start_price_rows = defaultdict(list)
@@ -451,14 +456,26 @@ def _parse_log(path: Path, selected_pairs: set[str], catalog: dict[str, dict]): 
                         schedule_match.group(2),
                         schedule_match.group(3),
                     )
+                    if request_id := REQUEST_ID_RE.search(line[:schedule_match.start(3)]):
+                        scheduled_requests[pair, request_id[1]] = timestamp
                 continue
             skip_match = SKIP_RE.search(line)
             if skip_match and (not selected_pairs or skip_match.group(1) in selected_pairs):
-                skip_times[skip_match.group(1)].append(timestamp)
+                pair = skip_match[1]
+                if request_id := REQUEST_ID_RE.search(line, skip_match.end()):
+                    scheduled_at = scheduled_requests.pop((pair, request_id[1]), None)
+                    if scheduled_at is not None:
+                        skipped[pair].add(scheduled_at)
+                else:
+                    skip_times[pair].append(timestamp)
                 continue
             result_match = RESULT_RE.search(line)
             if result_match and (not selected_pairs or result_match.group(1) in selected_pairs):
-                result_times[result_match.group(1)].append(timestamp)
+                pair = result_match[1]
+                if request_id := REQUEST_ID_RE.search(line, result_match.end()):
+                    scheduled_requests.pop((pair, request_id[1]), None)
+                else:
+                    result_times[pair].append(timestamp)
                 continue
             trend_match = TREND_RE.search(line)
             if trend_match and (not selected_pairs or trend_match.group(1) in selected_pairs):
@@ -473,7 +490,6 @@ def _parse_log(path: Path, selected_pairs: set[str], catalog: dict[str, dict]): 
         phases_by_game[game_id] = sorted(
             {row[0]: row for row in phases_by_game[game_id]}.values(),
         )
-    skipped = defaultdict(set)
     for pair, times in skip_times.items():
         scheduled = sorted(evaluations.get(pair, {}))
         for skipped_at in sorted(times):
@@ -673,7 +689,7 @@ def _pm_changed(previous, current) -> bool:
     )
 
 
-def _update_price_state(price_store, cache, registry, pair, books, event, phase, pm_changed):
+def _update_price_state(price_store, cache, registry, pair, books, event, phase, pm_changed, *, infer_trend=True):
     state = price_store.get(pair)
     pm_prices = _pm_ask_prices(books)
     pm_clean = pm_prices is not None and 0.98 <= sum(pm_prices.values()) <= 1.02
@@ -689,7 +705,7 @@ def _update_price_state(price_store, cache, registry, pair, books, event, phase,
         price_store.capture_first(pair, pm_prices)
     if is_obd and pm_changed and pm_clean:
         price_store.update_extremes(pair, pm_prices)
-    if is_obd:
+    if is_obd and infer_trend:
         probabilities = best_probabilities_by_outcome(cache, registry, pair)
         if probabilities is not None and set(probabilities) == {"yes", "no"}:
             total = sum(probabilities.values())
@@ -813,6 +829,14 @@ class _PaperReplay:
             bid, ask = _best_prices(cache, instrument_id)
             await self.exchange._on_market_prices(instrument_id, bid, ask)
         self.sync_cache(cache, timestamp, score, period)
+
+    async def feed_market_frame(self, cache: _Cache, frame: dict, score: str, period: str) -> None:
+        for outcome, bid, ask in frame["books"]:
+            outcome = {"home": "yes", "away": "no"}.get(outcome, outcome)
+            instrument_id = INSTRUMENT_IDS.get(("POLYMARKET", outcome))
+            if instrument_id is not None:
+                await self.exchange._on_market_prices(instrument_id, bid, ask)
+        self.sync_cache(cache, frame["ts_processed"], score, period)
 
     def feed_trade(self, cache: _Cache, frame: dict, score: str, period: str) -> None:
         ticks = {
@@ -1207,6 +1231,7 @@ class _ReplayGameSelection:
     pairs_with_positions: set[str] = field(default_factory=set)
     handover_scopes: set[str] = field(default_factory=set)
     evicted: bool = False
+    pacified_strategies: dict[str, str] = field(default_factory=dict)
 
     def refresh(self, pair: str, snapshot: Mapping[str, str], cache: _Cache) -> None:
         if any(not order.is_closed() for order in cache.orders()):
@@ -1228,6 +1253,12 @@ class _ReplayGameSelection:
     def select(self, registry, pair, competition, competition_pm):
         current = registry.selection_snapshot()
         scope = registry.decision_scope(pair, competition, "Tennis", competition_pm=competition_pm)
+        if registry.pacifies(scope):
+            strategy_id = self.pacified_strategies.setdefault(scope, current[scope])
+            return registry.get_for(
+                pair, competition, "Tennis", competition_pm=competition_pm,
+                snapshot={**current, scope: strategy_id},
+            ), False
         switch = registry.switch_strategy(scope)
         if switch is not None:
             if self.snapshot is not None and (
@@ -1283,6 +1314,8 @@ async def _replay_pair_frames(  # noqa: C901
     competition,
     *,
     pair_trades=(),
+    pair_market_frames=(),
+    trend_prices=(),
     fixed_strategy=None,
     candidate_state=None,
     fees=None,
@@ -1334,7 +1367,7 @@ async def _replay_pair_frames(  # noqa: C901
     has_logged_draw_prices = any(update for _, update, _, _ in pair_start_prices)
     last_route = None
 
-    async def evaluate(timestamp: int, event: str, books, *, market_frame: bool) -> None:
+    async def evaluate(timestamp: int, event: str, books, *, market_frame: bool, evaluate_strategy=True) -> None:
         nonlocal previous_books, last_route
         if books is None:
             return
@@ -1352,14 +1385,14 @@ async def _replay_pair_frames(  # noqa: C901
             event,
             phase,
             market_frame and _pm_changed(previous_books, books),
+            infer_trend=not trend_prices,
         )
-        current_probabilities = best_probabilities_by_outcome(cache, registry, pair)
-        historical_baseline = _historical_trend_baseline(
-            current_probabilities,
-            historical_trends.get(timestamp),
-        )
-        if historical_baseline is not None:
-            price_store.update_trend(pair, historical_baseline)
+        if evaluate_strategy and not trend_prices and timestamp in historical_trends:
+            historical_baseline = _historical_trend_baseline(
+                best_probabilities_by_outcome(cache, registry, pair), historical_trends[timestamp],
+            )
+            if historical_baseline is not None:
+                price_store.update_trend(pair, historical_baseline)
         if market_frame:
             previous_books = books
             await paper.feed(cache, timestamp, score, period)
@@ -1367,6 +1400,8 @@ async def _replay_pair_frames(  # noqa: C901
         snapshot = strategy_registry.selection_snapshot() if game_selection is not None else None
         if game_selection is not None:
             game_selection.refresh(pair, snapshot, cache)
+        if not evaluate_strategy:
+            return
         handover = False
         if game_selection is not None and fixed_strategy is None:
             strategy, handover = game_selection.select(strategy_registry, pair, competition, competition)
@@ -1476,20 +1511,29 @@ async def _replay_pair_frames(  # noqa: C901
         frames.append((timestamp, 25, "serve", (external_score, first_serve)))
     for timestamp, update, source, prices in pair_start_prices:
         frames.append((timestamp, 27, "start_price", (update, source, prices)))
+    for index, (timestamp, prices) in enumerate(trend_prices):
+        frames.append((timestamp, 28, "trend_price", (index, prices)))
     for index, frame in enumerate(pair_trades):
-        frames.append((frame["ts_processed"], 30, "trade", (index, frame)))
+        frames.append((frame["ts_processed"], 31, "paper", (frame.get("_line", index), frame)))
+    for frame in pair_market_frames:
+        frames.append((frame["ts_processed"], 31, "paper", (frame["_line"], frame)))
 
     for timestamp, _priority, kind, payload in sorted(frames):
         yield timestamp, None
         if game_selection is not None and game_selection.evicted:
             continue
-        if kind == "trade":
-            _, trade = payload
+        if kind == "trend_price":
+            price_store.update_trend(pair, payload[1])
+            continue
+        if kind == "paper":
+            _, frame = payload
             state = sports.get(game_id)
-            paper.feed_trade(
-                cache, trade, str(getattr(state, "score", "") or ""),
-                str(getattr(state, "period", "") or ""),
-            )
+            score = str(getattr(state, "score", "") or "")
+            period = str(getattr(state, "period", "") or "")
+            if "books" in frame:
+                await paper.feed_market_frame(cache, frame, score, period)
+            else:
+                paper.feed_trade(cache, frame, score, period)
             portfolio.sync(cache)
             if game_selection is not None:
                 game_selection.refresh(pair, strategy_registry.selection_snapshot(), cache)
@@ -1504,8 +1548,6 @@ async def _replay_pair_frames(  # noqa: C901
             continue
         if kind == "strategy":
             event, books_text = payload
-            if timestamp in skipped:
-                continue
             current_books = ast.literal_eval(books_text)
             cache.set_books(current_books)
             await evaluate(
@@ -1513,6 +1555,7 @@ async def _replay_pair_frames(  # noqa: C901
                 event,
                 current_books,
                 market_frame=event in {"MarketOrderBookDeltas", "OrderBookDeltas"},
+                evaluate_strategy=timestamp not in skipped,
             )
             continue
 
@@ -1649,7 +1692,9 @@ class _ReplayCandidateRounds(ParallelPaper):
         )
 
 
-async def _replay_dynamic(inputs, registry, outcomes, trades=None, *, fees=None, audit=None):
+async def _replay_dynamic(
+    inputs, registry, outcomes, trades=None, *, market_frames=None, trend_prices=None, fees=None, audit=None,
+):
     """按时间归并评估帧和所有比赛结果，同场的多个 pair 共享保留状态。"""
     game_selections = defaultdict(_ReplayGameSelection)
     next_frames = []
@@ -1662,12 +1707,15 @@ async def _replay_dynamic(inputs, registry, outcomes, trades=None, *, fees=None,
     for pair, args in inputs.items():
         game_id = args[1]
         pair_trades = () if trades is None else trades.get(pair, ())
+        pair_market_frames = () if market_frames is None else market_frames.get(pair, ())
+        pair_trend_prices = () if trend_prices is None else trend_prices.get(pair, ())
         pair_fees = None if fees is None else fees.get(pair)
         frames = _replay_pair_frames(
             *args, strategy_registry=registry,
-            pair_trades=pair_trades, fees=pair_fees,
+            pair_trades=pair_trades, pair_market_frames=pair_market_frames, trend_prices=pair_trend_prices,
+            fees=pair_fees,
             game_selection=game_selections[game_id] if game_id else None,
-            routing_audit=audit if registry.has_switch_strategies else None,
+            routing_audit=audit if registry.has_switch_strategies or registry.has_pacify_bindings else None,
         )
         timestamp, result = await anext(frames)
         if result is None:
@@ -1682,6 +1730,7 @@ async def _replay_dynamic(inputs, registry, outcomes, trades=None, *, fees=None,
                 state = {}
                 candidate = _replay_pair_frames(
                     *args, strategy_registry=registry, pair_trades=pair_trades,
+                    pair_market_frames=pair_market_frames, trend_prices=pair_trend_prices,
                     fixed_strategy=definitions[sid], candidate_state=state, fees=pair_fees,
                 )
                 await anext(candidate)
@@ -1807,6 +1856,7 @@ def _write_xlsx(path: Path, rows: list[dict], metadata: dict) -> None:
         "撤单盘",
         "撤单原因",
         "position_id",
+        "订单归属策略",
     ]
     detail.append(headers)
     for row in rows:
@@ -1841,6 +1891,7 @@ def _write_xlsx(path: Path, rows: list[dict], metadata: dict) -> None:
                     order["cancel_period"],
                     order["cancel_reason"],
                     order["position_id"],
+                    order.get("strategy_id", ""),
                 ],
             )
 
@@ -1900,13 +1951,13 @@ def _write_xlsx(path: Path, rows: list[dict], metadata: dict) -> None:
     notes.append(
         [
             "pair_in_flight",
-            "反事实模式默认忽略;实盘复现必须显式复用。实际口径见上方“历史 pair_in_flight”。",
+            "反事实回放默认忽略历史忙状态。显式复用时仍更新价格状态和模拟撮合，只跳过策略树。",
         ],
     )
     notes.append(
         [
             "趋势基准",
-            "优先用同次生产评估的 TrendGate outcome/direction 校准方向;缺失或冲突时回退 scheduled 盘口快照重建。",
+            "优先按日志中的趋势基准更新帧恢复。旧日志从盘口快照重建，并用同次评估的 TrendGate 方向校准。",
         ],
     )
 
@@ -1923,17 +1974,40 @@ def _write_xlsx(path: Path, rows: list[dict], metadata: dict) -> None:
     workbook.save(path)
 
 
-def _load_public_trade_frames(path: Path, pairs: set[str]) -> dict[str, list[dict]]:
+def _load_paper_frames(path: Path, pairs: set[str]) -> tuple[dict, dict]:
     trades = defaultdict(list)
+    markets = defaultdict(list)
     with _open_text(path) as stream:
-        for line in stream:
-            if TRADE_FRAME_MARKER not in line:
+        for number, line in enumerate(stream, 1):
+            if TRADE_FRAME_MARKER in line:
+                marker, frames = TRADE_FRAME_MARKER, trades
+            elif MARKET_FRAME_MARKER in line:
+                marker, frames = MARKET_FRAME_MARKER, markets
+            else:
                 continue
-            _, _, payload = ANSI.sub("", line).partition(TRADE_FRAME_MARKER)
+            _, _, payload = ANSI.sub("", line).partition(marker)
             frame = json.loads(payload)
             if frame["pair_id"] in pairs:
-                trades[frame["pair_id"]].append(frame)
-    return dict(trades)
+                frame["_line"] = number
+                frames[frame["pair_id"]].append(frame)
+    return dict(trades), dict(markets)
+
+
+def _load_public_trade_frames(path: Path, pairs: set[str]) -> dict[str, list[dict]]:
+    return _load_paper_frames(path, pairs)[0]
+
+
+def _load_trend_prices(path: Path, pairs: set[str]) -> dict[str, list[tuple[int, dict]]]:
+    updates = defaultdict(list)
+    with _open_text(path) as stream:
+        for raw in stream:
+            if "Trend price updated: " not in raw:
+                continue
+            line = ANSI.sub("", raw.rstrip())
+            match = TREND_PRICE_RE.search(line)
+            if match and match[1] in pairs and (timestamp := _timestamp_ns(line)) is not None:
+                updates[match[1]].append((timestamp, ast.literal_eval(match[2])))
+    return dict(updates)
 
 
 def _load_replay_fees(path, inputs, catalog, assumed):
@@ -1970,6 +2044,7 @@ def _export_logged_paper_audit(path, output):
         "Paper decision input: ": "decision_input",
         "Paper decision result: ": "decision_result",
         "Paper market fees: ": "market_fees",
+        MARKET_FRAME_MARKER: "market_frame",
         "Binding decision failed: ": "decision_error",
     }
     count = 0
@@ -2017,7 +2092,8 @@ async def _main(args) -> int:
         historical_trends,
         all_pairs,
     ) = _parse_log(args.log, selected_pairs, catalog)
-    trades = _load_public_trade_frames(args.log, set(evaluations))
+    trades, market_frames = _load_paper_frames(args.log, set(evaluations))
+    trend_prices = _load_trend_prices(args.log, set(evaluations))
     inputs = {
         pair: (
             pair,
@@ -2053,14 +2129,18 @@ async def _main(args) -> int:
                 raise ValueError("离线候选选策回放暂不支持 order_filled_tree")
             fees = _load_replay_fees(args.log, inputs, catalog, getattr(args, "assume_pm_taker_fee", None))
         dynamic_results = await _replay_dynamic(
-            inputs, registry, outcomes, trades, fees=fees, audit=decision_audit,
+            inputs, registry, outcomes, trades, market_frames=market_frames,
+            trend_prices=trend_prices, fees=fees, audit=decision_audit,
         )
     rows = []
     for pair, replay_args in inputs.items():
         if dynamic_results:
             result = dynamic_results[pair]
-        elif pair in trades:
-            result = await _replay_pair(*replay_args, pair_trades=trades[pair])
+        elif pair in trades or pair in market_frames or pair in trend_prices:
+            result = await _replay_pair(
+                *replay_args, pair_trades=trades.get(pair, ()), pair_market_frames=market_frames.get(pair, ()),
+                trend_prices=trend_prices.get(pair, ()),
+            )
         else:
             result = await _replay_pair(*replay_args)
         all_orders, denials, positions, balance, final_price_state = result
@@ -2134,7 +2214,9 @@ async def _main(args) -> int:
             "排除 pair": len(all_pairs - set(evaluations)),
             "生成时间": datetime.now(timezone(timedelta(hours=8))).isoformat(),
             "历史 pair_in_flight": "复用" if args.use_historical_pair_in_flight else "忽略",
+            "趋势基准更新帧": sum(map(len, trend_prices.values())),
             "公开成交帧": sum(map(len, trades.values())),
+            "Paper 纯撮合盘口帧": sum(map(len, market_frames.values())),
             "动态选策审计": str(audit_path) if audit_path is not None else "-",
             "start_price": (
                 "优先采用实盘价格记录。中途接入且无平局价格记录时用非零平局前最近的合格盘口重建。"
@@ -2159,7 +2241,7 @@ def main() -> int:
     parser.add_argument(
         "--use-historical-pair-in-flight",
         action="store_true",
-        help="复用旧进程的 pair_in_flight 跳帧;反事实回放默认关闭",
+        help="按历史 pair_in_flight 跳过策略树，仍更新价格状态和模拟撮合。默认关闭",
     )
     parser.add_argument("--output", type=Path, help="可选 JSON 输出")
     parser.add_argument("--decision-audit", type=Path, help="候选订单、轮次统计和选策结果 JSON")

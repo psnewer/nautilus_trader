@@ -5,11 +5,14 @@ from types import SimpleNamespace
 import pytest
 
 from scripts.arbitrage_audit.replay_strategy_log import _associate_historical_trend_directions
+from scripts.arbitrage_audit.replay_strategy_log import _Cache
 from scripts.arbitrage_audit.replay_strategy_log import _historical_trend_baseline
 from scripts.arbitrage_audit.replay_strategy_log import _Instrument
+from scripts.arbitrage_audit.replay_strategy_log import _load_paper_frames
 from scripts.arbitrage_audit.replay_strategy_log import _paper_payload
 from scripts.arbitrage_audit.replay_strategy_log import _PaperReplay
 from scripts.arbitrage_audit.replay_strategy_log import _Portfolio
+from scripts.arbitrage_audit.replay_strategy_log import _parse_log
 from scripts.arbitrage_audit.replay_strategy_log import _parse_start_price_change
 from scripts.arbitrage_audit.replay_strategy_log import _replay_pair
 from scripts.arbitrage_audit.replay_strategy_log import _strategy_risk_config
@@ -56,6 +59,56 @@ def test_historical_trend_directions_ignore_pair_in_flight_schedule() -> None:
     )
 
     assert associated == {pair: {100: {"no": "down"}}}
+
+
+def test_historical_skip_matches_request_id_and_supports_old_logs(tmp_path) -> None:
+    path = tmp_path / "nohup.out"
+    pair = "Tennis|A|B"
+    schedule = f"Strategy evaluate scheduled: pair_id={pair}, sport=Tennis, "
+    skip = f"Strategy evaluate skipped: pair_id={pair}, reason=pair_in_flight"
+    event = "event=OrderBookDeltas, order_books=[]"
+    messages = [
+        schedule + "request_id=1, " + event,
+        schedule + "request_id=2, " + event,
+        skip + ", request_id=1",
+        schedule + event,
+        skip,
+    ]
+    path.write_text("".join(
+        f"2026-12-22T01:00:00.{index:09d}Z [INFO] {message}\n"
+        for index, message in enumerate(messages, 1)
+    ))
+
+    evaluations, _, _, _, _, _, skipped, _, _ = _parse_log(path, set(), {})
+    assert skipped[pair] == {ts for ts in evaluations[pair] if ts % 1_000_000_000 in {1, 4}}
+
+
+@pytest.mark.asyncio
+async def test_paper_market_log_fills_resting_sell_when_only_bid_changes(tmp_path) -> None:
+    path = tmp_path / "nohup.out"
+    pair = "Tennis|A|B"
+    path.write_text(
+        'Paper trade frame: {"pair_id":"Tennis|A|B","ts_processed":100,"ticks":[]}\n'
+        'Paper market frame: {"pair_id":"Tennis|A|B","ts_processed":100,"books":[["yes",0.42,0.45]]}\n'
+    )
+    trades, markets = _load_paper_frames(path, {pair})
+    market = markets[pair][0]
+    assert trades[pair][0]["_line"] < market["_line"]
+    paper = _PaperReplay(pair, 10_000.0)
+    cache = _Cache("ATP")
+    token = "pmyes.POLYMARKET"
+    try:
+        await paper.exchange._on_market_prices(token, 0.40, 0.45)
+        buy = await paper.exchange.place(_paper_payload(token, "BUY", 0.45, 5, 1, "GTC", False))
+        assert paper.store.order(buy["orderID"])["status"] == "MATCHED"
+        sell = await paper.exchange.place(_paper_payload(token, "SELL", 0.42, 5, 2, "GTC", False))
+        assert paper.store.order(sell["orderID"])["status"] == "LIVE"
+
+        await paper.feed_market_frame(cache, market, "2-1", "S1")
+
+        assert paper.store.order(sell["orderID"])["status"] == "MATCHED"
+    finally:
+        await paper.close()
 
 
 def test_historical_trend_baseline_preserves_recorded_direction() -> None:

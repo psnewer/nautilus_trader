@@ -4,6 +4,8 @@
 
 详细设计：`docs/arbitrage/architectures/paper/architecture.md`。
 
+- **paper-replay-market**。先买入并挂出 SELL，再输入买一刚好达到限价的 `Paper market frame`。验收要求卖单成交，并保留同一时间公开成交与盘口记录的日志顺序。见 `test_paper_market_log_fills_resting_sell_when_only_bid_changes`。在线端接收相同的最优盘口两次，只写一条纯撮合盘口记录，见 `test_paper_trade_matches_resting_order_before_later_cancel`。
+
 ## paper-1：本地账本与回执 schema
 
 **前置**：新 SQLite 账本，固定 best bid/ask。
@@ -125,3 +127,7 @@ wait_for_legs=false：构造 BUY 超过概率上限且 SELL 合法的计划，�
 **paper-decision-audit**。前置为配置 `runtime_prior=false`、两个以上候选、带费率的日志和已确认赛果。先从在线日志提取订单、结算及决策记录，再用相同输入离线回放。验收时核对候选的成交手续费、逐场盈利、进入轮次时的现金流基线、每次决策的输入与前后策略。追加一条终场作为日志最后一行，核对它也参与决策。缺费率的即时成交应报告缺失。
 
 接管策略只作用于所选策略账本。候选账本隔离验收见 [strategy-replay-handover](../strategy/README.md#strategy-paper-decision结算完成后调用动态选策)。
+
+**paper-replay-pacify**。前置为两场匹配同一动态 binding，配置 `pacify: true`。先回放第一场未下单的策略评估，再插入触发 A 切到 B 的赛果，随后回放两场的评估帧。验收为首场始终经 A，第二场首次评估经 B，独立 Paper 候选账本继续各自模拟。
+
+**paper-decision-match-profit**。前置为三候选绑定，单场分别产生正利润、零利润和无法结算的记录。发布赛果时核对回调和审计中三个候选的 `match_profit` 为对应数值、零和空。改用离线候选账本重复，核对同一发布路径。

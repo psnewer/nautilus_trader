@@ -178,6 +178,7 @@ class StrategyBindingConfig(ConfigStruct):
     strategy_id: str
     decision: dict | None = None
     switch_strategy: str | None = None
+    pacify: bool = False
 
 
 class StrategySectionConfig(ConfigStruct):

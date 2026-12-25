@@ -214,13 +214,26 @@ class StrategyRegistry:
 
 利润并列按 `strategy_ids` 顺序取首个。无命中或无可选候选时沿用当前策略。无 Paper 快照时保留当前策略。候选离线回放提供快照，决策审计记录本次命中的规则，具体见 [Paper §8.1](../paper/architecture.md#81-并跑统计与动态选策2026-12-17已实现)。
 
+**内置 `rolling_profit`（2026-12-24 已实现）**。使用 `decision.type: "rolling_profit"`，在 `params.strategy_ids` 列出至少两个候选并包含启动策略。每场结算后读取候选的 `match_profit`，仅当全部候选可核算时把该场加入本 binding 的窗口。有效零利润占一个样本，缺失利润的场次略过。
+
+- `window` 默认 40，正整数。窗口填满前保持启动策略，换策后保留窗口。
+- `prior_matches` 默认 20，非负整数。评分为窗口内费后利润之和除以 `window + prior_matches`。
+- `min_advantage` 默认 0.10，有限非负数，单位 USDC/场。最高分相对当前策略的优势严格超过门槛才切换。当前策略并列领先时保持当前策略，其他最高分并列时取候选列表中的首个。
+- 没有 Paper 统计时沿用当前选择。若要把整场的候选利润与执行归属按同一口径比较，配置 `runtime_prior: false` 与 `pacify: true`。选策理由通过已有的 Paper 决策审计输出。
+
 **绑定状态的分配和回收**
 
 - Registry 在配置校验通过、装载动态 binding 时，为该 scope 分配一份进程内状态。初值为配置中的 `strategy_id` 和由 `initialize(params, strategy_ids) -> dict` 初始化的私有 `data`。函数在装载配置前通过 `register_binding_decision` 注册。不同 scope 即使配置同一个函数，也各自初始化。固定绑定直接使用配置中的策略 ID。
 - 每场 eviction 释放该场的路由状态。绑定的活动策略和私有统计继续跨场保留。私有数据的窗口或清理方式由决策函数定义。
 - 移除绑定或销毁 Registry 时，释放对应运行状态。重启后按配置重新初始化。
 
-**按比赛保留策略（省略 `switch_strategy`）**
+**按首次派发锁定场次（`pacify: true`，2026-12-24 已实现）**
+
+- 动态 binding 可设 `pacify: true`。首次向运行中的策略实例派发评估时，Router 按 `game_id` 和实际命中的 binding scope 锁定策略。命中同一 binding 的多个 pair 共享锁定；场次无挂单、无仓位、撤完单或平仓后仍沿用该策略，直到最后一个 pair 清理。重启时可从 NT Cache 的已知订单、仓位恢复归属；没有这些记录的首次派发锁定仅存于进程内。
+- Binding 的 decision 继续更新全局选择，后续首次派发的场次读取最新选择。离线动态回放在首个参与策略评估的帧锁定同一 scope。独立 Paper 候选和轮次统计沿用现有规则。
+- `pacify: false` 或省略时沿用下述原规则。配置加载时拒绝在同一 binding 中同时使用 `pacify: true` 和 `switch_strategy`。
+
+**按订单和仓位保留策略（省略 `switch_strategy`，且未启用 `pacify`）**
 
 - 当前无挂单且从未持仓的比赛，从下一次评估调度开始读取新选择。已调度的一轮保留其策略快照。
 - 本场出现有效挂单或首次形成仓位时，按 `game_id` 保存当时的绑定选策快照。有挂单期间继续使用该快照。所有挂单未成交即撤销、拒绝或过期，且本场从未持仓时，释放快照，下一轮恢复读取 binding。只要本场曾经持仓，快照就保留到赛事清理，即使仓位已经平掉。
@@ -439,8 +452,10 @@ await 不阻塞别的 pair、不阻塞 loop(actions 内部本就顺序 await)。
 多几条 deny 日志,属吞吐/降噪取舍。
 
 `StrategyEvaluatorConfig.log_evaluations=True` 时,评估器只增加 INFO 级低噪声运行锚点日志,不改变决策语义:
-`Strategy evaluate scheduled` / `Strategy evaluate skipped` / `Strategy evaluate result` /
-`Strategy action fired|skipped`。该开关用于 NT-node smoke 中确认 `OrderBookDeltas` 是否真的触发了
+`Strategy evaluate scheduled` / `Strategy evaluate skipped` / `Strategy evaluate result`。
+每次完成正常评估只写一条结果，保留套利树和补偿树的命中及 Action 字段，追加
+`plan=none|submit|cancel_pair` 和 `source=none|arbitrage|compensation`。计划字段表示本轮选择，
+订单结果由后续回报记录。该开关用于 NT-node smoke 中确认 `OrderBookDeltas` 是否真的触发了
 strategy evaluate,默认 `False` 保持生产路径安静。`Strategy evaluate scheduled` 额外携带调度时刻该 pair
 全部 tradable legs 的 `order_books` 数组；每腿记录 `venue/outcome/best_bid/best_ask`，按底层
 instrument id 排序，缺 book 或单侧顶价时写 `None`。这里只记录策略实际读取的 top-of-book，不展开
@@ -569,7 +584,7 @@ derived 数据只给同树 Action 使用；套利树和补偿树分别拥有独�
 | `TrendGateAction(up=True, complement=False, enable_flat=True)` | `src/arbitrage/strategy/actions/trend_gate.py` | 读取 live `PairPriceStore.trend_price` 与当前各 outcome 跨 venue 最低 best-ask 隐含概率，逐 outcome 直接比较：`current > baseline` 为 up，`current < baseline` 为 down，相等为 flat。`up` 缺失/`True` 留 up，`False` 留 down。`enable_flat` 缺失/`True` 时，某个 flat outcome 仅在其余所有 outcome 均为同一个非 flat 方向时推断成该方向的反面；二元 flat/down 因而视为 up/down，多 outcome 的对手方向不一致或仍含 flat 时不推断。显式 `False` 时只要完整趋势向量含 flat 就全删。`complement` 缺失/`False` 时各 outcome 独立过滤；显式 `True` 时，完整二元 outcome 的有效方向同为 up 或同为 down 会使本轮全删。它不恢复相邻帧 momentum、各 venue 同向或要求严格一 up 一 down，也无 `steps/trend` 参数。输入按 `selected_candidate` → `candidates` → legs-only 处理：已选 candidate 同步回写其 legs 与 `scratch["legs"]`；未选择的候选池逐 candidate 过滤 legs、淘汰空 candidate，并保留 rate 等元数据，供后续 `candi_select` 对过滤结果做门控与选择；mean/recovery 的 legs-only 则直接回写 `scratch["legs"]`，不凭空构造 candidate。基准、当前完整向量或 outcome 缺失时 fail-closed 全删。撤单 candidate 不处理。详见 §3.8.3 |
 | `ScoreSelectionAction(standing=None, tie_break=True)` | `src/arbitrage/strategy/actions/score_selection.py` | 输入按 `selected_candidate` → `candidates` → legs-only 处理：已选 candidate 同步回写其 legs 与 `scratch["legs"]`；未选择的候选池逐 candidate 过滤 legs、淘汰空 candidate 并保留元数据；裸 legs 直接回写，不构造 candidate。`standing` 缺失时严格 no-op；显式配置时是以 `|` 分隔的 `win/draw/lose` 集合，例如 `win|draw`、`lose`、`win|draw|lose`，分隔符两侧空白与大小写不影响语义。状态只描述 instrument 对应参赛方，BUY/SELL 均使用同一目标腿状态，不因订单方向反转。Action 经 `PairRegistry.game_id_for_pair` 从 `SportsGameStateStore` 读取最新比分；逗号分隔的多盘比分先比较已完成盘胜数，盘数相同再比较当前盘。当前盘到 `6-6` 即进入抢七：`tie_break` 缺失/`True` 时忽略 `6-6(x-y)` 的括号小分，仅按常规局分 `6-6` 作为 draw；显式 `False` 保持既有语义，不比较抢七小分且整次判定 fail-closed。腿的实际参赛方从 live instrument `selection_role=home/away` 映射；PairRegistry 的字符串 ID 在进入 NT Cache 边界前统一转换为 `InstrumentId`。2-way pair 可直接映射，3-way 拆分 pair 的 `claim=no` 是复合结果，不能冒充相反一方，故无法确定的腿与缺比分/坏格式一起 fail-closed 删除。`standing` 非字符串、空段或未知值以及非 boolean `tie_break` 均 fail-fast；撤单 candidate 原样保留。**离线已验证，live-unvalidated（2026-10-23）** |
 | `LatestScoreAction()` | `src/arbitrage/strategy/actions/latest_score.py` | 注册名 `latest_score`，无参数。经 PairRegistry 定位比赛，从 `SportsGameStateStore.score_history` 倒序比较相邻的不同比分快照，只保留最近一次可唯一归因的比分增量所属参赛方的腿；目标腿映射、BUY/SELL 无关语义、`selected_candidate`/候选池/legs-only 与撤单候选处理沿用 `score_selection`。常规局分和 `6-6(x-y)` 抢七小分均可判定；盘间只追加新盘 `0-0` 属于无得分结构变化，继续向前找最近真实得分。首帧无前态、坏格式、双方同时增加、比分回退/修正或映射未知均 fail-closed，不猜最后得分方。**离线已验证，live-unvalidated（2026-10-24）** |
-| `StartPriceGateAction(value=None)` | `src/arbitrage/strategy/actions/start_price_gate.py` | 注册名 `start_price_gate`。读取 `PairPriceStore` 的完整 pair `start_price` 向量。`value` 缺失/`None` 时保持原规则：取全体 outcome 最大值，只保留 canonical `role`（回退 `claim`）属于最大值集合的腿；显式配置 `value` 后改为逐 outcome 比较，只保留其自身 start price `>= value` 的腿，等号通过，不再要求它是全 pair 最大值。参数显式值必须有限。支持 `selected_candidate`、候选池与 legs-only 三种输入，已选 candidate 同步回写 `scratch["legs"]`，撤单 candidate 原样放通。Store/向量缺失、键不完整、空向量或非有限值均 fail-closed 清除下单腿。当前 `pre_rebate` score 叶把它放在 `trigger_count` 后、`venue_replace` 前；是否启用绝对门槛由该 Action 实例的 `value` 决定。**已落地并离线验证（2026-10-29）** |
+| `StartPriceGateAction(value=None, min_price=False)` | `src/arbitrage/strategy/actions/start_price_gate.py` | 注册名 `start_price_gate`。读取 `PairPriceStore` 的完整 pair `start_price` 向量。`value` 缺失/`None` 时保持原规则：取全体 outcome 最大值，只保留 canonical `role`（回退 `claim`）属于最大值集合的腿；显式配置 `value` 后改为逐 outcome 比较，只保留其自身 start price `>= value` 的腿，等号通过，不再要求它是全 pair 最大值。`min_price: true` 时先取全 pair 最小值，并保留最小值并列的 outcome。若同时配置 `value`，这些 outcome 还须满足其自身 start price `>= value`。参数 `min_price` 只接受布尔值，价格阈值必须有限。支持 `selected_candidate`、候选池与 legs-only 三种输入，已选 candidate 同步回写 `scratch["legs"]`，撤单 candidate 原样放通。Store/向量缺失、键不完整、空向量或非有限值均 fail-closed 清除下单腿。当前 `pre_rebate` score 叶把它放在 `trigger_count` 后、`venue_replace` 前；是否启用绝对门槛由该 Action 实例的 `value` 决定。**已落地并离线验证（2026-10-29）** |
 | `ServeGateAction(serve=True)` | `src/arbitrage/strategy/actions/serve_gate.py` | 注册名 `serve_gate`。经 PairRegistry 读取 Sports 最新状态的赛事级 `first_serve=home|away`，将完整比分各盘局数求和；偶数局时当前发球方等于首局发球方，奇数局时取对手。`serve` 缺失/`True` 只保留当前发球方腿，显式 `False` 只保留接发方腿；BUY/SELL 均按 instrument 的 `selection_role` 判断。支持 `selected_candidate`、候选池与 legs-only，撤单 candidate 原样放通。比分末段已完盘但比赛未 ended 时，按累计局数计算下一盘第一局发球方，不等待新盘 `0-0`；只有赛事 `ended=true` 才拦截。缺 Store/game/首发球方/比分、非法比分、此前盘未结束，以及当前盘 `6-6` 或带括号抢七小分时均 fail-closed 清腿，不使用抢七逐分的外部当前发球方猜整局发球方。只接受 boolean 参数。**已落地并离线验证（2026-11-04），live-unvalidated** |
 | `SetSelectionAction(standing=None, current_set_exempt=False)` | `src/arbitrage/strategy/actions/set_selection.py` | 注册名 `set_selection`。沿用 `score_selection` 的 `standing=win|draw|lose` 组合与目标 instrument 语义，但只统计已完成盘胜数，当前未完成盘的局分和抢七小分均不参与；尚无已完成盘时双方为 `draw`，比分缺失、格式非法或出现非末段未完成盘时 fail-closed。普通输入沿用 `selected_candidate`/候选池/legs-only 筛腿。`current_set_exempt=True` 时仅逐个识别本轮 SELL 平仓腿：按 `leg.position_id` 回到 Position，再沿 `opening_order_id → opening Order.arb:origin/arb:order_score` 读取开仓证据；只有 opening order 明确为 `in_game` 且其完整比分与当前 Sports 完整比分处于同一盘（盘数相同且此前各盘比分一致），该平仓腿才跳过 standing 过滤。同 pair 其它盘开仓的仓位继续正常筛选；赛前订单以及 Position/opening order/origin/开仓比分/当前比分任一缺失或非法时不豁免。参数缺失/`False` 完整保持原行为。前序 `order_cancel` 写入的定向撤单请求不使用该豁免，始终只按 `client_order_ids → open Order.instrument_id → selection_role` 过滤；无符合 standing 的订单时删除撤单请求，使本叶不形成执行计划并继续 sibling。`standing` 缺失时严格 no-op；`current_set_exempt` 只接受 boolean。**离线已验证，live-unvalidated（2026-11-07）** |
 | `CurrentSetGameSelectionAction(standing=None, tie_break=True, tier_only=False, min=None, max=None)` | `src/arbitrage/strategy/actions/current_set_game_selection.py` | 注册名 `current_set_game_selection`，放在 `actions` 中。沿用 `score_selection` 的 standing 组合、目标腿与 BUY/SELL 无关的语义、`selected_candidate`/候选池/legs-only 三形态筛腿及撤单候选放通。仅比较最新一盘的局数，不看已完成盘胜数或抢七小分；`tie_break` 缺失/`True` 时忽略括号小分，`6-6` 与 `6-6(x-y)` 都按 draw；显式 `False` 时当前盘一到 `6-6` 即整次判定 fail-closed。当前盘 `0-0` 表示尚无局分领先关系，不算 draw。若最新一段本身已构成完整盘（如 `7-5`、`6-4`、`7-6`），但下一盘 `0-0` 尚未到达，则当前盘不存在，按不可判定 fail-closed，不能拿刚结束盘冒充当前盘。`min/max` 均缺失时保持旧逻辑；配置正整数时，最新盘双方绝对局差须分别满足 `>= min` / `<= max`，两者并存要求 `min<=max`。`tier_only` 缺失/`None`/`False` 保持既有筛选；`True` 时复用 `competition_tier.lower_tier_oe_competition`，仅 OE 原始赛事名命中 Challenger/WTA/UTR/ITF 的低级别比赛执行本 Action，非低级别或无法确认低级别时直接放通。`standing` 缺失时严格 no-op；显式配置但比分/映射不可判定时 fail-closed 删除腿。参数非法时 fail-fast。**离线已验证，live-unvalidated（2026-10-25）** |
@@ -714,10 +729,18 @@ best-ask 隐含概率，相同概率按 `venue_preference_rank` 稳定排序。P
 隐含概率，读取侧不得二次换算。
 
 只有完整 yes/no 最优概率向量满足严格区间
-`1 < Σ current_best[outcome] < 1.02` 时，Evaluator 才调用 `PairPriceStore.update_trend` 整组替换
+`1 < Σ current_best[outcome] < 1.02` 且基准向量变化时，Router 调用 `PairPriceStore.update_trend` 整组替换
 `trend_price`；等于任一边界、缺 outcome、缺/非法报价或区间外均保持旧基准。基准更新发生在策略派发前：
 正常无套利帧刷新后同轮比较为 flat；当最优概率和降到 `<= 1` 时基准冻结，策略用当前套利态报价与最后一个
 无套利基准比较。首个完整有效向量即可初始化，不要求触发 instrument 已存在上一帧。
+
+开启 `log_evaluations` 时，每次基准变化写一条 `Trend price updated`，包含未派发或随后被
+`pair_in_flight` 跳过的盘口帧。实际执行普通评估且 TrendGate 比较过行情时，结果行的 `trend`
+记录去重的（基准向量、实读最优概率向量）；逐腿筛选细节为 DEBUG。离线回放按时间应用基准更新，
+对有此记录的场次以日志为准；旧日志仍从盘口和旧 TrendGate 记录推导。
+`--use-historical-pair-in-flight` 只跳过历史在途帧的策略树，仍先应用盘口、价格预处理和模拟挂单撮合。
+同一评估请求的 `scheduled`、`pair_in_flight` 跳过或 `result` 日志共享进程内递增的 `request_id`。
+离线回放用该 ID 关联忙帧，旧日志按同场两秒内最近的派发记录关联。
 
 `trend_price` **不进入 EvalContext，也不随评估快照携带**。`TrendGateAction` 执行时按 `pair_id` 直接从
 live `PairPriceStore` 读取基准，并用共享 best-probability helper 从 live Cache 重算当前向量。逐 outcome

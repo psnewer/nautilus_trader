@@ -765,6 +765,7 @@ def test_scheduled_log_includes_pair_top_of_book_values():
             get_for=lambda *args, **kwargs: SimpleNamespace(metadata={}),
         ),
         _log_evaluations=True,
+        _evaluation_sequence=0,
         _log=MagicMock(),
         _evaluators={"": SimpleNamespace(is_running=False)},
     )
@@ -802,6 +803,7 @@ def test_scheduled_log_includes_pair_top_of_book_values():
     ]
     assert fake._pair_order_book_values("match_X") == expected
     scheduled = fake._log.info.call_args_list[0].args[0]
+    assert "request_id=1" in scheduled
     assert "event=OrderBookDeltas" in scheduled
     assert f"order_books={expected}" in scheduled
 

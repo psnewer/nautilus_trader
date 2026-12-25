@@ -585,12 +585,12 @@ class PolymarketPaperExchange:
         side = str(signed.get("side") or "").upper()
         if not token_id or side not in {"BUY", "SELL"}:
             return {"success": False, "errorMsg": "invalid paper order payload"}
-        maker_amount = int(signed.get("makerAmount") or 0) / 1_000_000
-        taker_amount = int(signed.get("takerAmount") or 0) / 1_000_000
+        maker_amount = int(signed.get("makerAmount") or 0)
+        taker_amount = int(signed.get("takerAmount") or 0)
         if maker_amount <= 0 or taker_amount <= 0:
             return {"success": False, "errorMsg": "invalid paper order amount"}
         price = maker_amount / taker_amount if side == "BUY" else taker_amount / maker_amount
-        size = taker_amount if side == "BUY" else maker_amount
+        size = (taker_amount if side == "BUY" else maker_amount) / 1_000_000
         order_id = "0x" + hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(),
         ).hexdigest()

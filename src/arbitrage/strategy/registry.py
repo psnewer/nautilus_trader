@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import field
+from decimal import Decimal
 from types import MappingProxyType
 
 from src.arbitrage.matching.events import MatchOutcome
@@ -89,6 +90,49 @@ def _decide_enjure(_result, current, data, params, stats):
 register_binding_decision("enjure", BindingDecision(_initialize_enjure, _keep_current, _decide_enjure))
 
 
+def _initialize_rolling_profit(params: dict, _strategy_ids: frozenset[str]) -> dict:
+    allowed = {"strategy_ids", "window", "prior_matches", "min_advantage"}
+    if set(params) - allowed or len(params.get("strategy_ids", ())) < 2:
+        raise ValueError("rolling_profit requires at least two candidate strategies and known parameters")
+    for name, default, minimum in (("window", 40, 1), ("prior_matches", 20, 0)):
+        value = params.get(name, default)
+        if type(value) is not int or value < minimum:
+            raise ValueError(f"{name} must be an integer >= {minimum}")
+    advantage = params.get("min_advantage", 0.10)
+    if type(advantage) not in (int, float):
+        raise ValueError("min_advantage must be a non-negative finite number")
+    threshold = Decimal(str(advantage))
+    if not threshold.is_finite() or threshold < 0:
+        raise ValueError("min_advantage must be a non-negative finite number")
+    return {"window": []}
+
+
+def _decide_rolling_profit(_result, current, data, params, stats):
+    """按同一批已结算比赛的候选费后净利润决定是否换策。"""
+    ids = params["strategy_ids"]
+    profits = {sid: getattr(stats.get(sid), "match_profit", None) for sid in ids}
+    if any(profit is None for profit in profits.values()):
+        return current, {**data, "rule": "rolling_incomplete"}
+    length = params.get("window", 40)
+    window = [*data["window"], profits][-length:]
+    data = {"window": window, "rule": "rolling_warmup"}
+    if len(window) < length:
+        return current, data
+    totals = {sid: sum(match[sid] for match in window) for sid in ids}
+    best = max(ids, key=totals.__getitem__)
+    threshold = Decimal(str(params.get("min_advantage", 0.10)))
+    required = threshold * (length + params.get("prior_matches", 20))
+    if totals[best] - totals[current] > required:
+        return best, {**data, "rule": "rolling_profit"}
+    return current, {**data, "rule": "rolling_hold"}
+
+
+register_binding_decision(
+    "rolling_profit",
+    BindingDecision(_initialize_rolling_profit, _keep_current, _decide_rolling_profit),
+)
+
+
 @dataclass(slots=True)
 class _DecisionState:
     function: BindingDecision
@@ -96,6 +140,7 @@ class _DecisionState:
     strategy_id: str
     data: dict
     candidates: tuple[str, ...] | None
+    pacify: bool = False
 
 
 class StrategyRegistry:
@@ -154,7 +199,8 @@ class StrategyRegistry:
 
     def configure_decision(
         self, scope: str, initial_strategy_id: str, spec: dict, *,
-        switch_strategy: str | None = None, require_candidates: bool = False,
+        switch_strategy: str | None = None, pacify: bool = False,
+        require_candidates: bool = False,
     ) -> None:
         if not isinstance(spec, dict) or set(spec) - {"type", "params"}:
             raise ValueError("decision must contain type and optional params")
@@ -172,6 +218,10 @@ class StrategyRegistry:
             or len(set(candidates)) != len(candidates)
         ):
             raise ValueError("decision.params.strategy_ids must list unique known IDs including strategy_id")
+        if not isinstance(pacify, bool):
+            raise ValueError("pacify must be a boolean")
+        if pacify and switch_strategy is not None:
+            raise ValueError("pacify=true cannot be combined with switch_strategy")
         if switch_strategy is not None and (
             not isinstance(switch_strategy, str) or switch_strategy not in self._catalog
         ):
@@ -183,7 +233,7 @@ class StrategyRegistry:
         previous = self._decisions.get(scope)
         self._decisions[scope] = _DecisionState(
             function, deepcopy(params), initial_strategy_id, deepcopy(data),
-            tuple(candidates) if candidates is not None else None,
+            tuple(candidates) if candidates is not None else None, pacify,
         )
         if switch_strategy is None:
             self._switch_strategies.pop(scope, None)
@@ -245,7 +295,7 @@ class StrategyRegistry:
 
     def decision_rule(self, scope: str) -> str | None:
         state = self._decisions[scope]
-        if state.function.decide_with_paper is _decide_enjure:
+        if state.function.decide_with_paper in (_decide_enjure, _decide_rolling_profit):
             return state.data.get("rule")
         return None
 
@@ -280,6 +330,14 @@ class StrategyRegistry:
 
     def switch_strategy(self, scope: str | None) -> Strategy | None:
         return self._switch_strategies.get(scope)
+
+    def pacifies(self, scope: str | None) -> bool:
+        state = self._decisions.get(scope)
+        return state is not None and state.pacify
+
+    @property
+    def has_pacify_bindings(self) -> bool:
+        return any(state.pacify for state in self._decisions.values())
 
     @property
     def has_switch_strategies(self) -> bool:

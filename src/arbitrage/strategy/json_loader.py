@@ -233,6 +233,9 @@ def build_strategy_registry(strategy_section, *, require_candidates: bool = Fals
             binding.get("switch_strategy") if isinstance(binding, dict)
             else getattr(binding, "switch_strategy", None)
         )
+        pacify = binding.get("pacify", False) if isinstance(binding, dict) else getattr(binding, "pacify", False)
+        if not isinstance(pacify, bool):
+            raise StrategyConfigError(f"binding '{scope}': pacify must be a boolean")
         if switch is not None and decision is None:
             raise StrategyConfigError(f"binding '{scope}': switch_strategy requires decision")
 
@@ -267,17 +270,18 @@ def build_strategy_registry(strategy_section, *, require_candidates: bool = Fals
                 f"binding scope kind must be pair/competition/sport or competition_PM, got '{kind}'",
             )
         if decision is not None:
-            pending_decisions.append((canonical_scope, sid, decision, switch))
+            pending_decisions.append((canonical_scope, sid, decision, switch, pacify))
 
     if pending_decisions:
         loaded = registry.definitions()
         for sid, spec in strategies.items():
             if sid not in loaded:
                 registry.add_definition(strategy_from_json(sid, spec, scope_key=""))
-        for scope, sid, decision, switch in pending_decisions:
+        for scope, sid, decision, switch, pacify in pending_decisions:
             try:
                 registry.configure_decision(
-                    scope, sid, decision, switch_strategy=switch, require_candidates=require_candidates,
+                    scope, sid, decision, switch_strategy=switch, pacify=pacify,
+                    require_candidates=require_candidates,
                 )
             except (TypeError, ValueError, KeyError) as exc:
                 raise StrategyConfigError(f"binding '{scope}': {exc}") from exc

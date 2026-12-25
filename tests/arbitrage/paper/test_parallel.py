@@ -173,7 +173,8 @@ def test_parallel_paper_fans_out_switches_source_and_settles(monkeypatch, caplog
     assert results["b"]["live_pnl"] == pytest.approx(2.7 if runtime_prior else 0)
 
 
-def test_paper_combines_pairs_and_keeps_old_round_until_flat(monkeypatch):
+@pytest.mark.parametrize("runtime_prior", [True, False])
+def test_paper_combines_pairs_and_keeps_old_round_until_flat(monkeypatch, runtime_prior):
     scopes = ("competition:ATP", "sport:Tennis")
     registry = StrategyRegistry()
     for sid in ("a", "b", "manager"):
@@ -192,7 +193,8 @@ def test_paper_combines_pairs_and_keeps_old_round_until_flat(monkeypatch):
 
     async def run():
         paper = ParallelPaper(
-            None, registry, PairRegistry(), PaperExecutionConfig(), None, {}, asyncio.get_running_loop(),
+            None, registry, PairRegistry(), PaperExecutionConfig(runtime_prior=runtime_prior),
+            None, {}, asyncio.get_running_loop(),
         )
         bindings = registry.paper_bindings("p", "ATP", "Tennis")
         assert bindings == {scope: ("a", "b") for scope in scopes}
@@ -219,7 +221,7 @@ def test_paper_combines_pairs_and_keeps_old_round_until_flat(monkeypatch):
         paper.finish(MatchOutcome(1, "home", "FLASHSCORE", 1, (("first", "ATP", "Tennis"),)), on_ready=on_ready)
         await paper.tasks[1]
         enter(2, occupied=True)
-        assert paper._game_rounds[2][scopes[0]][0] == 0
+        assert paper._game_rounds[2][scopes[0]][0] == (0 if runtime_prior else 1)
         monkeypatch.setattr(paper, "_cash_flow", lambda pair, sid: Decimal("-3") if pair == "p" and sid == "a" else Decimal(0))
         enter(2)
         result = MatchOutcome(2, "home", "FLASHSCORE", 2, (("p", "ATP", "Tennis"), ("q", "ATP", "Tennis")))
@@ -228,8 +230,10 @@ def test_paper_combines_pairs_and_keeps_old_round_until_flat(monkeypatch):
         switched, unchanged = (snapshots[-1][scope]["a"] for scope in scopes)
         assert switched.cumulative_profit == unchanged.cumulative_profit == Decimal("3")
         assert switched.cumulative_wins == switched.cumulative_losses == 1
-        assert switched.since_switch_profit == Decimal("1")
-        assert (switched.since_switch_wins, switched.since_switch_losses) == (1, 0)
+        assert switched.since_switch_profit == Decimal("1" if runtime_prior else "-2")
+        assert (switched.since_switch_wins, switched.since_switch_losses) == (
+            (1, 0) if runtime_prior else (0, 1)
+        )
         assert unchanged.since_switch_profit == Decimal("3")
         assert (unchanged.since_switch_wins, unchanged.since_switch_losses) == (1, 1)
 
@@ -237,7 +241,8 @@ def test_paper_combines_pairs_and_keeps_old_round_until_flat(monkeypatch):
 
 
 @pytest.mark.parametrize("complementary", [False, True])
-def test_paper_trade_matches_resting_order_before_later_cancel(complementary):
+def test_paper_trade_matches_resting_order_before_later_cancel(complementary, caplog):
+    caplog.set_level(logging.INFO, logger="src.arbitrage.paper.parallel")
     instrument = pm_instrument("ATP", "home")
     opposite = pm_instrument("ATP", "away", token="tok2")
     pairs = PairRegistry()
@@ -314,6 +319,15 @@ def test_paper_trade_matches_resting_order_before_later_cancel(complementary):
         assert not match.orders_open()
         assert match.positions[str(instrument.id)].avg_px_open == pytest.approx(0.38)
         assert match.cash_flow == pytest.approx(-1.90)
+        for timestamp in (3_000_000, 4_000_000):
+            paper.market("p", cache, timestamp)
+            await paper.tasks[123]
+        markets = [
+            json.loads(record.message.removeprefix("Paper market frame: "))
+            for record in caplog.records if record.message.startswith("Paper market frame: ")
+        ]
+        assert len(markets) == 1
+        assert markets[0]["ts_processed"] == 3_000_000
         paper.evict("p")
         await paper.tasks[123]
         assert not subscriptions

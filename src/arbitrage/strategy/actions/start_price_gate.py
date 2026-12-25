@@ -1,4 +1,4 @@
-"""StartPriceGateAction —— 按最大开赛价或显式阈值过滤 outcome 执行腿。"""
+"""按开赛价极值或显式阈值过滤 outcome 执行腿。"""
 
 from __future__ import annotations
 
@@ -14,9 +14,12 @@ _LOG = logging.getLogger(__name__)
 
 
 class StartPriceGateAction(Action):
-    """缺省保留最大 start_price；配置 value 后保留大于等于阈值的 outcome。"""
+    """默认选最大开赛价，支持选最小开赛价及配置价格下限。"""
 
-    def __init__(self, value: float | None = None) -> None:
+    def __init__(self, value: float | None = None, min_price: bool = False) -> None:
+        if not isinstance(min_price, bool):
+            raise ValueError("start_price_gate: min_price must be a boolean")
+        self._min_price = min_price
         if value is None:
             self._value = None
             return
@@ -31,7 +34,7 @@ class StartPriceGateAction(Action):
         self._value = threshold
 
     async def execute(self, ctx: EvalContext) -> None:
-        eligible_outcomes = _eligible_start_outcomes(ctx, self._value)
+        eligible_outcomes = _eligible_start_outcomes(ctx, self._value, self._min_price)
 
         selected = ctx.scratch.get("selected_candidate")
         if isinstance(selected, dict):
@@ -101,6 +104,7 @@ def _filter_legs(
 def _eligible_start_outcomes(
     ctx: EvalContext,
     threshold: float | None,
+    min_price: bool,
 ) -> set[str] | None:
     if ctx.cache is None or ctx.pair_registry is None:
         return None
@@ -115,13 +119,14 @@ def _eligible_start_outcomes(
         values[outcome] = value
     if not values:
         return None
-    if threshold is not None:
+    if threshold is not None and not min_price:
         return {outcome for outcome, value in values.items() if value >= threshold}
-    top = max(values.values())
+    target = min(values.values()) if min_price else max(values.values())
     return {
         outcome
         for outcome, value in values.items()
-        if math.isclose(value, top, abs_tol=1e-12)
+        if math.isclose(value, target, abs_tol=1e-12)
+        and (threshold is None or value >= threshold)
     }
 
 
