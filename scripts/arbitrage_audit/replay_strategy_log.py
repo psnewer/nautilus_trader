@@ -1380,6 +1380,8 @@ async def _replay_pair_frames(  # noqa: C901
     game_selection: _ReplayGameSelection | None = None,
     routing_audit=None,
     capture_signal=False,
+    native_execution=False,
+    outcome=None,
 ):
     cache = _Cache(competition, tournament_name)
     registry = _Registry(pair, game_id)
@@ -1396,11 +1398,19 @@ async def _replay_pair_frames(  # noqa: C901
     )
     trigger_stores = defaultdict(ConsecutiveTriggerStore)
     position_stores = defaultdict(InGamePositionRuntimeStore)
-    paper = _PaperReplay(
-        pair,
-        float(config.get("execution", {}).get("paper", {}).get("starting_balance", 10_000.0)),
-        fees,
-    )
+    starting_balance = float(config.get("execution", {}).get("paper", {}).get("starting_balance", 10_000.0))
+    if native_execution:
+        from scripts.arbitrage_audit.nt_replay_execution import NativeReplayExecution
+
+        first_timestamp = min(
+            min(pair_evaluations),
+            min((frame["ts_processed"] for frame in pair_trades), default=math.inf),
+            min((frame["ts_processed"] for frame in pair_market_frames), default=math.inf),
+            outcome.ts_event if outcome is not None else math.inf,
+        )
+        paper = NativeReplayExecution(pair, starting_balance, fees, first_timestamp, outcome)
+    else:
+        paper = _PaperReplay(pair, starting_balance, fees)
     if candidate_state is not None:
         candidate_state.update(paper=paper, cache=cache)
     portfolio = _Portfolio(paper)
@@ -1602,6 +1612,8 @@ async def _replay_pair_frames(  # noqa: C901
         frames.append((frame["ts_processed"], 31, "paper", (frame["_line"], frame)))
 
     for timestamp, _priority, kind, payload in sorted(frames):
+        if native_execution and outcome is not None and timestamp >= outcome.ts_event:
+            break
         yield timestamp, None
         if game_selection is not None and game_selection.evicted:
             continue
@@ -1722,7 +1734,10 @@ async def _replay_pair_frames(  # noqa: C901
     if candidate_state is not None:
         candidate_state["balance"] = balance
     await paper.close()
-    yield None, (orders, denials, positions, balance, price_store.get(pair))
+    result = (orders, denials, positions, balance, price_store.get(pair))
+    if native_execution:
+        result += (paper.settlement_payout,)
+    yield None, result
 
 
 class _ReplayCandidateRounds(ParallelPaper):
@@ -2233,7 +2248,14 @@ async def _main(args) -> int:
     confirmed_winners = {}
     dynamic_results = {}
     decision_audit = []
-    if any(binding.get("decision") is not None for binding in config["strategy"]["bindings"]):
+    has_decisions = any(binding.get("decision") is not None for binding in config["strategy"]["bindings"])
+    native_execution = getattr(args, "nt_execution", False)
+    if native_execution and has_decisions:
+        raise ValueError("NT 回放目前仅支持固定策略绑定")
+    if native_execution:
+        outcomes = {outcome.game_id: outcome for outcome in _load_match_outcomes(args.log)}
+        native_fees = _load_replay_fees(args.log, inputs, catalog, getattr(args, "assume_pm_taker_fee", None))
+    if has_decisions:
         registry = build_strategy_registry(SimpleNamespace(**config["strategy"]))
         outcomes = _load_match_outcomes(args.log)
         if not outcomes:
@@ -2258,7 +2280,14 @@ async def _main(args) -> int:
         )
     rows = []
     for pair, replay_args in inputs.items():
-        if dynamic_results:
+        if native_execution:
+            outcome = outcomes.get(game_ids.get(pair))
+            result = await _replay_pair(
+                *replay_args, pair_trades=trades.get(pair, ()), pair_market_frames=market_frames.get(pair, ()),
+                trend_prices=trend_prices.get(pair, ()), tournament_name=tournament_names.get(pair),
+                native_execution=True, outcome=outcome, fees=native_fees[pair],
+            )
+        elif dynamic_results:
             result = dynamic_results[pair]
         elif pair in trades or pair in market_frames or pair in trend_prices:
             result = await _replay_pair(
@@ -2268,12 +2297,15 @@ async def _main(args) -> int:
             )
         else:
             result = await _replay_pair(*replay_args, tournament_name=tournament_names.get(pair))
-        all_orders, denials, positions, balance, final_price_state = result
+        all_orders, denials, positions, balance, final_price_state, *settlement = result
         pair_score_rows = scores.get(pair) or [(None, "", "", "")]
         final_score = pair_score_rows[-1][1]
         winner = (
             confirmed_winners.get(game_ids.get(pair))
-            if dynamic_results else _winner_from_score(final_score)
+            if dynamic_results else (
+                {"home": "yes", "away": "no"}.get(outcome.winner)
+                if native_execution and outcome is not None else _winner_from_score(final_score)
+            )
         )
         orders = [
             _order_record(order)
@@ -2298,6 +2330,7 @@ async def _main(args) -> int:
                     for position in positions
                 ],
                 "ending_balance": balance,
+                **({"settlement_payout": settlement[0]} if settlement else {}),
                 "final_score": final_score,
                 "winner": winner,
                 "final_price_state": {
@@ -2338,6 +2371,7 @@ async def _main(args) -> int:
             "纳入 pair": len(evaluations),
             "排除 pair": len(all_pairs - set(evaluations)),
             "生成时间": datetime.now(timezone(timedelta(hours=8))).isoformat(),
+            "模拟执行": "NT L1" if native_execution else "Paper",
             "历史 pair_in_flight": "复用" if args.use_historical_pair_in_flight else "忽略",
             "趋势基准更新帧": sum(map(len, trend_prices.values())),
             "公开成交帧": sum(map(len, trades.values())),
@@ -2368,6 +2402,7 @@ def main() -> int:
         action="store_true",
         help="按历史 pair_in_flight 跳过策略树，仍更新价格状态和模拟撮合。默认关闭",
     )
+    parser.add_argument("--nt-execution", action="store_true", help="使用 NT 模拟交易所执行固定策略的 PM 订单")
     parser.add_argument("--output", type=Path, help="可选 JSON 输出")
     parser.add_argument("--decision-audit", type=Path, help="候选订单、轮次统计和选策结果 JSON")
     parser.add_argument("--export-logged-paper-audit", type=Path, help="只提取在线 Paper 审计日志到 JSONL")

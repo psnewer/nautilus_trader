@@ -505,3 +505,57 @@ async def test_replay_completes_submission_before_next_frame(limits, tif, status
             assert (order.status, order.fill_ts_ns, order.fill_price) == ("FILLED", 120, 0.35)
     finally:
         await paper.close()
+
+
+@pytest.mark.asyncio
+async def test_native_replay_evaluates_strategy_with_fills_and_settlement():
+    from decimal import Decimal
+
+    from src.arbitrage.matching.events import MatchOutcome
+    from src.arbitrage.strategy.bool_expr import AndExpr
+    from src.arbitrage.strategy.bool_expr import OrExpr
+    from src.arbitrage.strategy.condition import Action
+    from src.arbitrage.strategy.condition import Condition
+    from src.arbitrage.strategy.execution_plan import ExecutionPlan
+    from src.arbitrage.strategy.execution_plan import PreparedOrder
+    from src.arbitrage.strategy.registry import Strategy
+    from src.arbitrage.strategy.registry import StrategyRegistry
+
+    token = "pmyes.POLYMARKET"
+    pair = "Tennis|A|B"
+
+    class Plan(Action):
+        async def execute(self, ctx):
+            if ctx.ts_now_ns == 120:
+                assert ctx.cache.positions_open()[0].quantity == 5.0
+                spec = {"instrument_id": token, "side": "BUY", "price": 0.30, "qty": 5}
+            elif ctx.ts_now_ns == 130:
+                ctx.scratch["execution_plan"] = ExecutionPlan.cancel_pair(pair, "test")
+                return
+            else:
+                spec = {"instrument_id": token, "side": "BUY", "price": 0.45, "qty": 5}
+            ctx.scratch["execution_plan"] = ExecutionPlan.submit(pair, [
+                PreparedOrder(spec=spec, venue="POLYMARKET", role="yes"),
+            ])
+
+    registry = StrategyRegistry()
+    strategy = Strategy("", Condition(self_hits=AndExpr(), actions=[Plan()]),
+                        Condition(self_hits=OrExpr()), metadata={"id": "test"})
+    registry.add_definition(strategy)
+    registry.register_sport("Tennis", strategy)
+    book = repr([{"venue": "POLYMARKET", "outcome": "yes", "best_bid": 0.39, "best_ask": 0.40}])
+    orders, denials, positions, balance, _, payout = await _replay_pair(
+        pair, 42, {ts: ("OrderBookDeltas", book) for ts in (110, 120, 130)}, [],
+        [(100, "IN_PLAY", "FLASHSCORE")], [], [], set(), {},
+        {"arbitrage": {"share": 5, "max_leg_share": 5, "fx": 1}}, "atp",
+        native_execution=True, outcome=MatchOutcome(42, "home", "FLASHSCORE", 140, ()),
+        strategy_registry=registry, fees={"*": Decimal("0.05")},
+    )
+    assert not denials
+    assert [(order.status, order.fill_ts_ns, order.cancel_ts_ns) for order in orders] == [
+        ("FILLED", 110, None), ("CANCELED", None, 130),
+    ]
+    assert orders[0].fill_fee == pytest.approx(0.06)
+    assert positions[0].quantity == 5
+    assert balance == pytest.approx(9997.94)
+    assert payout == 5
