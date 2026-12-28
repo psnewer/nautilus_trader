@@ -6,9 +6,10 @@
 
 - **paper-match-decision**。将首轮评估送入忙碌队列，分别让两个候选生成买单和空计划，验证只回传一次且买单只模拟提交一次。离线回放用两种撮合后端分别验证先结算、后选策及整场路由。验收见 `test_paper_reports_first_frame_plans_with_and_without_buy` 和 `test_match_decision_replay_uses_settled_paper_and_locks_next_match`。
 
-- **paper-parallel-1**。在同一场上绑定 A/B，分别以两种 `runtime_prior` 运行，切换实盘策略并重复输入一条实盘成交。分别让 B 在已有模拟持仓和仅有模拟挂单时切入实盘，验证清空前只计模拟、清空后只纳入后续实盘成交。同时核对终场释放仓位及含手续费盈亏。验收见 `test_parallel_paper_fans_out_switches_source_and_settles`。
+- **paper-parallel-1**。分别使用项目 Paper 和 NT 模拟后端。在同一场上绑定 A/B，分别以两种 `runtime_prior` 运行，切换实盘策略并重复输入一条实盘成交。分别让 B 在已有模拟持仓和仅有模拟挂单时切入实盘，验证清空前只计模拟、清空后只纳入后续实盘成交。同时核对终场释放仓位及含手续费盈亏。验收见 `test_parallel_paper_fans_out_switches_source_and_settles`。
 
 - **paper-nt-replay**。历史盘口触发策略树即时买入，下一帧读取原生成交仓位后挂单，随后由策略树主动撤单。验收项包括成交手续费、撤单时刻和终场兑付金额。见 `test_native_replay_evaluates_strategy_with_fills_and_settlement`。
+- **paper-parallel-cash**。给两个候选各 3 USDC。两者应分别在第一场成交或挂单。同一候选在第二场应因余额已用或预留而被拒。见 `test_parallel_candidates_share_cash_across_matches_but_not_strategies`。
 
 详细设计：`docs/arbitrage/architectures/paper/architecture.md`。
 

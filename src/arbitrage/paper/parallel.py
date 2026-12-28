@@ -168,6 +168,39 @@ class _LocalExchange(PolymarketPaperExchange):
     async def broadcast(self, payload) -> None:
         return None
 
+    async def quote(self, pair_id, instrument, bid, ask, timestamp):
+        token = str(instrument.id)
+        self.markets[token] = pair_id
+        self.fee_rates[token] = getattr(instrument, "taker_fee", Decimal(0))
+        await self._on_market_prices(token, bid, ask)
+
+    async def place_order(self, order, timestamp):
+        price, qty = float(order.price), float(order.quantity)
+        buy = order.side.name == "BUY"
+        return await self.place({
+            "owner": order.account, "orderType": order.time_in_force.name, "postOnly": order.post_only,
+            "order": {
+                "salt": str(order.client_order_id), "tokenId": str(order.instrument_id), "side": order.side.name,
+                "makerAmount": str(round((price * qty if buy else qty) * 1_000_000)),
+                "takerAmount": str(round((qty if buy else price * qty) * 1_000_000)),
+            },
+        })
+
+    def fill_trade(self, order_id, price, timestamp):
+        stored = self.store.order(order_id)
+        if stored is not None and self.fill_public_trade(stored, price) is not None:
+            self._placement_sent.discard(order_id)
+
+    def settle_market(self, pair_id, payouts, timestamp):
+        self.store.settle_market(pair_id, payouts)
+
+    def forget(self, pair_id):
+        for token in [token for token, market in self.markets.items() if market == pair_id]:
+            self.markets.pop(token)
+            self.fee_rates.pop(token, None)
+            self._market_books.pop(token, None)
+            self._market_ready.pop(token, None)
+
     async def _after_place(self, order_id: str) -> None:
         self._placement_events.pop(order_id, None)
         if self._pending_trade_events.pop(order_id, None) is None:
@@ -217,8 +250,13 @@ class _RiskGate:
 
 
 class _Account:
-    def __init__(self, balance, risk, arbitrage_params, pair_registry) -> None:
-        self.exchange = _LocalExchange(balance)
+    def __init__(self, balance, risk, arbitrage_params, pair_registry, *, native_execution=False) -> None:
+        if native_execution:
+            from src.arbitrage.paper.nt_parallel import NativeParallelExchange
+
+            self.exchange = NativeParallelExchange(balance)
+        else:
+            self.exchange = _LocalExchange(balance)
         self.risk = risk
         self.params = arbitrage_params
         self.registry = pair_registry
@@ -275,11 +313,9 @@ class _Account:
         for token, book in frame.books.items():
             if venue_id_from_instrument_id(token) != POLYMARKET:
                 continue
-            self.exchange.markets[token] = pair_id
-            self.exchange.fee_rates[token] = getattr(match.instruments[token], "taker_fee", Decimal(0))
-            await self.exchange._on_market_prices(
-                token, float(book.bid) if book.bid is not None else None,
-                float(book.ask) if book.ask is not None else None,
+            await self.exchange.quote(
+                pair_id, match.instruments[token], float(book.bid) if book.bid is not None else None,
+                float(book.ask) if book.ask is not None else None, frame.timestamp,
             )
         filled = self._sync_fills(match, frame.timestamp)
         if request is not None:
@@ -318,12 +354,7 @@ class _Account:
                 position = match.positions.get(str(order.instrument_id))
                 if position is None or position.id != position_id:
                     continue
-            stored = self.exchange.store.order(order.venue_order_id)
-            if stored is None:
-                continue
-            trade = self.exchange.fill_public_trade(stored, price)
-            if trade is not None:
-                self.exchange._placement_sent.discard(order.venue_order_id)
+            self.exchange.fill_trade(order.venue_order_id, price, frame.timestamp)
         await self._after_fills(strategy, None, frame, match, self._sync_fills(match, frame.timestamp))
 
     async def _after_fills(self, strategy, request, frame, match, filled):
@@ -415,17 +446,8 @@ class _Account:
         if token not in self.exchange.markets:
             return
         price, qty = float(order.price), float(order.quantity)
-        buy = order.side.name == "BUY"
-        response = await self.exchange.place({
-            "owner": strategy_id,
-            "orderType": order.time_in_force.name,
-            "postOnly": order.post_only,
-            "order": {
-                "salt": str(order.client_order_id), "tokenId": token, "side": order.side.name,
-                "makerAmount": str(round((price * qty if buy else qty) * 1_000_000)),
-                "takerAmount": str(round((qty if buy else price * qty) * 1_000_000)),
-            },
-        })
+        order.account = strategy_id
+        response = await self.exchange.place_order(order, frame.timestamp)
         if not response["success"]:
             _LOG.info("Paper order rejected: strategy=%s pair=%s reason=%s",
                       strategy_id, frame.pair_id, response["errorMsg"])
@@ -437,7 +459,6 @@ class _Account:
         order.status = OrderStatus.ACCEPTED
         order.ts_init = frame.timestamp
         order.ts_submitted = frame.now_ns() if frame.now_ns is not None else frame.timestamp
-        order.account = strategy_id
         order.pair_id = frame.pair_id
         client_id = str(order.client_order_id)
         match.orders[client_id] = order
@@ -447,7 +468,9 @@ class _Account:
                   "position=%s tif=%s post_only=%s tags=%s ts_ns=%s",
                   strategy_id, frame.pair_id, client_id, order.instrument_id, order.side.name,
                   price, qty, position_id, order.time_in_force.name, order.post_only, order.tags, order.ts_submitted)
-        if order.time_in_force.name == "IOC" and order.venue_order_id not in self.exchange.fills:
+        if response.get("canceled") or (
+            order.time_in_force.name == "IOC" and order.venue_order_id not in self.exchange.fills
+        ):
             await self._cancel(match, (client_id,))
 
     async def _cancel(self, match, ids=()):
@@ -462,7 +485,7 @@ class _Account:
                 _LOG.info("Paper order canceled: strategy=%s pair=%s order=%s",
                           order.account, order.pair_id, order.client_order_id)
 
-    async def finish(self, pair_id, winner):
+    async def finish(self, pair_id, winner, timestamp):
         match = self.matches.get(pair_id)
         if match is None:
             return 0.0
@@ -473,7 +496,7 @@ class _Account:
         profit = match.cash_flow + sum(
             position.quantity * payouts[token] for token, position in match.positions.items()
         )
-        self.exchange.store.settle_market(pair_id, payouts)
+        self.exchange.settle_market(pair_id, payouts, timestamp)
         return profit
 
     async def evict(self, pair_id, *, finished=False):
@@ -482,12 +505,7 @@ class _Account:
             await self._cancel(match)
             if finished or not (match.positions or match.orders):
                 self.matches.pop(pair_id)
-        for token, market in tuple(self.exchange.markets.items()):
-            if market == pair_id:
-                self.exchange.markets.pop(token)
-                self.exchange.fee_rates.pop(token, None)
-                self.exchange._market_books.pop(token, None)
-                self.exchange._market_ready.pop(token, None)
+        self.exchange.forget(pair_id)
 
 
 @dataclass
@@ -787,6 +805,7 @@ class ParallelPaper:
                     account = self.accounts[sid] = _Account(
                         self.config.starting_balance, lambda sid=sid: self._risk(sid),
                         lambda: self.router.arbitrage_params, self.pairs,
+                        native_execution=getattr(self.config, "native_execution", False),
                     )
                 if on_signals is None:
                     await account.step(strategy, request, frame)
@@ -899,7 +918,7 @@ class ParallelPaper:
             try:
                 if pending := self.tasks.get(pair_id):
                     await pending
-                pair_profits = await self._finish_pair(pair_id, outcome.winner)
+                pair_profits = await self._finish_pair(pair_id, outcome.winner, outcome.ts_event)
                 for sid, value in pair_profits.items():
                     previous = profits.get(sid, Decimal(0))
                     profits[sid] = None if value is None or previous is None else previous + value
@@ -979,12 +998,12 @@ class ParallelPaper:
                 _LOG.exception("Paper result callback failed: game=%s", outcome.game_id)
         return list(records.values())
 
-    async def _finish_pair(self, pair_id, winner):
+    async def _finish_pair(self, pair_id, winner, timestamp):
         profits = {}
         live = {sid: result for (pid, sid), result in self.live.items() if pid == pair_id}
         paper = {sid: acct for sid, acct in self.accounts.items() if pair_id in acct.matches}
         for sid in sorted(live.keys() | paper.keys()):
-            paper_pnl = await paper[sid].finish(pair_id, winner) if sid in paper else 0.0
+            paper_pnl = await paper[sid].finish(pair_id, winner, timestamp) if sid in paper else 0.0
             live_pnl = live[sid].profit(winner) if sid in live else 0.0
             total = paper_pnl + live_pnl if paper_pnl is not None and live_pnl is not None else None
             profits[sid] = Decimal(str(round(total, 6))) if total is not None else None

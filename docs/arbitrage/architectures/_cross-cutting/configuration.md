@@ -199,6 +199,7 @@ class PaperExecutionConfig(ConfigStruct):
     port:               int = 8765
     database_path:      str = "var/polymarket-paper.sqlite3"
     starting_balance:   float = 10_000.0
+    native_execution:   bool = False  # live|paper 在线模拟执行后端
     reset:              bool = False
 
 

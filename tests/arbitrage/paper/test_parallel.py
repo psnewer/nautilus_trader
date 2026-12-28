@@ -122,7 +122,10 @@ def test_stage_enjure_paper_tracks_independent_rounds_and_resets_on_return():
 
 
 @pytest.mark.parametrize(("runtime_prior", "resting"), [(False, False), (True, False), (True, True)])
-def test_parallel_paper_fans_out_switches_source_and_settles(monkeypatch, caplog, runtime_prior, resting):
+@pytest.mark.parametrize("native_execution", [False, True])
+def test_parallel_paper_fans_out_switches_source_and_settles(
+    monkeypatch, caplog, runtime_prior, resting, native_execution,
+):
     caplog.set_level(logging.INFO, logger="src.arbitrage.paper.parallel")
     instrument = pm_instrument("ATP", "home")
     instrument.info.update({"claim": "yes", "selection_role": "home"})
@@ -163,7 +166,7 @@ def test_parallel_paper_fans_out_switches_source_and_settles(monkeypatch, caplog
     async def run():
         paper = ParallelPaper(
             SimpleNamespace(arbitrage_params=ArbitrageParams()), registry, pairs,
-            PaperExecutionConfig(runtime_prior=runtime_prior),
+            PaperExecutionConfig(runtime_prior=runtime_prior, native_execution=native_execution),
             lambda: ArbRiskParams(), {}, asyncio.get_running_loop(),
         )
         paper.evaluate(EvaluationRequest("p", "MatchedPair", definitions["a"], "Tennis", "ATP"), cache, 1)
@@ -211,9 +214,14 @@ def test_parallel_paper_fans_out_switches_source_and_settles(monkeypatch, caplog
         assert stats.cumulative_wins == stats.since_switch_wins == 1
         assert registry.selection_snapshot()["sport:Tennis"] == "b"
         assert paper._rounds["sport:Tennis"] == 1
-        assert paper.accounts["a"].exchange.store.balance_units() == 10_002_964_000
+        exchange = paper.accounts["a"].exchange
+        units = exchange.balance_units() if native_execution else exchange.store.balance_units()
+        assert units == 10_002_964_000
         for account in paper.accounts.values():
-            assert not account.exchange.store.positions()
+            if native_execution:
+                assert not account.exchange.strategy.cache.positions_open()
+            else:
+                assert not account.exchange.store.positions()
             assert not account.matches
             await account.exchange.stop()
 
@@ -259,7 +267,7 @@ def test_paper_combines_pairs_and_keeps_old_round_until_flat(monkeypatch, runtim
         assert bindings == {scope: ("a", "b") for scope in scopes}
         pair_profits = {"first": Decimal("5"), "p": Decimal("-4"), "q": Decimal("2")}
 
-        async def finish_pair(pair, winner):
+        async def finish_pair(pair, winner, timestamp):
             return {"a": pair_profits[pair]}
 
         monkeypatch.setattr(paper, "_finish_pair", finish_pair)
@@ -300,7 +308,8 @@ def test_paper_combines_pairs_and_keeps_old_round_until_flat(monkeypatch, runtim
 
 
 @pytest.mark.parametrize("complementary", [False, True])
-def test_paper_trade_matches_resting_order_before_later_cancel(complementary, caplog):
+@pytest.mark.parametrize("native_execution", [False, True])
+def test_paper_trade_matches_resting_order_before_later_cancel(complementary, caplog, native_execution):
     caplog.set_level(logging.INFO, logger="src.arbitrage.paper.parallel")
     instrument = pm_instrument("ATP", "home")
     opposite = pm_instrument("ATP", "away", token="tok2")
@@ -328,7 +337,7 @@ def test_paper_trade_matches_resting_order_before_later_cancel(complementary, ca
             subscribe_trade_ticks=subscriptions.add,
             unsubscribe_trade_ticks=subscriptions.remove,
         )
-        paper = ParallelPaper(router, registry, pairs, PaperExecutionConfig(),
+        paper = ParallelPaper(router, registry, pairs, PaperExecutionConfig(native_execution=native_execution),
                               lambda: ArbRiskParams(), {}, asyncio.get_running_loop())
         paper.subscribe_trades("p")
         assert subscriptions == {instrument.id, opposite.id}
@@ -544,3 +553,61 @@ async def test_nt_trade_does_not_fill_an_order_newer_than_the_trade():
         assert cache.orders()[0].status == "OPEN"
     finally:
         await native.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_execution", [False, True])
+@pytest.mark.parametrize("resting", [False, True])
+async def test_parallel_candidates_share_cash_across_matches_but_not_strategies(
+    native_execution, resting, monkeypatch,
+):
+    instruments = {
+        pair: pm_instrument("ATP", "home", token=pair)
+        for pair in ("first", "second")
+    }
+    pairs = PairRegistry()
+    for game_id, (pair, instrument) in enumerate(instruments.items(), 1):
+        pairs.register(pair, [instrument.id], game_id=game_id)
+    registry = StrategyRegistry()
+    monkeypatch.setitem(registry_module._DECISIONS, "keep_test", BindingDecision(
+        lambda params, ids: {}, lambda result, active, data, params: (active, data),
+    ))
+
+    class BuyMarket(Action):
+        async def execute(self, ctx):
+            await _BuyOnce(instruments[ctx.pair_id].id, resting=resting).execute(ctx)
+
+    for sid in ("a", "b"):
+        strategy = Strategy("", Condition(self_hits=AndExpr(), actions=[BuyMarket()]),
+                            Condition(self_hits=OrExpr()), metadata={"id": sid})
+        registry.add_definition(strategy)
+    definitions = registry.definitions()
+    registry.register_sport("Tennis", definitions["a"])
+    registry.configure_decision("sport:Tennis", "a", {
+        "type": "keep_test", "params": {"strategy_ids": ["a", "b"]},
+    })
+    by_id = {inst.id: inst for inst in instruments.values()}
+    cache = SimpleNamespace(
+        instrument=by_id.get, get=lambda _: None,
+        order_book=lambda _: SimpleNamespace(best_bid_price=lambda: 0.39, best_ask_price=lambda: 0.40),
+    )
+    paper = ParallelPaper(
+        SimpleNamespace(arbitrage_params=ArbitrageParams()), registry, pairs,
+        PaperExecutionConfig(starting_balance=3, native_execution=native_execution),
+        lambda: ArbRiskParams(), {}, asyncio.get_running_loop(),
+    )
+    try:
+        for game_id, pair in enumerate(instruments, 1):
+            paper.evaluate(EvaluationRequest(pair, "MatchedPair", definitions["a"], "Tennis", "ATP"), cache, game_id)
+            await paper.tasks[game_id]
+        assert paper.accounts["a"].exchange is not paper.accounts["b"].exchange
+        for account in paper.accounts.values():
+            first = account.matches["first"]
+            if resting:
+                assert first.orders_open()[0].quantity == 5
+            else:
+                assert first.positions_open()[0].quantity == 5
+            assert not account.matches["second"].orders
+    finally:
+        for account in paper.accounts.values():
+            await account.exchange.stop()
