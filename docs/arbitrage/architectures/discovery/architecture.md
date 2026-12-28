@@ -169,6 +169,14 @@ synthetic `BettingInstrument`:
 - `PolymarketSportsDataClient._connect` 首轮 load 后 `_handle_data` 灌 cache,并按
   `update_instruments_interval_mins` 周期重抓;单轮普通异常只 warning,下轮继续。
 
+### 3.2.1 PM 网球单打轮次补充（2026-12-25 已实现）
+
+PM Provider 在发现 ATP 或 WTA 单打 instrument 后复用同一个 HTTP 客户端读取 Flashscore 网球赛程。通过现有双方姓名匹配关联 `game_id` 和 Flashscore 比赛 ID；赛前无需比分校验。仅对缺少轮次的已匹配赛事请求 `dr_<ZE>_<ZC>`，按赛事届次和签表 ID 共用缓存，签表尚未公布该场时允许下轮重查。轮次查询整轮最多等待 8 秒。
+
+签表按 `RI` 和 `AA` 关联比赛与列号。先识别资格赛签表，再按 `RN` 列顺序区分资格赛首轮和后续轮次。其余半决赛统一归正赛非第 1、2 轮。正赛决赛独立分组，其余常规正赛按列顺序归类。小组赛归其它。签表里找不到该比赛 ID 时保留缺失字段，下游可按其它处理。
+
+成功时同场各 PM 腿写入 `instrument.info["flashscore_round"]`，包含比赛 ID、届次 ID、签表 ID、赛事名、原始轮次、列号及六类阶段。日志以 `game_id` 记录同一份数据，DataClient 随 instrument 发布。Gamma 仍提供市场发现输入；轮次来自 Flashscore。
+
 ### 3.3 周期发现:DataClient 原生 `_update_instruments`(#59;替代退役的 `InstrumentRefresher`)
 
 OE discovery/Data config 由项目 dispatcher 统一构造;adapter 旧 `config_loader`

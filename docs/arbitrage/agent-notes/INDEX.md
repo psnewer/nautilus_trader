@@ -10,6 +10,7 @@
 - 策略回放默认按成交逐笔计入手续费，主结果使用费后净盈亏。按时间计算峰谷或回撤时，在每笔成交时扣费。Polymarket 根据模拟成交价、成交数量、maker/taker 和适用市场费率计算，maker 手续费为零。手续费或费率缺失时明确披露，不能默认按零处理。
 - [user_arbitrage_owner](user_arbitrage_owner.md) — 在真实个人账户上跑 polymarket/orbitexch 实盘套利;live test 会下真单。
 - [feedback_verify_path_and_schema_source](feedback_verify_path_and_schema_source.md) — 两个易复发失误:① 别拿"测试通过"推断某代码路径已验(先确认它真跑了);② venue payload 的 schema 权威是老代码实读字段,不是精选 debug log。
+- [feedback_replay_entrypoint](feedback_replay_entrypoint.md) — 复现旧回放先查实际入口和市场元数据。12 月 22 日 `one_with_start` 经临时 `run.py` 补齐数据，直接运行通用模块会跳过旧入口的补全。
 
 ## 项目进展
 - [gap_c_oe_exec_live_validated](gap_c_oe_exec_live_validated.md) — **重要勘误**:`place_and_cancel` 跑老 services 栈、**不验** NT 适配器;NT-native OE Gap C Tier 1(place+cancel 不成交)已于 2026-06-08 live 通过;Tier 2 真成交帧仍待验证。

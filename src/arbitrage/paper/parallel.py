@@ -30,6 +30,7 @@ from src.arbitrage.paper.polymarket import PaperStore
 from src.arbitrage.paper.polymarket import PolymarketPaperExchange
 from src.arbitrage.risk.engine import ArbitrageLiveRiskEngine
 from src.arbitrage.risk.portfolio import OutcomeExposure
+from src.arbitrage.strategy import match_decisions
 from src.arbitrage.strategy.actor import make_submitter
 from src.arbitrage.strategy.condition import EvalContext
 from src.arbitrage.strategy.condition import evaluate_tree_to_plan
@@ -263,7 +264,7 @@ class _Account:
                       order.instrument_id, price, quantity, fee, timestamp)
         return filled
 
-    async def step(self, strategy, request, frame):
+    async def step(self, strategy, request, frame, *, on_plan=None):
         pair_id = frame.pair_id
         match = self.matches.get(pair_id)
         if match is None:
@@ -282,7 +283,10 @@ class _Account:
             )
         filled = self._sync_fills(match, frame.timestamp)
         if request is not None:
-            await self._evaluate(strategy, request, frame, match)
+            if on_plan is None:
+                await self._evaluate(strategy, request, frame, match)
+            else:
+                await self._evaluate(strategy, request, frame, match, on_plan=on_plan)
         filled.extend(self._sync_fills(match, frame.timestamp))
         await self._after_fills(strategy, request, frame, match, filled)
 
@@ -331,7 +335,7 @@ class _Account:
             filled.extend(self._sync_fills(match, frame.timestamp))
 
     async def _evaluate(
-        self, strategy, request, frame, match, *, trigger_order=None, trigger_event=None,
+        self, strategy, request, frame, match, *, trigger_order=None, trigger_event=None, on_plan=None,
     ):
         pair_id = frame.pair_id
         cache = _EvaluationCache(match, frame.books, frame.public_state)
@@ -358,6 +362,14 @@ class _Account:
                 evaluate_tree_to_plan(strategy.compensation_tree, comp),
             )
             plan = comp.scratch.get("execution_plan") or arb.scratch.get("execution_plan")
+        if on_plan is not None:
+            def quote_for(instrument_id):
+                token = str(instrument_id)
+                book = frame.books.get(token)
+                ask = float(book.ask) if book is not None and book.ask is not None else None
+                return ask, float(self.exchange.fee_rates.get(token, 0))
+
+            on_plan(match_decisions.signal_features(plan, quote_for, params.share))
         if plan is None:
             return
         if plan.kind == "cancel_pair":
@@ -639,18 +651,21 @@ class ParallelPaper:
             public_state=public_state, now_ns=getattr(getattr(self.router, "clock", None), "timestamp_ns", None),
         )
 
-    def evaluate(self, request, cache, timestamp, *, has_live_inventory=False):
+    def evaluate(self, request, cache, timestamp, *, has_live_inventory=False, on_signals=None):
         pair_id = request.pair_id
         # 评估记录也带盘口。后续纯撮合帧需能覆盖这段期间的盘口变化。
         self._logged_market_books.pop(pair_id, None)
         key = self._queue_key(pair_id)
-        if key in self._finished_games or (
-            request.event_name in {"MarketOrderBookDeltas", "OrderBookDeltas"} and key in self.tasks
+        if self._stopping or key in self._finished_games or (
+            on_signals is None
+            and request.event_name in {"MarketOrderBookDeltas", "OrderBookDeltas"}
+            and key in self.tasks
         ):
-            return
+            return False
         self.active[pair_id] = request.strategy.metadata["id"]
         bindings = self.registry.paper_bindings(
             pair_id, request.competition, request.sport, competition_pm=request.competition_pm,
+            tournament_stage=request.paper_tournament_stage,
         )
         candidates = dict.fromkeys(sid for ids in bindings.values() for sid in ids)
         self._active_candidates[pair_id] = frozenset(candidates)
@@ -670,7 +685,9 @@ class ParallelPaper:
                 for scope, ids in bindings.items() if scope in self.registry.selection_snapshot()
             }
             self._enqueue(key, self._step, request, frame, tuple(self.definitions[sid] for sid in candidates),
-                          self.active[pair_id], key, rounds, has_live_inventory)
+                          self.active[pair_id], key, rounds, has_live_inventory, on_signals)
+            return True
+        return False
 
     def market(self, pair_id, cache, timestamp):
         key = self._queue_key(pair_id)
@@ -754,20 +771,32 @@ class ParallelPaper:
         )
         await self._step(None, frame, existing, selected)
 
-    async def _step(self, request, frame, candidates, selected, key=None, rounds=None, has_live_inventory=False):
+    async def _step(
+        self, request, frame, candidates, selected, key=None, rounds=None, has_live_inventory=False, on_signals=None,
+    ):
         if isinstance(key, int) and rounds:
             self._enter_rounds(key, rounds, has_live_inventory)
-        for strategy in candidates:
-            sid = strategy.metadata["id"]
-            if self.config.runtime_prior and sid == selected and not self._paper_has_inventory(frame.pair_id, sid):
-                continue
-            account = self.accounts.get(sid)
-            if account is None:
-                account = self.accounts[sid] = _Account(
-                    self.config.starting_balance, lambda sid=sid: self._risk(sid),
-                    lambda: self.router.arbitrage_params, self.pairs,
-                )
-            await account.step(strategy, request, frame)
+        signals = {}
+        try:
+            for strategy in candidates:
+                sid = strategy.metadata["id"]
+                if self.config.runtime_prior and sid == selected and not self._paper_has_inventory(frame.pair_id, sid):
+                    continue
+                account = self.accounts.get(sid)
+                if account is None:
+                    account = self.accounts[sid] = _Account(
+                        self.config.starting_balance, lambda sid=sid: self._risk(sid),
+                        lambda: self.router.arbitrage_params, self.pairs,
+                    )
+                if on_signals is None:
+                    await account.step(strategy, request, frame)
+                else:
+                    await account.step(
+                        strategy, request, frame, on_plan=lambda signal, sid=sid: signals.__setitem__(sid, signal),
+                    )
+        finally:
+            if on_signals is not None:
+                on_signals(signals)
 
     def _enter_rounds(self, game_id, scheduled_rounds, has_live_inventory):
         rounds = self._game_rounds[game_id]
@@ -848,6 +877,9 @@ class ParallelPaper:
         result.cash_flow -= signed_qty * float(event.last_px) + float(event.commission)
         _LOG.info("Paper comparison fill: source=live strategy=%s pair=%s trade=%s", sid, pair_id, key)
 
+    def is_finishing(self, game_id):
+        return game_id in self._finish_order
+
     def finish(self, outcome, *, competitions_pm=(), on_ready=None):
         game_id = outcome.game_id
         if self._stopping or game_id in self._finished_games:
@@ -916,6 +948,7 @@ class ParallelPaper:
             records[scope] = {
                 "kind": "decision",
                 "game_id": outcome.game_id, "scope": scope, "winner": outcome.winner,
+                "tournament_stage": outcome.tournament_stage,
                 "ts_event": outcome.ts_event, "round": self._rounds[scope], "entered": entered,
                 "current": before.get(scope), "profits": profits,
                 "stats": {sid: asdict(stat) for sid, stat in candidates.items()},
@@ -930,11 +963,16 @@ class ParallelPaper:
                         "game_id": outcome.game_id, "scope": scope, "round": self._rounds[scope],
                         "previous": before.get(scope), "selected": after.get(scope),
                         "changed": scope in changed,
+                        "reset_round": self.registry.decision_round_resets(scope, scope in changed),
                         "rule": self.registry.decision_rule(scope),
                     }
                     records[scope].update(result)
-                    _LOG.info("Paper decision result: %s", json.dumps(result, ensure_ascii=False))
-                for scope in changed:
+                    _LOG.info("Paper decision result: %s", json.dumps({
+                        **result, "tournament_stage": outcome.tournament_stage,
+                    }, ensure_ascii=False))
+                for scope in scopes:
+                    if not records[scope]["reset_round"]:
+                        continue
                     self._rounds[scope] += 1
                     self._round_stats.pop(scope, None)
             except Exception:

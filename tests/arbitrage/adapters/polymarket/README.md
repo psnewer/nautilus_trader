@@ -27,6 +27,8 @@ PM 部分**完全使用上游 NT 的适配器**(`nautilus_trader/adapters/polyma
 
 早期 `test_upstream_integration.py` skipped 空壳已删除。PM discovery/info/min-size/WS retry 的离线主路径由上表测试覆盖;PM 真下单、撤单、reconcile 仍按下方 pm-adapter-5.* 用例经 live/preflight 验,不保留永久 skipped pytest。
 
+仅启用 WTA 时的轮次补充入口和 ATP、WTA、Next Gen 年终总决赛归类验收见 [discovery-flashscore-tour-finals](../../discovery/README.md)。
+
 ---
 
 ## 用例

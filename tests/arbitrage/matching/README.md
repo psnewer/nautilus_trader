@@ -359,3 +359,7 @@ PASSED 交接期间 Strategy 订阅先建立，Matching 退订后 feed/book 不�
 market OBD 首订。**期望**：订阅 params 携带同一 `game_id`，但订阅 key 仍为
 `(venue,binary_market_id)`；2-way/3-way 分组不变。**验收**：
 `test_market_book_subscriptions_group_two_way_and_three_way_by_binary_market`。
+
+**matching-flashscore-scheduled**。输入 AB=1、AC=1 的赛程记录，默认 phase/比分解析跳过，Discovery 显式启用赛程解析时允许读取比赛 ID 与双方姓名。
+
+**matching-result-tournament-stage**。发布已有 PM 轮次元数据的场次结果，检查 Router 在同步接收结果时取得阶段并随胜方交给 Paper。缺少轮次时字段为空，见 strategy 的按阶段选策验收。

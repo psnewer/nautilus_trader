@@ -18,6 +18,7 @@ from src.arbitrage.paper.parallel import ParallelPaper
 from src.arbitrage.risk.config import ArbRiskParams
 from src.arbitrage.strategy import registry as registry_module
 from src.arbitrage.strategy.bool_expr import AndExpr
+from src.arbitrage.strategy.bool_expr import OrExpr
 from src.arbitrage.strategy.condition import Action
 from src.arbitrage.strategy.condition import Condition
 from src.arbitrage.strategy.execution_plan import ExecutionPlan
@@ -60,6 +61,64 @@ class _BuyOnce(Action):
             venue="POLYMARKET",
             role="yes",
         )])
+
+
+def test_stage_enjure_paper_tracks_independent_rounds_and_resets_on_return():
+    from src.arbitrage.strategy.enjure import POST
+    from src.arbitrage.strategy.enjure import PRE
+    from src.arbitrage.strategy.enjure import START
+
+    registry = StrategyRegistry()
+    for sid in (PRE, POST, START):
+        definition = Strategy("competition_PM:atp", Condition(self_hits=AndExpr()),
+                              Condition(self_hits=AndExpr()), metadata={"id": sid})
+        registry.add_definition(definition)
+        if sid == PRE:
+            registry.register_competition_pm("atp", definition)
+    scope = "competition_PM:atp"
+    registry.configure_decision(scope, PRE, {
+        "type": "enjure", "params": {"share": 5, "strategy_ids": [PRE, POST, START]},
+    })
+    paper = ParallelPaper(None, registry, None, SimpleNamespace(runtime_prior=False), None, {}, None)
+
+    def settle(game, stage, profits):
+        result = MatchOutcome(game, "home", "FLASHSCORE", game, (), stage)
+        key, = registry.result_scopes(result, competitions_pm={"atp"})
+        records = paper._publish_result(
+            result, {"atp"},
+            lambda event, pm, stats: registry.apply_result(
+                event, pytest.fail, competitions_pm=pm, paper_snapshot=stats,
+            ),
+            dict(zip((PRE, POST, START), map(Decimal, profits), strict=True)),
+            {key: (paper._rounds[key], {})},
+        )
+        return records[0]
+
+    assert registry.get_for("p", "ATP", "Tennis", competition_pm="atp").metadata["id"] == PRE
+    assert registry.get_for(
+        "p", "ATP", "Tennis", competition_pm="atp", tournament_stage="main_later",
+    ).metadata["id"] == START
+    first = settle(1, "main_first_two", (0, 11, 0))
+    assert first["selected"] == START and not first["reset_round"]
+    assert settle(2, None, (0, 200, 0))["selected"] == PRE
+    back = settle(3, "main_first_two", (0, -2, 11))
+    assert back["selected"] == POST and back["reset_round"]
+    assert back["stats"][POST]["since_switch_profit"] == 9
+    assert settle(4, "main_first_two", (0, 1, 0))["round"] == 1
+
+    assert settle(5, "qualifying_first", (6, 0, 0))["rule"] == "qualifying_wait"
+    assert settle(6, "qualifying_first", (-8, 0, 0))["rule"] == "qualifying_take_loss"
+    reset = settle(7, "qualifying_first", (8, 0, 0))
+    assert reset["selected"] == PRE and not reset["changed"] and reset["reset_round"]
+    assert settle(8, "qualifying_later", (6, -1, 0))["selected"] == POST
+    assert settle(9, "qualifying_later", (0, 7, 0))["reset_round"]
+
+    assert settle(10, "final", (-6, 6, -1))["selected"] == PRE
+    hold = settle(11, "final", (6, -2, 0))
+    assert hold["selected"] == PRE and hold["rule"] == "final_recovery"
+    assert settle(12, "final", (1, 0, 0))["reset_round"]
+    assert settle(13, "final", (0, 6, -1))["selected"] == START
+    assert settle(14, "final", (0, -2, 0))["reset_round"]
 
 
 @pytest.mark.parametrize(("runtime_prior", "resting"), [(False, False), (True, False), (True, True)])
@@ -334,3 +393,42 @@ def test_paper_trade_matches_resting_order_before_later_cancel(complementary, ca
         await account.exchange.stop()
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_paper_reports_first_frame_plans_with_and_without_buy():
+    pair = "Tennis|A|B"
+    instrument = pm_instrument("ATP", "home")
+    token = str(instrument.id)
+    registry = StrategyRegistry()
+    empty = Condition(self_hits=OrExpr())
+    idle = Strategy("", empty, empty, metadata={"id": "idle"})
+    buy = Strategy("", Condition(self_hits=AndExpr(), actions=[_BuyOnce(token)]),
+                   empty, metadata={"id": "buy"})
+    registry.add_definition(idle)
+    registry.add_definition(buy)
+    registry.register_sport("Tennis", idle)
+    registry.configure_decision("sport:Tennis", "idle", {
+        "type": "first_frame_signal_profit", "params": {"strategy_ids": ["idle", "buy"]},
+    }, pacify=True)
+    pairs = PairRegistry()
+    pairs.register(pair, [instrument.id], game_id=42)
+    paper = ParallelPaper(SimpleNamespace(arbitrage_params=ArbitrageParams()), registry, pairs,
+                          PaperExecutionConfig(), lambda: ArbRiskParams(), {}, asyncio.get_running_loop())
+    cache = SimpleNamespace(
+        instrument=lambda _: instrument,
+        order_book=lambda _: SimpleNamespace(best_bid_price=lambda: 0.38, best_ask_price=lambda: 0.40),
+        get=lambda _: None,
+    )
+    captured = []
+    request = EvaluationRequest(pair, "OrderBookDeltas", idle, "Tennis", "ATP", game_id=42)
+    paper._enqueue(42, asyncio.sleep, 0)
+    assert paper.evaluate(request, cache, 100, on_signals=captured.append)
+    await paper.tasks[42]
+    assert len(captured) == 1
+    assert captured[0]["idle"] == (0.,) * 7
+    assert captured[0]["buy"][0] == 1
+    assert captured[0]["buy"][3] == 1
+    assert len(paper.accounts["buy"].matches[pair].orders) == 1
+    for account in paper.accounts.values():
+        await account.exchange.stop()

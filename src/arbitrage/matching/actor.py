@@ -55,14 +55,15 @@ from src.arbitrage.matching.events import TOPIC_MATCH_OUTCOME
 from src.arbitrage.matching.events import MatchOutcome
 from src.arbitrage.matching.events import MatchedPair
 from src.arbitrage.matching.events import PairEvicted
+from src.arbitrage.matching.flashscore import FLASHSCORE_FEED_BASE
+from src.arbitrage.matching.flashscore import FLASHSCORE_HEADERS
 from src.arbitrage.matching.flashscore import map_flashscore_events
 from src.arbitrage.matching.flashscore import parse_flashscore_feed
 from src.arbitrage.matching.normalizer import events_from_instruments
 
 
 _MATCH_ALERT = "market_matching:tick"
-_FLASHSCORE_URL = "https://global.flashscore.ninja/2/x/feed/f_2_0_2_en_1"
-_FLASHSCORE_FSIGN = "SW9D1eZo"
+_FLASHSCORE_URL = f"{FLASHSCORE_FEED_BASE}/f_2_0_2_en_1"
 _FLASHSCORE_SOURCE = "FLASHSCORE"
 
 
@@ -163,13 +164,7 @@ class MarketMatchingActor(Actor):
             tuple[str, tuple[tuple[str, tuple[str, ...]], ...]]
         ] = set()
         self._flashscore_http = HttpClient(
-            default_headers={
-                "Accept": "text/plain",
-                "Origin": "https://www.flashscore.com",
-                "Referer": "https://www.flashscore.com/",
-                "User-Agent": "Mozilla/5.0",
-                "x-fsign": _FLASHSCORE_FSIGN,
-            },
+            default_headers=FLASHSCORE_HEADERS,
             timeout_secs=15,
         )
         self._loop = deps.loop

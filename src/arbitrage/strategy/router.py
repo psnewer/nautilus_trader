@@ -40,6 +40,7 @@ from src.arbitrage.matching.events import TOPIC_MATCH_OUTCOME
 from src.arbitrage.matching.events import MatchOutcome
 from src.arbitrage.matching.events import MatchedPair
 from src.arbitrage.matching.events import PairEvicted
+from src.arbitrage.strategy import match_decisions
 from src.arbitrage.strategy.checks.quote_legs import best_ask
 from src.arbitrage.strategy.checks.quote_legs import best_probabilities_by_outcome
 from src.arbitrage.strategy.consecutive_triggers import is_nonzero_current_set_draw
@@ -85,11 +86,14 @@ class EvaluationRequest:
     handover: bool = False
     request_id: int | None = None
     pacify_scope: str | None = None
+    tournament_stage: str | None = None
+    paper_tournament_stage: str | None = None
 
 
 @dataclass(slots=True)
 class _GameSelection:
     snapshot: Mapping[str, str]
+    tournament_stage: str | None = None
     resting_orders: set[ClientOrderId] = field(default_factory=set)
     pending_orders: set[ClientOrderId] = field(default_factory=set)
     had_position: bool = False
@@ -122,6 +126,7 @@ class StrategyRouter(Actor):
         self._evaluators: dict[str, StrategyEvaluator] = {}
         self._configured_id_by_native: dict[StrategyId, str] = {}
         self._game_selections: dict[int, _GameSelection] = {}
+        self._pending_match_decisions: set[int] = set()
         self._competition_pm_by_pair: dict[str, str] = {}
         self._market_obd_subscribed: dict[tuple[str, str], MarketBookSubscription] = {}
         self._sports_store = None                 # #250:SportsGameStateStore(lazy,注册后经 self.cache 建)
@@ -151,6 +156,15 @@ class StrategyRouter(Actor):
             competitions_pm = frozenset(
                 self._pm_competition(pair) for pair, _, _ in outcome.scopes if pair
             )
+            if self._strategy_registry.has_stage_decisions:
+                stage = next((
+                    value for pair, _, _ in outcome.scopes if pair
+                    if (value := self._tournament_stage(pair)) is not None
+                ), None)
+                outcome = replace(outcome, tournament_stage=stage)
+            if outcome.game_id in self._pending_match_decisions:
+                self._pending_match_decisions.discard(outcome.game_id)
+                self._game_selections.pop(outcome.game_id, None)
             if self.paper is not None:
                 self.paper.finish(outcome, competitions_pm=competitions_pm, on_ready=self._on_paper_result)
             else:
@@ -159,9 +173,12 @@ class StrategyRouter(Actor):
     def _on_paper_result(self, outcome, competitions_pm, snapshot) -> tuple[str, ...]:
         if not self.is_running:
             return ()
-        return self._strategy_registry.apply_result(
+        changed = self._strategy_registry.apply_result(
             outcome, self._log.error, competitions_pm=competitions_pm, paper_snapshot=snapshot,
         )
+        if self._strategy_registry.has_match_decisions:
+            self._strategy_registry.discard_match_decision(outcome.game_id)
+        return changed
 
     def _pm_competition(self, pair_id: str) -> str | None:
         """读取 PM 原始分类；只在启用对应绑定时访问腿元数据。"""
@@ -184,6 +201,16 @@ class StrategyRouter(Actor):
         self._competition_pm_by_pair[pair_id] = value
         return value
 
+    def _tournament_stage(self, pair_id: str) -> str | None:
+        for raw_id in self._pair_registry.instrument_ids_for_pair(pair_id):
+            if venue_id_from_instrument_id(raw_id) == POLYMARKET:
+                instrument = self.cache.instrument(InstrumentId.from_str(str(raw_id)))
+                info = getattr(instrument, "info", None) or {}
+                value = (info.get("flashscore_round") or {}).get("stage")
+                if isinstance(value, str):
+                    return value
+        return None
+
     def begin_plan(self, request: EvaluationRequest) -> bool:
         """在计划执行前保留选策快照，覆盖提交到交易所确认之间的窗口。"""
         if request.game_id is None or request.snapshot is None:
@@ -192,14 +219,18 @@ class StrategyRouter(Actor):
             return False
         state = self._game_selections.get(request.game_id)
         if state is None:
-            state = self._game_selections[request.game_id] = _GameSelection(request.snapshot)
+            state = self._game_selections[request.game_id] = _GameSelection(
+                request.snapshot, tournament_stage=request.tournament_stage,
+            )
         elif state.pacified_strategies and not (state.pinned or state.pending_orders or state.submissions):
             # 仅有 pacify 锁时，其它 binding 仍按本轮请求建立订单归属。
             state.snapshot = request.snapshot
+            state.tournament_stage = request.tournament_stage
         if not request.switch_enabled:
             selected = self._strategy_registry.get_for(
                 request.pair_id, request.competition, request.sport,
                 competition_pm=request.competition_pm,
+                tournament_stage=request.tournament_stage,
                 snapshot=(
                     {**state.snapshot, **state.pacified_strategies}
                     if state.pacified_strategies else state.snapshot
@@ -276,6 +307,19 @@ class StrategyRouter(Actor):
         game_id = self._pair_registry.game_id_for_pair(pair_id)
         state = self._game_selections.get(game_id)
         competition_pm = self._pm_competition(pair_id)
+        stage = None
+        paper_stage = None
+        if self._strategy_registry.has_decisions and (
+            self._strategy_registry.has_stage_decisions or self._strategy_registry.has_match_decisions
+        ):
+            paper_stage = self._tournament_stage(pair_id)
+            stage = (
+                state.tournament_stage
+                if state is not None and (
+                    state.pinned or state.pending_orders or state.submissions or state.pacified_strategies
+                )
+                else paper_stage
+            )
         snapshot = None
         switch = None
         handover = False
@@ -285,7 +329,7 @@ class StrategyRouter(Actor):
             snapshot = state.snapshot if state is not None and state.pinned else current
             if self._strategy_registry.has_switch_strategies or self._strategy_registry.has_pacify_bindings:
                 scope = self._strategy_registry.decision_scope(
-                    pair_id, competition, sport, competition_pm=competition_pm,
+                    pair_id, competition, sport, competition_pm=competition_pm, tournament_stage=stage,
                 )
                 switch = self._strategy_registry.switch_strategy(scope)
                 if self._strategy_registry.pacifies(scope):
@@ -308,12 +352,13 @@ class StrategyRouter(Actor):
                         state.snapshot = {**state.snapshot, scope: current[scope]}
         strategy = definition or (switch if handover else None) or self._strategy_registry.get_for(
             pair_id, competition, sport, competition_pm=competition_pm, snapshot=snapshot,
+            tournament_stage=stage,
         )
         if strategy is not None:
             return EvaluationRequest(
                 pair_id, event_name, strategy, sport, competition, game_id, snapshot,
                 competition_pm, switch_enabled=switch is not None, handover=handover,
-                pacify_scope=pacify_scope,
+                pacify_scope=pacify_scope, tournament_stage=stage, paper_tournament_stage=paper_stage,
             )
         return None
 
@@ -326,16 +371,85 @@ class StrategyRouter(Actor):
                     f"competition={competition}, reason=no_strategy",
                 )
             return
-        strategy_id = request.strategy.metadata.get("id", "")
-        evaluator = self._evaluators[strategy_id]
-        if request.pacify_scope is not None and evaluator.is_running:
+        scope = request.pacify_scope
+        game = request.game_id
+        state = self._game_selections.get(game) if scope is not None else None
+        evaluator = self._evaluators[request.strategy.metadata.get("id", "")]
+        if scope is not None and evaluator.is_running:
             phase_store = self._get_phase_store()
-            phase = phase_store.get(request.game_id) if phase_store is not None else None
+            phase = phase_store.get(game) if phase_store is not None else None
             if phase is not None and phase.phase == PHASE_IN_PLAY:
-                state = self._game_selections.get(request.game_id)
                 if state is None:
-                    state = self._game_selections[request.game_id] = _GameSelection(request.snapshot)
-                state.pacified_strategies.setdefault(request.pacify_scope, strategy_id)
+                    state = self._game_selections[game] = _GameSelection(
+                        request.snapshot, tournament_stage=request.tournament_stage,
+                    )
+                if self._strategy_registry.match_decision_kind(scope) is not None:
+                    if game in self._pending_match_decisions:
+                        return
+                    if scope not in state.pacified_strategies:
+                        self._select_match_request(request, state)
+                        return
+                state.pacified_strategies.setdefault(scope, request.strategy.metadata["id"])
+        self._send_evaluation(request)
+
+    def _select_match_request(self, request, state):
+        registry = self._strategy_registry
+        game, scope, pair = request.game_id, request.pacify_scope, request.pair_id
+        kind = registry.match_decision_kind(scope)
+        market = None
+        if kind != match_decisions.PLAYER:
+            books = {
+                (row["venue"], match_decisions.outcome_key(row["outcome"])): (row["best_bid"], row["best_ask"])
+                for row in self._pair_order_book_values(pair)
+            }
+            price = self._get_pair_price_store().get(pair)
+            score = self._get_sports_store().get(game)
+            market = match_decisions.market_features(
+                request.tournament_stage, books, getattr(price, "start_price", None), getattr(score, "score", None),
+            )
+        coefficients = registry.match_coefficients(scope)
+
+        def select(signals):
+            self._pending_match_decisions.discard(game)
+            if (
+                self._game_selections.get(game) is not state
+                or self._pair_registry.game_id_for_pair(pair) != game
+                or not self.is_running
+            ):
+                return
+            if kind == match_decisions.SIGNAL and not all(
+                sid in signals for sid in registry.decision_candidate_ids(scope)
+            ):
+                computed, rule = request.strategy.metadata["id"], "match_incomplete_signals"
+            else:
+                computed, rule = registry.select_match(scope, game, pair, market, signals, coefficients)
+            pinned = state.pinned or state.pending_orders or state.submissions
+            sid = request.strategy.metadata["id"] if pinned else computed
+            state.pacified_strategies.setdefault(scope, sid)
+            self._log.info(
+                f"Match decision: game={game} scope={scope} strategy={sid} rule={rule} "
+                f"market={market} signals={signals}",
+            )
+            chosen = replace(
+                request, strategy=registry.definitions()[sid], snapshot={**request.snapshot, scope: sid},
+            )
+            if kind == match_decisions.SIGNAL:
+                self.paper.active[pair] = sid
+                self._send_evaluation(chosen, evaluate_paper=False)
+            else:
+                self._send_evaluation(chosen)
+
+        if kind == match_decisions.SIGNAL:
+            self._pending_match_decisions.add(game)
+            if self.paper.evaluate(request, self.cache, self.clock.timestamp_ns(), on_signals=select):
+                return
+        select({})
+
+    def _send_evaluation(self, request, *, evaluate_paper=True):
+        pair_id, sport, competition, event_name = (
+            request.pair_id, request.sport, request.competition, request.event_name,
+        )
+        evaluator = self._evaluators[request.strategy.metadata.get("id", "")]
         if self._log_evaluations:
             self._evaluation_sequence += 1
             request = replace(request, request_id=self._evaluation_sequence)
@@ -356,7 +470,7 @@ class StrategyRouter(Actor):
                 bool(state.pending_orders or state.submissions)
                 or self._game_has_inventory(request.game_id, state)
             )
-        if self.paper is not None:
+        if self.paper is not None and evaluate_paper:
             self.paper.evaluate(
                 request, self.cache, self.clock.timestamp_ns(), has_live_inventory=has_live_inventory,
             )
@@ -417,6 +531,11 @@ class StrategyRouter(Actor):
             if game_id is not None and not self._pair_registry.pair_ids_for_game(game_id):
                 self._release_game_subscriptions(game_id)
                 self._game_selections.pop(game_id, None)
+                self._pending_match_decisions.discard(game_id)
+                if self._strategy_registry.has_match_decisions and not (
+                    self.paper is not None and self.paper.is_finishing(game_id)
+                ):
+                    self._strategy_registry.discard_match_decision(game_id)
             self._price_cleanup_pending.add(data.pair_id)
             if not self._has_eval_task(data.pair_id):
                 self._delete_pair_price(data.pair_id)
@@ -648,8 +767,10 @@ class StrategyRouter(Actor):
 
     def _recover_strategy_selection(self, game_id: int, pair: MatchedPair) -> None:
         """从 NT Cache 已知的原生订单、仓位恢复场次归属。"""
+        stage = self._tournament_stage(pair.pair_id) if self._strategy_registry.has_stage_decisions else None
         scope = self._strategy_registry.decision_scope(
             pair.pair_id, pair.competition, pair.sport, competition_pm=self._pm_competition(pair.pair_id),
+            tournament_stage=stage,
         )
         positions = []
         orders = []
@@ -668,7 +789,7 @@ class StrategyRouter(Actor):
         state = self._game_selections.get(game_id)
         if state is None:
             state = self._game_selections[game_id] = _GameSelection(
-                self._strategy_registry.selection_snapshot(),
+                self._strategy_registry.selection_snapshot(), tournament_stage=stage,
             )
         if scope is not None:
             first = (

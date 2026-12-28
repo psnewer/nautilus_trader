@@ -398,3 +398,9 @@ test_polymarket_factory_configures_v2_http_proxy`。
 ## Polymarket Protocol V2 资产发现（#514）
 
 前置为 Gamma 同时返回 `clobTokenIds` 与 `positionIds`。分别输入 `version=v1` 和 `version=v2`，执行归一化并按 outcome 构造 instrument ID。期望使用市场版本对应的资产 ID，V2 数据缺项或非法时跳过。测试入口见 `tests/arbitrage/execution/test_polymarket_client.py` 的 `test_pm_limit_order_signs_and_indexes_correct_market_domain` 和 `test_pm_v2_gamma_does_not_fall_back_to_ctf_token`。
+
+**discovery-flashscore-round**。给 PM Provider 两场同届 ATP 比赛，Flashscore 赛程提供赛前 ID 和同一签表引用。发现刷新后核对签表只请求一次，两场分别按 AA/RI/RN 写入正确列号，下一次发现沿用缓存。分别覆盖资格赛两列、128 签正赛前三列、Next Gen 淘汰赛和请求失败；失败时仍发布已发现的 PM instrument。
+
+**discovery-flashscore-tour-finals**。分别输入 ATP Finals、WTA Finals 和 Next Gen Finals 的淘汰签表。确认第一列的半决赛写入 `main_later`，第二列的决赛写入 `final`。仅订阅 WTA 时也确认 Provider 调用轮次补充并写入对应 instrument。小组赛 ID 缺席于淘汰签表时保留轮次缺失。
+
+**discovery-flashscore-semi-finals**。以同一 `Semi-finals` 轮次分别构造第一列的普通正赛，以及第一列和第二列的资格赛。确认普通正赛写入 `main_later`，资格赛两列依次写入 `qualifying_first` 和 `qualifying_later`。

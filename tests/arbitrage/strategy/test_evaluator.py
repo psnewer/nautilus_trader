@@ -770,6 +770,7 @@ def test_scheduled_log_includes_pair_top_of_book_values():
         _evaluators={"": SimpleNamespace(is_running=False)},
     )
     fake.make_request = lambda *args: StrategyRouter.make_request(fake, *args)
+    fake._send_evaluation = lambda request: StrategyRouter._send_evaluation(fake, request)
     fake._pm_competition = lambda _: None
     fake._game_selections = {}
     fake._pair_registry.game_id_for_pair = lambda _: None
@@ -2157,3 +2158,60 @@ def test_dynamic_binding_routes_native_instances_and_preserves_exposure_owner(mo
     _run(_drain(loop))
     assert seen[-1] == ("old" if filled else "new", "active")
     assert len(commands) == 1
+
+
+def test_first_frame_signal_routes_after_paper_and_locks_selected_strategy():
+    from decimal import Decimal
+
+    from src.arbitrage.matching.events import MatchOutcome
+    from src.arbitrage.strategy import match_decisions
+
+    actor, router, pairs, registry, loop, _ = _harness()
+    scope = "sport:Tennis"
+    visited = []
+
+    class Record(Action):
+        async def execute(self, ctx):
+            visited.append(ctx.pair_id)
+
+    idle = _strategy(False, False)
+    chosen = _strategy(True, False, arb_action=Record())
+    for sid, definition in (("idle", idle), ("chosen", chosen)):
+        definition.metadata["id"] = sid
+        registry.add_definition(definition)
+        router.add_evaluator(sid, actor)
+    registry.register_sport("Tennis", idle)
+    registry.configure_decision(scope, "idle", {
+        "type": match_decisions.SIGNAL, "params": {"strategy_ids": ["idle", "chosen"]},
+    }, pacify=True)
+
+    market = match_decisions.market_features(None, {}, {}, None)
+    signal = (1., 0., 0., 0., 0., 0., 0.)
+    signals = {"idle": match_decisions.EMPTY_SIGNAL, "chosen": signal}
+    registry.select_match(scope, 1, "Tennis|X|Y", market, signals)
+    registry.apply_result(
+        MatchOutcome(1, "home", "FLASHSCORE", 1, (("Tennis|X|Y", "ATP", "Tennis"),)),
+        pytest.fail, paper_snapshot={scope: {
+            "idle": SimpleNamespace(match_profit=Decimal(0)),
+            "chosen": SimpleNamespace(match_profit=Decimal(2)),
+        }},
+    )
+    pair = "Tennis|A|B"
+    pairs.register(pair, [], game_id=2)
+    router.start()
+    router._get_phase_store().advance(2, PHASE_IN_PLAY, source="PMSPORTS", ts_event=2)
+    paper = SimpleNamespace(config=SimpleNamespace(runtime_prior=False), active={}, evaluate=MagicMock(return_value=True))
+    router.paper = paper
+    actor._definition = chosen
+    router._dispatch_eval(pair, "Tennis", "ATP", event_name="MarketOrderBookDeltas")
+    router._dispatch_eval(pair, "Tennis", "ATP", event_name="MarketOrderBookDeltas")
+    assert paper.evaluate.call_count == 1
+    assert not loop.tasks
+    paper.evaluate.call_args.kwargs["on_signals"](signals)
+    assert router._game_selections[2].pacified_strategies[scope] == "chosen"
+    _run(_drain(loop))
+    assert visited == [pair]
+    router._dispatch_eval(pair, "Tennis", "ATP", event_name="MarketOrderBookDeltas")
+    assert paper.evaluate.call_args.args[0].strategy is chosen
+    assert "on_signals" not in paper.evaluate.call_args.kwargs
+    _run(_drain(loop))

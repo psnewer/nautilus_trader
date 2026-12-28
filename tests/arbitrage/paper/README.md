@@ -1,5 +1,7 @@
 # Paper execution 测试
 
+- **paper-match-decision**。将首轮评估送入忙碌队列，分别让两个候选生成买单和空计划，验证只回传一次且买单只模拟提交一次。离线回放再验证先结算、后选策及整场路由。验收见 `test_paper_reports_first_frame_plans_with_and_without_buy` 和 `test_match_decision_replay_uses_settled_paper_and_locks_next_match`。
+
 - **paper-parallel-1**。在同一场上绑定 A/B，分别以两种 `runtime_prior` 运行，切换实盘策略并重复输入一条实盘成交。分别让 B 在已有模拟持仓和仅有模拟挂单时切入实盘，验证清空前只计模拟、清空后只纳入后续实盘成交。同时核对终场释放仓位及含手续费盈亏。验收见 `test_parallel_paper_fans_out_switches_source_and_settles`。
 
 详细设计：`docs/arbitrage/architectures/paper/architecture.md`。
@@ -131,3 +133,11 @@ wait_for_legs=false：构造 BUY 超过概率上限且 SELL 合法的计划，�
 **paper-replay-pacify**。前置为两场匹配同一动态 binding，配置 `pacify: true`。先在 A 下回放第一场的赛中评估和第二场未下单的赛前评估，再插入触发 A 切到 B 的赛果。验收为首场继续经 A，第二场首次赛中评估锁定 B，独立 Paper 候选账本继续各自模拟。
 
 **paper-decision-match-profit**。前置为三候选绑定，单场分别产生正利润、零利润和无法结算的记录。发布赛果时核对回调和审计中三个候选的 `match_profit` 为对应数值、零和空。改用离线候选账本重复，核对同一发布路径。
+
+## 按赛事阶段选策
+
+**paper-enjure-stage-rounds**。配置阶段 `enjure` 后依次结算正赛第 1、2 轮和缺失阶段的场次。核对切入候选不重置轮次，回主策略后重开轮次，资格赛选择自有负利润并恢复时也能重开轮次。离线回放按轮次日志时间更新阶段。
+
+**paper-replay-serve-role**。用回放盘口构建二元 instrument，写入客方首局发球与第一盘 `1-2`。核对 `serve_gate(serve=false)` 保留作客方的 NO 腿。
+
+**paper-replay-short-set**。输入目录同时提供 PM 分类 `atp` 和 Next Gen 赛事名，核对 OE 行情腿供策略按四局制读比分，PM binding 仍按 `atp` 匹配。

@@ -11,6 +11,14 @@ from src.arbitrage.matching.normalizer import normalize_team_name
 
 # AC 区分正常完赛、赛中退赛和开赛前弃权。
 _TERMINAL_STAGES = frozenset({"3", "8", "9"})
+FLASHSCORE_FEED_BASE = "https://global.flashscore.ninja/2/x/feed"
+FLASHSCORE_HEADERS = {
+    "Accept": "text/plain",
+    "Origin": "https://www.flashscore.com",
+    "Referer": "https://www.flashscore.com/",
+    "User-Agent": "Mozilla/5.0",
+    "x-fsign": "SW9D1eZo",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,11 +38,11 @@ class FlashscoreEvent:
         return {"1": "home", "2": "away"}.get(self.raw.get("AZ"))
 
 
-def parse_flashscore_feed(payload: str) -> list[FlashscoreEvent]:
-    """解析 Flashscore 当日网球 feed;只返回进行中或已结束的赛事。"""
+def parse_flashscore_feed(payload: str, *, include_scheduled: bool = False) -> list[FlashscoreEvent]:
+    """默认解析赛中与终场记录；Discovery 可同时读取赛前赛程。"""
     by_event_id: dict[str, FlashscoreEvent] = {}
     for record in payload.split("~AA÷")[1:]:
-        parsed = _parse_event(record)
+        parsed = _parse_event(record, include_scheduled=include_scheduled)
         if parsed is not None:
             by_event_id[parsed.event_id] = parsed
     return list(by_event_id.values())
@@ -82,7 +90,7 @@ def map_flashscore_events(
     return mapped
 
 
-def _parse_event(record: str) -> FlashscoreEvent | None:
+def _parse_event(record: str, *, include_scheduled: bool = False) -> FlashscoreEvent | None:
     event_id, separator, remainder = record.partition("¬")
     if not separator or not event_id:
         return None
@@ -93,7 +101,9 @@ def _parse_event(record: str) -> FlashscoreEvent | None:
             fields[key] = value
 
     status = fields.get("AB")
-    if status not in {"2", "3"}:
+    if status not in {"2", "3"} and not (
+        include_scheduled and status == "1" and fields.get("AC") == "1"
+    ):
         return None
     if status == "3" and fields.get("AC") not in _TERMINAL_STAGES:
         return None

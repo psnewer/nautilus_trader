@@ -202,3 +202,45 @@ def test_parallel_candidates_are_validated_and_use_the_winning_binding(monkeypat
     registry.apply_result(MatchOutcome(1, "home", "FLASHSCORE", 1, (("p", "ATP", "Tennis"),)), errors.append)
     assert errors and "outside binding candidates" in errors[0]
     assert registry.get_for("p", "ATP", "Tennis") is strategies["a"]
+
+
+@pytest.mark.parametrize("kind", [
+    "player_recent_revert", "first_frame_market_profit", "first_frame_signal_profit",
+])
+def test_match_decision_trains_only_after_settlement_and_leaves_binding_default(kind):
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from src.arbitrage.strategy import match_decisions
+
+    registry = StrategyRegistry()
+    scope = "sport:Tennis"
+    for sid in ("default", "alternative"):
+        strategy = _stub_strategy(scope)
+        strategy.metadata["id"] = sid
+        registry.add_definition(strategy)
+        if sid == "default":
+            registry.register_sport("Tennis", strategy)
+    spec = {"type": kind, "params": {"strategy_ids": ["default", "alternative"]}}
+    with pytest.raises(ValueError, match="pacify"):
+        registry.configure_decision(scope, "default", spec)
+    registry.configure_decision(scope, "default", spec, pacify=True)
+
+    first = "Tennis|A|B"
+    next_pair = "Tennis|C|A"
+    market = match_decisions.market_features("main_first_two", {}, {}, "")
+    signals = {"default": match_decisions.EMPTY_SIGNAL, "alternative": (1., 0., 0., 0., 0., 0., 0.)}
+    assert registry.select_match(scope, 1, first, market, signals)[0] == "default"
+    assert registry.select_match(scope, 2, next_pair, market, signals)[0] == "default"
+
+    profit = "-2" if kind == match_decisions.PLAYER else "2"
+    stats = {
+        "default": SimpleNamespace(match_profit=Decimal(0)),
+        "alternative": SimpleNamespace(match_profit=Decimal(profit)),
+    }
+    result = MatchOutcome(1, "home", "FLASHSCORE", 1, ((first, "ATP", "Tennis"),))
+    assert registry.apply_result(result, pytest.fail, paper_snapshot={scope: stats}) == ()
+    assert registry.select_match(scope, 3, next_pair, market, signals)[0] == "alternative"
+    assert registry.selection_snapshot()[scope] == "default"
+    if kind == match_decisions.PLAYER:
+        assert registry.select_match(scope, 4, "Tennis|C|D")[0] == "default"

@@ -1,5 +1,7 @@
 # strategy 测试
 
+- **strategy-4.framework.match-decision**。用临时 binding 配置逐场选策，输入一场 Paper 结算，再触发下一场首次赛中评估。验收要求模型只读取已结算样本，保持全局启动策略，并在首轮信号回传后锁定本场实际路由。见 `test_match_decision_trains_only_after_settlement_and_leaves_binding_default` 和 `test_first_frame_signal_routes_after_paper_and_locks_selected_strategy`。
+
 - **strategy-4.framework.switch**。有挂单时将动态 binding 从 A 选为 B，后续评估走接管策略。清空前分别保持 B 或再选 C。清空后直接走最新选择，旧的已调度计划仍可开始执行。验收见 `test_switch_strategy_routes_inventory_then_returns_to_latest_selection`。
 - **strategy-4.framework.switch-owner**。创建归属 A 的挂单和仓位，让接管策略执行撤单和平仓计划。通过本地消息端点核对撤单命令、平仓订单和仓位 ID 的归属。验收见 `test_switch_strategy_preserves_native_owner_for_close_and_cancel`。
 
@@ -221,6 +223,8 @@ strategy_registry.register_sport("Soccer", dbg if debug_cfg.enabled else prod)
 - ✅ `strategy-4.share-limit.opposite-position-break-tp`：设置 `break_tp=2`，用带开仓比分的反向持仓运行 `share_limit`。验收第二盘仅同盘净破发增加时保留候选；保发、跨盘、赢抢七、比分或首发方缺失时拦截；其他盘即使净破发增加也拦截，覆盖四局制及与 `position_tp` 同开。
 - ✅ `strategy-4.share-limit.position-tp-reverse`：准备对向持仓及不同的双边净利润，执行 `share_limit`，再经 `candi_select` 和 `place_bets` 检查执行计划。净优势退回时直接拦截候选且跳过利润查询。净优势增加后，验收使用反向情景的正净利润作为预算，按实际下单限价重算份数，覆盖显式和默认 `max_leg_share` 均小于目标份数的情况，覆盖 PM BUY、OE 合成 SELL、两边非负及缺正预算时清空候选、三种候选输入形态。
 - ✅ `strategy-4.replay.outcome-exposures`：在模拟账本买入并卖出同一个 token，随后从策略回放 Portfolio 读取双边净利润。验收含已实现盈亏时两边各计入同一笔平仓利润，仅当前仓位的投影为零。用例见 `tests/arbitrage/paper/test_replay_strategy_log.py`。
+
+- **strategy-enjure-stage**。配置 ATP 三个候选及 `share`，给同一 binding 输入各阶段的比赛及结算。验证各阶段初始策略独立，缺失阶段用「其它」，命中某阶段的阈值只改变该阶段的后续选择。
 - ✅ `test_action_venue_replace.py`:`legs/candidates/selected_candidate`(candidate 即包了元数据的 legs 数组,三种输入都支持)中的非 PM 腿按同 outcome 替换为 PM 路由腿;逐腿 `share_if_wins` 不变。`tier_ignore=True` 只读取 pair 中 OE instrument 的原始 `competition_name`，Challenger、WTA 125K、普通 WTA、UTR 与 ITF 均判为低级别并清空三种输出，阻止该 pair 下单；归并后的 `info["competition"]` 不参与判级，缺原始 OE 名称或 ATP 非低级别名称沿用旧路径，缺失/`False` 完全兼容旧路径，非法非 boolean fail-fast。tier 拦截优先于 `set_exempt` 且不读 start_price；旧 `tier_convert` pre/post 反转已删除。可选正整数 `set_exempt` 在 Sports state `period=S<N>` 与 N 相等时豁免 `convert/attitude/deviate_convert/random_convert`，非 PM 腿仍默认同方向替换，缺/坏 period 或盘号不等时不豁免。`pm_price` 只控制未反转的非 PM 输入腿：默认/`True` 用 PM 实时 ask，`False` 保留原 order prob。`convert` 仅原生 PM 腿直接反转；再未命中时，`attitude=True` 以原 outcome PM bid 命中 `bid<=start_price`，`deviate_convert=True` 命中 `bid>=1.2×start_price` 且不设上限，动态反转共同要求当前 outcome 有有效 start、完整 PM ask commission 位于 `[0.98,1.02]`。缺当前 outcome start 只跳过动态反转，不要求 pair start 完整，也不拦截原生 PM 保持或非 PM 默认同方向替换。`random_convert=P` 接受 `[0,1]` 有限数字并在既有处理完成后对未命中 `convert` 的最终腿独立抽样：缺失/0 不抽样，1 对未豁免腿必中，样本严格小于 P 才命中；它可以再次反转 `attitude/deviate_convert` 的结果，但原生 PM 腿命中 `convert` 或当前盘命中 `set_exempt` 时不抽样。非法数值 fail-fast，撤单不抽样。任何实际反转始终使用最终 PM token 实时 ask并忽略 `pm_price`；PM `qty=share` 不随价变,合成 decimal NO 执行字段不残留;撤单计划不改写;`venue_replace -> share_limit` 时额度查询落到最终 PM venue/outcome
 - ✅ `test_action_venue_replace.py` 首仓价格反转。准备两边实时 PM ask 和 `start_price`，包含排序相反的场景。启用 `first_mayor_reverse` 后验收按 `start_price` 把高价方向切到低价方向，订单仍按目标实时 PM ask 定价。同价、缺 `start_price` 或目标缺实时 ask 时跳过。加入已平仓 Position、已成交订单、零成交撤单和盘号豁免，分别验收历史持仓约束和 `set_exempt`。
 - ✅ `test_action_venue_replace.py` 二次入场方向。开启 `second_mayor`，分别使用从未持仓、当前持仓、已平仓 Position 和缓存成交记录。验收空仓且曾持仓时仅保留开赛价较高的买腿，同价或缺价时全部买腿被筛掉，卖腿保留。方向反转后再检查最终方向。

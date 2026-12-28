@@ -254,7 +254,10 @@ def to_strategy_registry(cfg: ArbConfig) -> StrategyRegistry:
     """
     if not cfg.strategy.enabled:
         return StrategyRegistry()
-    return build_strategy_registry(cfg.strategy, require_candidates=cfg.execution.mode == "live|paper")
+    registry = build_strategy_registry(cfg.strategy, require_candidates=cfg.execution.mode == "live|paper")
+    if registry.has_match_decisions and (cfg.execution.mode != "live|paper" or cfg.execution.paper.runtime_prior):
+        raise ValueError("match decisions require mode=live|paper and runtime_prior=false")
+    return registry
 
 
 # ─── ArbContext / Risk / Debug ────────────────────────────────────────────

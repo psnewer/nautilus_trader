@@ -39,6 +39,7 @@ matching info:home/away←teams;selection_role←slug+ordering;competition←con
 
 from __future__ import annotations
 
+import asyncio
 import re
 
 from nautilus_trader.adapters.polymarket.common.gamma_markets import fetch_gamma_events_keyset
@@ -187,6 +188,12 @@ def _role_and_claim_for_token(
 class ArbPolymarketInstrumentProvider(PolymarketInstrumentProvider):
     """PM series-based 发现 + matching info 补全(#55 重写)。`load_all_async` 整体 override。"""
 
+    def __init__(self, *args, **kwargs) -> None:
+        from src.arbitrage.discovery.flashscore_rounds import FlashscoreRoundDiscovery
+
+        super().__init__(*args, **kwargs)
+        self._flashscore_rounds = FlashscoreRoundDiscovery()
+
     async def load_all_async(self, filters: dict | None = None) -> None:
         from src.arbitrage.bootstrap import get_arb_context
         from src.arbitrage.common.venues import POLYMARKET
@@ -244,6 +251,17 @@ class ArbPolymarketInstrumentProvider(PolymarketInstrumentProvider):
             count += await self._load_series(
                 client, str(series_id), competition, comp_raw, sport, ordering,
             )
+        if count and target_comps.intersection({"atp", "wta"}):
+            try:
+                resolved = await asyncio.wait_for(
+                    self._flashscore_rounds.enrich(client, self.list_all()), timeout=8,
+                )
+            except Exception as exc:
+                self._log.warning(f"PM discovery: Flashscore 签表补充失败，下轮重试: {exc!r}")
+            else:
+                for game_id, value in resolved.items():
+                    self._log.info(f"PM discovery: Flashscore round game={game_id} {value}")
+                self._log.info(f"PM discovery: Flashscore 新确认 {len(resolved)} 场轮次")
         self._log.info(f"PM discovery: loaded {count} instruments")
 
     async def _load_series(

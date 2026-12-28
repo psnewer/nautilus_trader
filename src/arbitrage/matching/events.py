@@ -34,6 +34,7 @@ class MatchOutcome:
     source: str
     ts_event: int
     scopes: tuple[tuple[str | None, str | None, str | None], ...]
+    tournament_stage: str | None = None
 
 
 @customdataclass

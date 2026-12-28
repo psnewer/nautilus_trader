@@ -28,6 +28,7 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -59,6 +60,7 @@ from src.arbitrage.paper.polymarket import PaperStore
 from src.arbitrage.paper.polymarket import PolymarketPaperExchange
 from src.arbitrage.risk.engine import ArbitrageLiveRiskEngine
 from src.arbitrage.risk.portfolio import OutcomeExposure
+from src.arbitrage.strategy import match_decisions
 from src.arbitrage.strategy.checks.quote_legs import best_probabilities_by_outcome
 from src.arbitrage.strategy.condition import EvalContext
 from src.arbitrage.strategy.condition import evaluate_tree_to_plan
@@ -161,7 +163,7 @@ class _Instrument:
         self.id = instrument_id
         self.info = {
             "claim": outcome,
-            "selection_role": "",
+            "selection_role": {"yes": "home", "no": "away"}.get(outcome, ""),
             "quote_claim": "yes",
             "venue": venue,
             "competition": competition,
@@ -234,8 +236,9 @@ class _Position:
 
 
 class _Cache:
-    def __init__(self, competition: str):
+    def __init__(self, competition: str, tournament_name: str | None = None):
         self._competition = competition
+        self._tournament_name = tournament_name or competition
         self._general = {}
         self._books = {}
         self._instruments = {}
@@ -251,10 +254,10 @@ class _Cache:
             instrument_id = INSTRUMENT_IDS.get((venue, outcome))
             if instrument_id is None:
                 continue
-            self._instruments.setdefault(
-                instrument_id,
-                _Instrument(instrument_id, venue, outcome, self._competition),
-            )
+            if instrument_id not in self._instruments:
+                instrument = _Instrument(instrument_id, venue, outcome, self._competition)
+                instrument.competition_name = self._tournament_name
+                self._instruments[instrument_id] = instrument
             self._books[instrument_id] = _Book(item.get("best_bid"), item.get("best_ask"))
 
     def instrument(self, instrument_id):
@@ -1232,6 +1235,8 @@ class _ReplayGameSelection:
     handover_scopes: set[str] = field(default_factory=set)
     evicted: bool = False
     pacified_strategies: dict[str, str] = field(default_factory=dict)
+    tournament_stage: str | None = None
+    first_signals: dict = field(default_factory=dict)
 
     def refresh(self, pair: str, snapshot: Mapping[str, str], cache: _Cache) -> None:
         if any(not order.is_closed() for order in cache.orders()):
@@ -1250,17 +1255,27 @@ class _ReplayGameSelection:
             self.snapshot = None
             self.handover_scopes.clear()
 
-    def select(self, registry, pair, competition, competition_pm, *, in_play=False):
+    def select(self, registry, pair, competition, competition_pm, *, in_play=False, game_id=None, market=None):
         current = registry.selection_snapshot()
-        scope = registry.decision_scope(pair, competition, "Tennis", competition_pm=competition_pm)
+        scope = registry.decision_scope(
+            pair, competition, "Tennis", competition_pm=competition_pm, tournament_stage=self.tournament_stage,
+        )
         if registry.pacifies(scope):
             snapshot = current if self.snapshot is None else self.snapshot
             strategy_id = self.pacified_strategies.get(scope, snapshot.get(scope, current[scope]))
-            if in_play:
-                self.pacified_strategies.setdefault(scope, strategy_id)
+            if in_play and scope not in self.pacified_strategies:
+                kind = registry.match_decision_kind(scope)
+                if kind is not None:
+                    candidates = registry.decision_candidate_ids(scope)
+                    if kind != match_decisions.SIGNAL or all(sid in self.first_signals for sid in candidates):
+                        sid, _ = registry.select_match(scope, game_id, pair, market, self.first_signals)
+                        if self.snapshot is None:
+                            strategy_id = sid
+                self.pacified_strategies[scope] = strategy_id
             return registry.get_for(
                 pair, competition, "Tennis", competition_pm=competition_pm,
                 snapshot={**current, scope: strategy_id},
+                tournament_stage=self.tournament_stage,
             ), False
         switch = registry.switch_strategy(scope)
         if switch is not None:
@@ -1277,6 +1292,7 @@ class _ReplayGameSelection:
             snapshot = self.snapshot
         return registry.get_for(
             pair, competition, "Tennis", competition_pm=competition_pm, snapshot=snapshot,
+            tournament_stage=self.tournament_stage,
         ), False
 
 
@@ -1295,6 +1311,27 @@ def _load_match_outcomes(path: Path) -> list[MatchOutcome]:
                 MatchOutcome(int(game_id), winner, source, timestamp, ast.literal_eval(scopes)),
             )
     return sorted(outcomes.values(), key=lambda outcome: outcome.ts_event)
+
+
+def _load_tournament_stages(path: Path) -> dict[int, tuple[int, str]]:
+    stages = {}
+    marker = "PM discovery: Flashscore round game="
+    with _open_text(path) as stream:
+        for raw in stream:
+            if marker not in raw:
+                continue
+            line = ANSI.sub("", raw.rstrip())
+            timestamp = _timestamp_ns(line)
+            gid, _, payload = line.split(marker, 1)[1].partition(" ")
+            if timestamp is not None and gid.isdecimal():
+                try:
+                    metadata = ast.literal_eval(payload)
+                except (SyntaxError, ValueError):
+                    continue
+                stage = metadata.get("stage") if isinstance(metadata, dict) else None
+                if isinstance(stage, str):
+                    stages.setdefault(int(gid), (timestamp, stage))
+    return stages
 
 
 async def _replay_pair(*args, **kwargs):
@@ -1322,11 +1359,13 @@ async def _replay_pair_frames(  # noqa: C901
     fixed_strategy=None,
     candidate_state=None,
     fees=None,
+    tournament_name=None,
     strategy_registry=None,
     game_selection: _ReplayGameSelection | None = None,
     routing_audit=None,
+    capture_signal=False,
 ):
-    cache = _Cache(competition)
+    cache = _Cache(competition, tournament_name)
     registry = _Registry(pair, game_id)
     sports = SportsGameStateStore(cache)
     phase_store = SportsPhaseStore(cache)
@@ -1407,8 +1446,22 @@ async def _replay_pair_frames(  # noqa: C901
             return
         handover = False
         if game_selection is not None and fixed_strategy is None:
+            market = None
+            if phase == "IN_PLAY" and strategy_registry.has_match_decisions and not game_selection.pacified_strategies:
+                scope = strategy_registry.decision_scope(
+                    pair, competition, "Tennis", competition_pm=competition,
+                    tournament_stage=game_selection.tournament_stage,
+                )
+                if strategy_registry.match_decision_kind(scope) in (match_decisions.MARKET, match_decisions.SIGNAL):
+                    quotes = {(book["venue"], book["outcome"]): (book["best_bid"], book["best_ask"])
+                              for book in books}
+                    prices = price_store.get(pair)
+                    market = match_decisions.market_features(
+                        game_selection.tournament_stage, quotes, prices.start_price, score,
+                    )
             strategy, handover = game_selection.select(
                 strategy_registry, pair, competition, competition, in_play=phase == "IN_PLAY",
+                game_id=game_id, market=market,
             )
         else:
             strategy = fixed_strategy or strategy_registry.get_for(
@@ -1448,6 +1501,15 @@ async def _replay_pair_frames(  # noqa: C901
         arb_plan = arb_context.scratch.get("execution_plan") if arb_result.hit else None
         plan = comp_plan or arb_plan
         source_tree = "compensation" if comp_plan is not None else "arbitrage"
+        if capture_signal and phase == "IN_PLAY" and "first_signal" not in candidate_state:
+            def quote_for(instrument_id):
+                _, ask = _best_prices(cache, instrument_id)
+                rates = paper.exchange.fees
+                return ask, float(rates.get(str(instrument_id), rates.get("*")) or 0)
+
+            candidate_state["first_signal"] = (
+                timestamp, match_decisions.signal_features(plan, quote_for, defaults["share"]),
+            )
         if plan is None:
             return
         if plan.kind == "cancel_pair":
@@ -1699,6 +1761,8 @@ class _ReplayCandidateRounds(ParallelPaper):
 
 async def _replay_dynamic(
     inputs, registry, outcomes, trades=None, *, market_frames=None, trend_prices=None, fees=None, audit=None,
+    tournament_stages=None,
+    tournament_names=None,
 ):
     """按时间归并评估帧和所有比赛结果，同场的多个 pair 共享保留状态。"""
     game_selections = defaultdict(_ReplayGameSelection)
@@ -1709,6 +1773,12 @@ async def _replay_dynamic(
     bindings_by_pair = {}
     finished = set()
     definitions = registry.definitions()
+    tournament_stages = tournament_stages or {}
+    tournament_names = tournament_names or {}
+
+    def stage_at(game, timestamp):
+        known = tournament_stages.get(game)
+        return known[1] if known is not None and known[0] <= timestamp else None
     for pair, args in inputs.items():
         game_id = args[1]
         pair_trades = () if trades is None else trades.get(pair, ())
@@ -1718,9 +1788,11 @@ async def _replay_dynamic(
         frames = _replay_pair_frames(
             *args, strategy_registry=registry,
             pair_trades=pair_trades, pair_market_frames=pair_market_frames, trend_prices=pair_trend_prices,
-            fees=pair_fees,
+            fees=pair_fees, tournament_name=tournament_names.get(pair),
             game_selection=game_selections[game_id] if game_id else None,
-            routing_audit=audit if registry.has_switch_strategies or registry.has_pacify_bindings else None,
+            routing_audit=audit if (
+                registry.has_switch_strategies or registry.has_pacify_bindings or registry.has_stage_decisions
+            ) else None,
         )
         timestamp, result = await anext(frames)
         if result is None:
@@ -1729,14 +1801,17 @@ async def _replay_dynamic(
             results[pair] = result
         if candidate_rounds is not None and result is None:
             bindings = registry.paper_bindings(pair, args[-1], "Tennis", competition_pm=args[-1])
-            bindings_by_pair[pair] = {scope: ids for scope, ids in bindings.items()
-                                      if scope in registry.selection_snapshot()}
+            bindings_by_pair[pair] = bindings
+            capture_signal = any(
+                registry.match_decision_kind(scope) == match_decisions.SIGNAL for scope in bindings
+            )
             for sid in dict.fromkeys(sid for ids in bindings.values() for sid in ids):
                 state = {}
                 candidate = _replay_pair_frames(
                     *args, strategy_registry=registry, pair_trades=pair_trades,
                     pair_market_frames=pair_market_frames, trend_prices=pair_trend_prices,
                     fixed_strategy=definitions[sid], candidate_state=state, fees=pair_fees,
+                    tournament_name=tournament_names.get(pair), capture_signal=capture_signal,
                 )
                 await anext(candidate)
                 runners[pair][sid] = candidate
@@ -1746,6 +1821,8 @@ async def _replay_dynamic(
     log = logging.getLogger("arb-replay-strategy")
     while next_frames or outcome is not None:
         if outcome is not None and (not next_frames or outcome.ts_event <= next_frames[0][0]):
+            if registry.has_stage_decisions:
+                outcome = replace(outcome, tournament_stage=stage_at(outcome.game_id, outcome.ts_event))
             pm = {inputs[pair][-1] for pair, _, _ in outcome.scopes if pair in inputs}
             if candidate_rounds is None:
                 registry.apply_result(outcome, log.error, competitions_pm=pm)
@@ -1765,27 +1842,44 @@ async def _replay_dynamic(
                         await candidate.aclose()
                     for sid in definitions:
                         candidate_rounds.states.pop((pair, sid), None)
+            if registry.has_match_decisions:
+                registry.discard_match_decision(outcome.game_id)
             finished.add(outcome.game_id)
             game_selections[outcome.game_id].evicted = True
             outcome = next(pending_outcomes, None)
             continue
         timestamp, pair, frames = heappop(next_frames)
         game = inputs[pair][1]
+        stage = stage_at(game, timestamp)
+        selection = game_selections.get(game)
+        if selection is not None and selection.snapshot is None and not selection.pacified_strategies:
+            selection.tournament_stage = stage
         if candidate_rounds is not None and game not in finished and runners.get(pair):
             if timestamp in inputs[pair][2] and timestamp not in inputs[pair][7]:
                 candidate_rounds._game_pairs[game].add(pair)
                 candidate_rounds._active_candidates[pair] = frozenset(runners[pair])
+                bindings = bindings_by_pair[pair]
+                if registry.has_stage_decisions:
+                    competition = inputs[pair][-1]
+                    bindings = registry.paper_bindings(
+                        pair, competition, "Tennis", competition_pm=competition, tournament_stage=stage,
+                    )
                 candidate_rounds._enter_rounds(game, {
                     scope: (candidate_rounds._rounds[scope], ids)
-                    for scope, ids in bindings_by_pair[pair].items()
+                    for scope, ids in bindings.items() if scope in registry.selection_snapshot()
                 }, False)
             for sid, candidate in tuple(runners[pair].items()):
                 _, candidate_result = await anext(candidate)
+                state = candidate_rounds.states[pair, sid]
+                if (signal := state.get("first_signal")) is not None and signal[0] == timestamp:
+                    selection.first_signals[sid] = signal[1]
                 if candidate_result is not None:
                     del runners[pair][sid]
                     if audit is not None:
                         audit.append(_candidate_orders(pair, game, sid, candidate_result))
         next_timestamp, result = await anext(frames)
+        if selection is not None:
+            selection.first_signals.clear()
         if result is None:
             heappush(next_frames, (next_timestamp, pair, frames))
         else:
@@ -2051,6 +2145,7 @@ def _export_logged_paper_audit(path, output):
         "Paper market fees: ": "market_fees",
         MARKET_FRAME_MARKER: "market_frame",
         "Binding decision failed: ": "decision_error",
+        "Match decision: ": "match_decision",
     }
     count = 0
     with _open_text(path) as source, output.open("w") as target:
@@ -2081,6 +2176,10 @@ def _export_logged_paper_audit(path, output):
 async def _main(args) -> int:
     config = json.loads(args.config.read_text())
     catalog = _load_pair_catalog(args.pair_catalog) if args.pair_catalog else {}
+    tournament_names = {
+        pair: (row.get("tournament_stage") or {}).get("tournament")
+        for pair, row in catalog.items()
+    }
     selected_pairs = {
         f"Tennis|{value}" if not value.startswith("Tennis|") else value for value in args.pair
     }
@@ -2136,6 +2235,10 @@ async def _main(args) -> int:
         dynamic_results = await _replay_dynamic(
             inputs, registry, outcomes, trades, market_frames=market_frames,
             trend_prices=trend_prices, fees=fees, audit=decision_audit,
+            tournament_stages=_load_tournament_stages(args.log) if (
+                registry.has_stage_decisions or registry.has_match_decisions
+            ) else None,
+            tournament_names=tournament_names,
         )
     rows = []
     for pair, replay_args in inputs.items():
@@ -2145,9 +2248,10 @@ async def _main(args) -> int:
             result = await _replay_pair(
                 *replay_args, pair_trades=trades.get(pair, ()), pair_market_frames=market_frames.get(pair, ()),
                 trend_prices=trend_prices.get(pair, ()),
+                tournament_name=tournament_names.get(pair),
             )
         else:
-            result = await _replay_pair(*replay_args)
+            result = await _replay_pair(*replay_args, tournament_name=tournament_names.get(pair))
         all_orders, denials, positions, balance, final_price_state = result
         pair_score_rows = scores.get(pair) or [(None, "", "", "")]
         final_score = pair_score_rows[-1][1]

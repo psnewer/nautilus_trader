@@ -15,11 +15,48 @@ from scripts.arbitrage_audit.replay_strategy_log import _Portfolio
 from scripts.arbitrage_audit.replay_strategy_log import _parse_log
 from scripts.arbitrage_audit.replay_strategy_log import _parse_start_price_change
 from scripts.arbitrage_audit.replay_strategy_log import _replay_pair
+from scripts.arbitrage_audit.replay_strategy_log import _Registry
 from scripts.arbitrage_audit.replay_strategy_log import _strategy_risk_config
 from scripts.arbitrage_audit.replay_strategy_log import _trigger_ratio_at_order
+from src.arbitrage.common.tennis_score import tennis_set_games
 from src.arbitrage.strategy.consecutive_triggers import ConsecutiveTriggerStore
 from src.arbitrage.strategy.consecutive_triggers import TriggerObservation
 from src.arbitrage.strategy.consecutive_triggers import score_key
+from src.arbitrage.strategy.actions.serve_gate import ServeGateAction
+from src.arbitrage.strategy.condition import EvalContext
+
+
+@pytest.mark.asyncio
+async def test_replay_serve_gate_can_resolve_both_sides():
+    pair = "Tennis|Home|Away"
+    cache = _Cache("atp")
+    cache.set_books([
+        {"venue": "POLYMARKET", "outcome": "yes", "best_bid": 0.28, "best_ask": 0.29},
+        {"venue": "POLYMARKET", "outcome": "no", "best_bid": 0.71, "best_ask": 0.72},
+    ])
+    ctx = EvalContext(
+        pair_id=pair,
+        cache=cache,
+        pair_registry=_Registry(pair, 1),
+        sports_store=SimpleNamespace(get=lambda _: SimpleNamespace(first_serve="away", score="1-2")),
+    )
+    ctx.scratch["legs"] = [
+        {"instrument_id": "pmyes.POLYMARKET"},
+        {"instrument_id": "pmno.POLYMARKET"},
+    ]
+
+    await ServeGateAction(serve=False).execute(ctx)
+
+    assert ctx.scratch["legs"] == [{"instrument_id": "pmno.POLYMARKET"}]
+
+
+def test_replay_next_gen_uses_short_sets_with_atp_binding():
+    pair = "Tennis|Home|Away"
+    cache = _Cache("atp", "Next Gen ATP Finals")
+    cache.set_books([{"venue": "ORBITEXCH", "outcome": "yes", "best_bid": 0.48, "best_ask": 0.49}])
+
+    assert tennis_set_games(cache, _Registry(pair, 1), pair) == 4
+    assert cache.instrument("oeyes.ORBITEXCH").info["competition_raw"] == "atp"
 
 
 def test_replay_resolves_risk_for_selected_strategy():
@@ -287,14 +324,17 @@ async def test_recovery_order_keeps_production_profit_gate_exception() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dynamic_replay_orders_frames_across_matches_before_applying_result(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stage_mode", [False, True])
+async def test_dynamic_replay_orders_frames_across_matches_before_applying_result(tmp_path, monkeypatch, stage_mode):
     from scripts.arbitrage_audit.replay_strategy_log import _load_match_outcomes
+    from scripts.arbitrage_audit.replay_strategy_log import _load_tournament_stages
     from scripts.arbitrage_audit.replay_strategy_log import _replay_dynamic
     from src.arbitrage.strategy import registry as registry_module
     from src.arbitrage.strategy.bool_expr import AndExpr
     from src.arbitrage.strategy.bool_expr import OrExpr
     from src.arbitrage.strategy.condition import Action
     from src.arbitrage.strategy.condition import Condition
+    from src.arbitrage.strategy.enjure import POST, PRE, START
     from src.arbitrage.strategy.registry import BindingDecision
     from src.arbitrage.strategy.registry import Strategy
     from src.arbitrage.strategy.registry import StrategyRegistry
@@ -304,7 +344,11 @@ async def test_dynamic_replay_orders_frames_across_matches_before_applying_resul
         "2026-12-12T09:00:00.000000002Z [INFO] Match outcome confirmed: game=999 "
         "winner=away source=FLASHSCORE event_id=e1 scopes=(('finished', 'ATP', 'Tennis'),)\n"
     )
-    log.write_text(line + line)
+    stage_line = (
+        "2026-12-12T09:00:00.000000002Z [INFO] PM discovery: Flashscore round game=100 "
+        "{'stage': 'main_later'}\n"
+    )
+    log.write_text(line + line + stage_line)
     outcomes = _load_match_outcomes(log)
     assert len(outcomes) == 1
     timestamp = outcomes[0].ts_event
@@ -318,20 +362,25 @@ async def test_dynamic_replay_orders_frames_across_matches_before_applying_resul
             seen.append((ctx.pair_id, self.label))
 
     registry = StrategyRegistry()
-    for label in ("old", "new"):
+    labels = (PRE, POST, START) if stage_mode else ("old", "new")
+    for index, label in enumerate(labels):
         definition = Strategy(
             "sport:Tennis", Condition(self_hits=AndExpr(), actions=[RecordStrategy(label)]),
             Condition(self_hits=OrExpr()),
             metadata={"id": label},
         )
         registry.add_definition(definition)
-        if label == "old":
+        if index == 0:
             registry.register_sport("Tennis", definition)
     monkeypatch.setitem(
         registry_module._DECISIONS, "switch",
         BindingDecision(lambda params, ids: {}, lambda result, active, data, params: ("new", data)),
     )
-    registry.configure_decision("sport:Tennis", "old", {"type": "switch"})
+    spec = (
+        {"type": "enjure", "params": {"strategy_ids": list(labels), "share": 5}}
+        if stage_mode else {"type": "switch"}
+    )
+    registry.configure_decision("sport:Tennis", labels[0], spec)
 
     config = {"arbitrage": {"share": 5.0, "max_leg_share": 5.0, "fx": 1.0}}
     inputs = {
@@ -344,7 +393,69 @@ async def test_dynamic_replay_orders_frames_across_matches_before_applying_resul
             [], [], [], [], set(), {}, config, "ATP",
         ),
     }
-    results = await _replay_dynamic(inputs, registry, outcomes)
+    audit = []
+    results = await _replay_dynamic(
+        inputs, registry, outcomes, audit=audit, tournament_stages=_load_tournament_stages(log),
+    )
 
     assert set(results) == set(inputs)
-    assert seen == [("Tennis|C|D", "old"), ("Tennis|A|B", "new")]
+    if stage_mode:
+        routes = [record for record in audit if record.get("kind") == "route"]
+        assert [(record["pair_id"], record["strategy_id"]) for record in routes] == [
+            ("Tennis|C|D", PRE), ("Tennis|A|B", START),
+        ]
+    else:
+        assert seen == [("Tennis|C|D", "old"), ("Tennis|A|B", "new")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [
+    "player_recent_revert", "first_frame_market_profit", "first_frame_signal_profit",
+])
+async def test_match_decision_replay_uses_settled_paper_and_locks_next_match(kind):
+    from scripts.arbitrage_audit.replay_strategy_log import _replay_dynamic
+    from src.arbitrage.matching.events import MatchOutcome
+    from src.arbitrage.strategy.bool_expr import AndExpr
+    from src.arbitrage.strategy.bool_expr import OrExpr
+    from src.arbitrage.strategy.condition import Action
+    from src.arbitrage.strategy.condition import Condition
+    from src.arbitrage.strategy.execution_plan import ExecutionPlan
+    from src.arbitrage.strategy.execution_plan import PreparedOrder
+    from src.arbitrage.strategy.registry import Strategy
+    from src.arbitrage.strategy.registry import StrategyRegistry
+
+    class Buy(Action):
+        async def execute(self, ctx):
+            if not ctx.cache.orders():
+                ctx.scratch["execution_plan"] = ExecutionPlan.submit(ctx.pair_id, [PreparedOrder(
+                    spec={"instrument_id": "pmyes.POLYMARKET", "side": "BUY", "price": 0.5, "qty": 5},
+                    venue="POLYMARKET", role="yes",
+                )])
+
+    registry = StrategyRegistry()
+    idle = Strategy("", Condition(self_hits=OrExpr()), Condition(self_hits=OrExpr()), metadata={"id": "idle"})
+    buy = Strategy("", Condition(self_hits=AndExpr(), actions=[Buy()]),
+                   Condition(self_hits=OrExpr()), metadata={"id": "buy"})
+    registry.add_definition(idle)
+    registry.add_definition(buy)
+    registry.register_sport("Tennis", idle)
+    registry.configure_decision(
+        "sport:Tennis", "idle", {"type": kind, "params": {"strategy_ids": ["idle", "buy"]}}, pacify=True,
+    )
+
+    book = repr([{"venue": "POLYMARKET", "outcome": "yes", "best_bid": 0.35, "best_ask": 0.4}])
+    config = {"arbitrage": {"share": 5.0, "max_leg_share": 5.0, "fx": 1.0}}
+    first, second = "Tennis|A|B", "Tennis|A|C"
+    inputs = {
+        first: (first, 1, {100: ("OrderBookDeltas", book)}, [],
+                [(99, "IN_PLAY", "PMSPORTS")], [], [], set(), {}, config, "atp"),
+        second: (second, 2, {300: ("OrderBookDeltas", book), 310: ("OrderBookDeltas", book)}, [],
+                 [(299, "IN_PLAY", "PMSPORTS")], [], [], set(), {}, config, "atp"),
+    }
+    winner = "away" if kind == "player_recent_revert" else "home"
+    audit = []
+    await _replay_dynamic(
+        inputs, registry, [MatchOutcome(1, winner, "FLASHSCORE", 200, ((first, "atp", "Tennis"),))],
+        audit=audit,
+    )
+    assert [(r["game_id"], r["strategy_id"]) for r in audit if r["kind"] == "route"] == [(1, "idle"), (2, "buy")]

@@ -387,11 +387,13 @@ Flashscore live record 的 `WC` 是当前局发球方（`1=home`、`2=away`）�
 这两类快照的首局发球方反推。已有的首局发球方仍由 Store 继承，映射和阶段通知继续处理。
 对每个可推断的赛事，每轮同时记录原始 `WC`、Flashscore 盘分、PMS 当前盘分、
 本轮反推值、Store 已保存值与校验结果；Store 已有 `first_serve` 时本轮只观测、不覆盖。
-AB=2 的有效 `first_serve` 写入先于本轮阶段通知，使 Strategy 被 score 通道唤醒时已可读取最新附件。
+AB=2 的有效 `first_serve` 写入先于本轮阶段通知，使 Strategy 被 score 通道唤醒时已可读取最新附件。Discovery 单独允许解析 `AB=1, AC=1`，复用姓名匹配查询签表轮次，见 [Discovery §3.2.1](../discovery/architecture.md#321-pm-网球单打轮次补充2026-12-25-已实现)。Matching 的 phase 输入沿用默认过滤。
 
 #### 4.5.1 比赛结果通知（2026-12-12，已实现）
 
 Matching 在清理 pair 前保存结果路由所需的 `game_id`、各 pair 的 scope 信息，以及已匹配的赛事标识。`arbitrage.match_outcome` 上的 `MatchOutcome` 包含 `game_id`、`winner=home|away`、来源、观察时间和用于绑定匹配的 `pair_id/competition/sport` 快照。策略消费事件中的 scope 快照，清理后仍可定位绑定。
+
+启用按阶段的 `enjure` 时，Router 在接收终场事件后从 PM instrument 补充可选的 `tournament_stage`，再交给 Paper。
 
 结果的发布条件是已确认终场且胜方明确。Flashscore 使用 §4.5 已校验的终场细分状态，结合有效的 `AZ=1/2` 与已同向映射的 `AE/AF` 得到胜方。PMS 的 `ended=true` 提供终场证据，残缺比分和退赛时的领先比分均跳过胜方推断。比赛结果描述赛事胜方，PM 最终市场兑付保留在结算路径中。
 
