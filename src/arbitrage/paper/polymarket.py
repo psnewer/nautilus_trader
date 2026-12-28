@@ -644,13 +644,20 @@ class PolymarketPaperExchange:
                     self._pending_trade_events[order_id] = trade
         finally:
             await self._release_market_placement(token_id)
+        self._schedule_after_place(order_id)
+        return {"success": True, "orderID": order_id, "status": "live"}
+
+    def _schedule_after_place(self, order_id: str) -> None:
         task = asyncio.create_task(self._after_place(order_id))
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
-        return {"success": True, "orderID": order_id, "status": "live"}
 
     async def _after_place(self, order_id: str) -> None:
         await asyncio.sleep(0.01)  # 让 HTTP 回执先建立 venue_order_id 映射。
+        await self.complete_placement(order_id)
+
+    async def complete_placement(self, order_id: str) -> None:
+        """发送本次提交的通知并撤销未成交的即时订单。"""
         order = self.store.order(order_id)
         if order is None:
             return

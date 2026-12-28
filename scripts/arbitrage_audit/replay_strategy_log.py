@@ -731,8 +731,20 @@ class _ReplayPaperExchange(PolymarketPaperExchange):
     def __init__(self, config, store, condition_id: str, fees=None) -> None:
         super().__init__(config, store)
         self._condition_id = condition_id
-        self.events = []
         self.fees = fees or {}
+        self.changed_orders: dict[str, dict | None] = {}
+
+    def _fill_order(self, order, taker_price, *, immediate):
+        trade = super()._fill_order(order, taker_price, immediate=immediate)
+        if trade is not None:
+            self.changed_orders[str(order["id"])] = trade
+        return trade
+
+    async def cancel(self, order_id: str) -> bool:
+        canceled = await super().cancel(order_id)
+        if canceled:
+            self.changed_orders[order_id] = None
+        return canceled
 
     def _fill_commission(self, order, price, *, immediate):
         if not immediate:
@@ -753,7 +765,11 @@ class _ReplayPaperExchange(PolymarketPaperExchange):
         return None
 
     async def broadcast(self, payload) -> None:
-        self.events.append(payload)
+        return None
+
+    def _schedule_after_place(self, order_id: str) -> None:
+        # 回放在登记提交回执后主动完成后处理。
+        return None
 
 
 class _PaperReplay:
@@ -771,6 +787,7 @@ class _PaperReplay:
         self._starting_balance = float(starting_balance)
         self._sequence = 0
         self._venue_order_by_client: dict[str, str] = {}
+        self._orders_by_venue: dict[str, _Order] = {}
         self._opening_order_by_token: dict[str, str] = {}
 
     def outcome_exposures(
@@ -889,10 +906,13 @@ class _PaperReplay:
                 return [_denial(
                     timestamp, event, score, period, phase, source_tree, profit_reason, specs,
                 )]
+        accepted_ids = []
+        denials = []
         for prepared in plan.orders:
             spec = prepared.spec
             if str(prepared.venue).upper() != "POLYMARKET":
-                return [_denial(timestamp, event, score, period, phase, source_tree, "non_pm_unsupported", specs)]
+                denials.append(_denial(timestamp, event, score, period, phase, source_tree, "non_pm_unsupported", specs))
+                break
             client_order_id = self.next_client_order_id()
             response = await self.exchange.place(
                 _paper_payload(
@@ -906,7 +926,7 @@ class _PaperReplay:
                 ),
             )
             if not response.get("success"):
-                return [_denial(
+                denials.append(_denial(
                     timestamp,
                     event,
                     score,
@@ -915,8 +935,10 @@ class _PaperReplay:
                     source_tree,
                     str(response.get("errorMsg") or "paper_rejected"),
                     specs,
-                )]
+                ))
+                break
             venue_order_id = str(response["orderID"])
+            accepted_ids.append(venue_order_id)
             self._venue_order_by_client[client_order_id] = venue_order_id
             self.store.update_order_metadata(
                 venue_order_id,
@@ -934,29 +956,32 @@ class _PaperReplay:
                     "ts_submitted_ns": timestamp,
                 },
             )
-            cache.add_order(
-                _Order(
-                    client_order_id=client_order_id,
-                    instrument_id=str(spec["instrument_id"]),
-                    side=str(spec["side"]).upper(),
-                    price=float(spec["price"]),
-                    quantity=float(spec["qty"]),
-                    venue="POLYMARKET",
-                    role=str(prepared.role).lower(),
-                    tags=_order_tags(spec, score, timestamp),
-                    ts_submitted=timestamp,
-                    position_id=str(spec["position_id"]) if spec.get("position_id") else None,
-                    submit_score=score,
-                    submit_period=period,
-                    submit_phase=phase,
-                    submit_event=event,
-                    trigger_ratio=trigger_ratio,
-                    source_tree=source_tree,
-                ),
+            order = _Order(
+                client_order_id=client_order_id,
+                instrument_id=str(spec["instrument_id"]),
+                side=str(spec["side"]).upper(),
+                price=float(spec["price"]),
+                quantity=float(spec["qty"]),
+                venue="POLYMARKET",
+                role=str(prepared.role).lower(),
+                tags=_order_tags(spec, score, timestamp),
+                ts_submitted=timestamp,
+                position_id=str(spec["position_id"]) if spec.get("position_id") else None,
+                submit_score=score,
+                submit_period=period,
+                submit_phase=phase,
+                submit_event=event,
+                trigger_ratio=trigger_ratio,
+                source_tree=source_tree,
             )
-        await asyncio.sleep(0.02)
-        self.sync_cache(cache, timestamp, score, period)
-        return []
+            cache.add_order(order)
+            self._orders_by_venue[venue_order_id] = order
+            self.exchange.changed_orders.setdefault(venue_order_id, None)
+        for venue_order_id in accepted_ids:
+            await self.exchange.complete_placement(venue_order_id)
+        if accepted_ids:
+            self.sync_cache(cache, timestamp, score, period)
+        return denials
 
     async def cancel(self, plan, cache: _Cache, timestamp: int, score: str, period: str) -> None:
         selected = set(plan.cancel_order_ids)
@@ -974,39 +999,30 @@ class _PaperReplay:
         self.sync_cache(cache, timestamp, score, period)
 
     def sync_cache(self, cache: _Cache, timestamp: int, score: str, period: str) -> None:
-        previously_open = {
-            str(position.instrument_id)
-            for position in cache.positions_open()
-        }
-        rows = {str(row.get("client_order_id") or ""): row for row in self.store.orders()}
-        trades = {}
-        for trade in self.store.trades():
-            taker_order_id = str(trade.get("taker_order_id") or "")
-            if taker_order_id:
-                trades[taker_order_id] = trade
-            for maker in trade.get("maker_orders") or ():
-                maker_order_id = str(maker.get("order_id") or "")
-                if maker_order_id:
-                    trades[maker_order_id] = trade
-        for order in cache.orders():
-            row = rows.get(order.client_order_id)
-            if row is None:
-                continue
+        changes = self.exchange.changed_orders
+        if not changes:
+            return
+        filled = any(trade is not None for trade in changes.values())
+        # 保留原缓存顺序。同一帧多笔开仓时，仓位的开仓订单归属不随撮合顺序改变。
+        tracked_changes = changes.keys() & self._orders_by_venue.keys()
+        for venue_order_id in sorted(tracked_changes, key=lambda oid: self._orders_by_venue[oid].client_order_id):
+            order = self._orders_by_venue[venue_order_id]
+            row = self.store.order(venue_order_id)
             old_status = order.status
-            order.status = {"LIVE": "OPEN", "MATCHED": "FILLED"}.get(
-                str(row["status"]),
-                str(row["status"]),
-            )
+            order.status = {"LIVE": "OPEN", "MATCHED": "FILLED"}.get(row["status"], row["status"])
             order.filled_qty = float(row["size_matched"])
             if old_status != "FILLED" and order.status == "FILLED":
-                trade = trades.get(str(row["id"])) or {}
+                trade = changes[venue_order_id]
                 order.fill_ts_ns = timestamp
-                order.fill_price = float(trade.get("price") or order.price)
+                order.fill_price = float(trade["price"])
                 order.fill_fee = float(trade.get("commission", 0.0))
                 order.fill_score = score
                 order.fill_period = period
-                if order.side == "BUY" and order.instrument_id not in previously_open:
+                if order.side == "BUY" and order.instrument_id not in cache._positions:
                     self._opening_order_by_token[order.instrument_id] = order.client_order_id
+        changes.clear()
+        if not filled:
+            return
         positions = {}
         for row in self.store.positions():
             instrument_id = str(row["token_id"])

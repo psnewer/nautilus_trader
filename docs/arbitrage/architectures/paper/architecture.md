@@ -213,6 +213,7 @@ reconcile。仅有这条路径实际执行后，
 - 在线 Paper 写出接单、撤单、成交、市场费率及逐市场结算记录。`Paper decision input:` 记录结算后的候选统计、当前轮次及该场进入轮次时的现金流基线。`Paper decision result:` 记录本轮决策前后的策略 ID 和 `enjure` 命中的规则，即使策略保留也记录。Router 的评估日志另含当时实际路由到的策略及接管状态。
 - `replay_strategy_log.py --export-logged-paper-audit <输出.jsonl>` 按原日志顺序提取在线记录。用不同配置重新模拟时，按历史事件运行各候选，终场按胜负及含费现金流入账，复用在线 Paper 的轮次统计，再用快照调用 decision。可用 `--decision-audit <输出.json>` 保存候选订单、结算和决策记录。
 - 离线候选回放支持 `runtime_prior=false`，沿用逐市场独立余额，以日志盘口、公开成交与比分近似撮合。线上各策略跨场共用账户余额，因此离线无法复现跨场资金占用。依次从市场日志、pair catalog 的 `taker_fee_rate`、显式 `--assume-pm-taker-fee` 取 PM 费率。即时成交缺少费率或日志中费率变化时停止。接管仅作用于所选策略的回放账本，独立候选仍按各自策略模拟，参见 [策略接管](../strategy/architecture.md#配置-switch_strategy-时的换策)。订单成交终态树暂不支持。
+- 离线提交先取得模拟接单结果并登记订单 ID，再按提交顺序应用本批已接单的后处理，最后同步策略缓存。即时成交由提交时的盘口决定。未成交的 IOC/FAK/FOK 在推进历史帧前撤销，GTC 挂单由后续行情驱动。批内后续订单被拒时仍完成前面已接单的后处理。策略缓存按订单接单、成交、撤销的变更更新，只有成交时重读仓位。
 - 网球回放的二元报价以 `yes/home`、`no/away` 构建 instrument，使 `serve_gate` 能用日志重建的首局发球方和比分判断当前发球方。比赛目录的赛事名随 instrument 供计分规则读取，PM 分类继续用于 binding。
 
 ### 8.2 公开成交触发模拟挂单（2026-12-18，已实现）

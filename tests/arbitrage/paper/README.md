@@ -1,5 +1,7 @@
 # Paper execution 测试
 
+- **paper-replay-submit**。输入可立即成交的 GTC、后续触价的 GTC，以及未触价的 IOC/FAK/FOK。核对成交时间和价格，并验证后腿因余额不足被拒时，已接单的前腿仍在推进历史帧前撤销。见 `test_replay_completes_submission_before_next_frame`。
+
 - **paper-match-decision**。将首轮评估送入忙碌队列，分别让两个候选生成买单和空计划，验证只回传一次且买单只模拟提交一次。离线回放再验证先结算、后选策及整场路由。验收见 `test_paper_reports_first_frame_plans_with_and_without_buy` 和 `test_match_decision_replay_uses_settled_paper_and_locks_next_match`。
 
 - **paper-parallel-1**。在同一场上绑定 A/B，分别以两种 `runtime_prior` 运行，切换实盘策略并重复输入一条实盘成交。分别让 B 在已有模拟持仓和仅有模拟挂单时切入实盘，验证清空前只计模拟、清空后只纳入后续实盘成交。同时核对终场释放仓位及含手续费盈亏。验收见 `test_parallel_paper_fans_out_switches_source_and_settles`。

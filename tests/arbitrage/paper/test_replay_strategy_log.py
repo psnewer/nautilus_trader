@@ -459,3 +459,49 @@ async def test_match_decision_replay_uses_settled_paper_and_locks_next_match(kin
         audit=audit,
     )
     assert [(r["game_id"], r["strategy_id"]) for r in audit if r["kind"] == "route"] == [(1, "idle"), (2, "buy")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("limits", "tif", "statuses", "denial"), [
+    ((0.50,), "GTC", ("FILLED",), None),
+    ((0.35,), "GTC", ("OPEN",), None),
+    ((0.35,), "IOC", ("CANCELED",), None),
+    ((0.35,), "FAK", ("CANCELED",), None),
+    ((0.35,), "FOK", ("CANCELED",), None),
+    ((0.35, 0.50), "IOC", ("CANCELED",), "insufficient paper balance"),
+])
+async def test_replay_completes_submission_before_next_frame(limits, tif, statuses, denial):
+    from src.arbitrage.strategy.execution_plan import ExecutionPlan
+    from src.arbitrage.strategy.execution_plan import PreparedOrder
+
+    pair = "Tennis|A|B"
+    token = "pmyes.POLYMARKET"
+    paper = _PaperReplay(pair, 3.0 if denial else 100.0)
+    cache = _Cache("atp")
+    cache.set_books([{"venue": "POLYMARKET", "outcome": "yes", "best_bid": 0.38, "best_ask": 0.40}])
+    try:
+        await paper.feed(cache, 100, "1-0", "S1")
+        plan = ExecutionPlan.submit(pair, [
+            PreparedOrder(
+                spec={"instrument_id": token, "side": "BUY", "price": price, "qty": 5, "time_in_force": tif},
+                venue="POLYMARKET", role="yes",
+            )
+            for price in limits
+        ])
+        denials = await paper.submit(
+            plan, source_tree="arbitrage", cache=cache, risk_config={}, share=5,
+            timestamp=110, event="OrderBookDeltas", score="1-0", period="S1", phase="IN_PLAY", trigger_ratio="",
+        )
+        assert [item["reason"] for item in denials] == ([denial] if denial else [])
+        assert tuple(order.status for order in cache.orders()) == statuses
+        assert not paper.exchange._background_tasks
+        if statuses == ("FILLED",):
+            order = cache.orders()[0]
+            assert order.fill_ts_ns == 110
+            assert order.fill_price == 0.40
+        if statuses == ("OPEN",):
+            await paper.feed_market_frame(cache, {"ts_processed": 120, "books": [("yes", 0.34, 0.35)]}, "1-1", "S1")
+            order = cache.orders()[0]
+            assert (order.status, order.fill_ts_ns, order.fill_price) == ("FILLED", 120, 0.35)
+    finally:
+        await paper.close()
