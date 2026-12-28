@@ -1,5 +1,7 @@
 # Paper execution 测试
 
+- **paper-nt-public-trade**。两套执行分别输入先成交后撤单、先撤单后成交，以及更新盘口之后才抵达的有效成交。核对成交量、余额和订单终态。再验证旧成交无法撮合后来生效的订单。见 `test_online_paper_and_nt_trade_cancel_order` 和 `test_nt_trade_does_not_fill_an_order_newer_than_the_trade`。
+
 - **paper-replay-submit**。输入可立即成交的 GTC、后续触价的 GTC，以及未触价的 IOC/FAK/FOK。核对成交时间和价格，并验证后腿因余额不足被拒时，已接单的前腿仍在推进历史帧前撤销。见 `test_replay_completes_submission_before_next_frame`。
 
 - **paper-match-decision**。将首轮评估送入忙碌队列，分别让两个候选生成买单和空计划，验证只回传一次且买单只模拟提交一次。离线回放用两种撮合后端分别验证先结算、后选策及整场路由。验收见 `test_paper_reports_first_frame_plans_with_and_without_buy` 和 `test_match_decision_replay_uses_settled_paper_and_locks_next_match`。

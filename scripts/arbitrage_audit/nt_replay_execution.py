@@ -14,18 +14,16 @@ from nautilus_trader.model.data import CustomData
 from nautilus_trader.model.data import DataType
 from nautilus_trader.model.data import InstrumentClose
 from nautilus_trader.model.data import QuoteTick
-from nautilus_trader.model.data import TradeTick
 from nautilus_trader.model.enums import AccountType
-from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.enums import AssetClass
 from nautilus_trader.model.enums import InstrumentCloseType
+from nautilus_trader.model.enums import LiquiditySide
 from nautilus_trader.model.enums import OmsType
 from nautilus_trader.model.enums import OrderSide
 from nautilus_trader.model.enums import TimeInForce
 from nautilus_trader.model.identifiers import ClientId
 from nautilus_trader.model.identifiers import ClientOrderId
 from nautilus_trader.model.identifiers import InstrumentId
-from nautilus_trader.model.identifiers import TradeId
 from nautilus_trader.model.instruments import BinaryOption
 from nautilus_trader.model.objects import Money
 from nautilus_trader.model.objects import Price
@@ -33,6 +31,7 @@ from nautilus_trader.model.objects import Quantity
 from nautilus_trader.trading.strategy import Strategy
 from scripts.arbitrage_audit import replay_strategy_log as replay
 from src.arbitrage.paper.nt_fee import PolymarketBacktestFee
+from src.arbitrage.paper.polymarket import PolymarketPaperExchange
 from src.arbitrage.risk.portfolio import OutcomeExposure
 
 
@@ -163,16 +162,25 @@ class NativeReplayExecution:
     def feed_trade(self, cache, frame, score, period):
         timestamp = frame["ts_processed"]
         self._advance(timestamp)
-        for index, tick in enumerate(frame["ticks"]):
-            side = {"home": "yes", "away": "no"}.get(tick["outcome"], tick["outcome"])
-            if side not in self.sides:
+        ticks = {
+            replay.INSTRUMENT_IDS["POLYMARKET", side]: tick
+            for tick in frame["ticks"]
+            if (side := {"home": "yes", "away": "no"}.get(tick["outcome"], tick["outcome"])) in self.sides
+        }
+        for audit in cache.orders_open():
+            tick = ticks.get(audit.instrument_id)
+            if tick is None:
                 continue
-            self.matcher.process_trade_tick(TradeTick(
-                InstrumentId.from_str(replay.INSTRUMENT_IDS["POLYMARKET", side]),
-                Price(float(tick["price"]), 3), Quantity(1_000_000, 2),
-                AggressorSide[tick["aggressor"]], TradeId(f"{timestamp}-{index}"),
-                frame["ts_event"], timestamp,
-            ))
+            order = self.native_orders[audit.client_order_id]
+            if not PolymarketPaperExchange.public_trade_crosses(
+                audit.side, order.time_in_force.name, audit.price, float(tick["price"]),
+                tick["aggressor"] == "BUYER", audit.ts_submitted, frame["ts_event"], frame["ts_received"],
+            ):
+                continue
+            # 原事件时间用于逐单准入。NT 负责已命中订单的成交、手续费和仓位。
+            self.matcher.get_matching_engine(order.instrument_id).apply_fills(
+                order, [(order.price, order.leaves_qty)], LiquiditySide.MAKER,
+            )
         self._sync(cache, timestamp, score, period)
 
     def outcome_exposures(self, _pair_id, _account_id=None, include_realized_pnl=True):

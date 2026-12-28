@@ -432,3 +432,115 @@ async def test_paper_reports_first_frame_plans_with_and_without_buy():
     assert len(paper.accounts["buy"].matches[pair].orders) == 1
     for account in paper.accounts.values():
         await account.exchange.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("trade_first", "late"), [(True, False), (False, False), (True, True)])
+async def test_online_paper_and_nt_trade_cancel_order(trade_first, late):
+    from scripts.arbitrage_audit.nt_replay_execution import NativeReplayExecution
+    from scripts.arbitrage_audit.replay_strategy_log import _Cache
+
+    pair, game = "Tennis|A|B", 42
+    token = "pmyes.POLYMARKET"
+    info = pm_instrument("ATP", "home")
+    info_fields = type(info).to_dict(info)
+    info_fields.update(id=token, raw_symbol="pmyes")
+    instrument = type(info).from_dict(info_fields)
+    pairs = PairRegistry()
+    pairs.register(pair, [instrument.id], game_id=game)
+    registry = StrategyRegistry()
+    strategy = Strategy("", Condition(self_hits=AndExpr(), actions=[_BuyOnce(instrument.id, resting=True)]),
+                        Condition(self_hits=OrExpr()), metadata={"id": "test"})
+    registry.add_definition(strategy)
+    registry.register_sport("Tennis", strategy)
+    paper = ParallelPaper(
+        SimpleNamespace(arbitrage_params=ArbitrageParams(), subscribe_trade_ticks=lambda _: None),
+        registry, pairs, PaperExecutionConfig(), lambda: ArbRiskParams(), {}, asyncio.get_running_loop(),
+    )
+    cache = _Cache("atp")
+    cache.set_books([{"venue": "POLYMARKET", "outcome": "yes", "best_bid": 0.37, "best_ask": 0.40}])
+    online_cache = SimpleNamespace(
+        instrument=lambda _: instrument, order_book=lambda _: cache.order_book(token), get=lambda _: None,
+    )
+    start, trade_time = 1_000_000, 2_000_000
+    native = NativeReplayExecution(pair, 10_000, {"*": Decimal(0)}, start, None)
+    try:
+        paper.subscribe_trades(pair)
+        request = EvaluationRequest(pair, "MatchedPair", strategy, "Tennis", "ATP")
+        paper.evaluate(request, online_cache, start)
+        await paper.tasks[game]
+        account = paper.accounts["test"]
+        match = account.matches[pair]
+        await native.feed(cache, start, "", "")
+        order = ExecutionPlan.submit(pair, [PreparedOrder(
+            spec={"instrument_id": token, "side": "BUY", "price": 0.38, "qty": 5}, venue="POLYMARKET", role="yes",
+        )])
+        assert not await native.submit(order, source_tree="arbitrage", cache=cache, risk_config={}, share=5,
+                                       timestamp=start, event="MatchedPair", score="", period="", phase="IN_PLAY",
+                                       trigger_ratio="")
+        cancel = ExecutionPlan.cancel_pair(pair, "对照撤单")
+        event_time = trade_time
+        if late:
+            # 公开成交发生于订单生效后、较新盘口之前，抵达处理队列时盘口已更新。
+            paper.market(pair, online_cache, trade_time - 100_000)
+            await paper.tasks[game]
+            await native.feed(cache, trade_time - 100_000, "", "")
+            event_time = trade_time - 200_000
+        tick = SimpleNamespace(instrument_id=instrument.id, price=0.38, aggressor_side=AggressorSide.SELLER,
+                               ts_init=trade_time, ts_event=event_time)
+
+        async def cancel_both():
+            await account._cancel(match)
+            await native.cancel(cancel, cache, trade_time, "", "")
+
+        if not trade_first:
+            await cancel_both()
+        paper.trade(SimpleNamespace(tick=tick, ticks=(tick,)), online_cache, trade_time)
+        if game in paper.tasks:
+            await paper.tasks[game]
+        native.feed_trade(cache, {"ts_processed": trade_time,
+                                  "ts_event": event_time,
+                                  "ts_received": trade_time,
+                                  "ticks": [{"outcome": "yes", "price": 0.38, "aggressor": "SELLER"}]}, "", "")
+        if trade_first:
+            await cancel_both()
+
+        expected = "FILLED" if trade_first else "CANCELED"
+        online_order = next(iter(match.orders.values()))
+        native_order = cache.orders()[0]
+        assert online_order.status.name == expected
+        assert online_order.filled_qty == (5 if trade_first else 0)
+        assert native_order.status == expected
+        assert native_order.filled_qty == (5 if trade_first else 0)
+        assert account.exchange.store.balance_units() == native.balance_units()
+    finally:
+        await native.close()
+        for account in paper.accounts.values():
+            await account.exchange.stop()
+
+
+@pytest.mark.asyncio
+async def test_nt_trade_does_not_fill_an_order_newer_than_the_trade():
+    from scripts.arbitrage_audit.nt_replay_execution import NativeReplayExecution
+    from scripts.arbitrage_audit.replay_strategy_log import _Cache
+
+    pair, token = "Tennis|A|B", "pmyes.POLYMARKET"
+    cache = _Cache("atp")
+    cache.set_books([{"venue": "POLYMARKET", "outcome": "yes", "best_bid": 0.37, "best_ask": 0.40}])
+    start, submitted, event, received = 1_000_000, 3_000_000, 2_000_000, 4_000_000
+    native = NativeReplayExecution(pair, 10_000, {"*": Decimal(0)}, start, None)
+    try:
+        await native.feed(cache, start, "", "")
+        plan = ExecutionPlan.submit(pair, [PreparedOrder(
+            spec={"instrument_id": token, "side": "BUY", "price": 0.38, "qty": 5}, venue="POLYMARKET", role="yes",
+        )])
+        assert not await native.submit(plan, source_tree="arbitrage", cache=cache, risk_config={}, share=5,
+                                       timestamp=submitted, event="MatchedPair", score="", period="",
+                                       phase="IN_PLAY", trigger_ratio="")
+        native.feed_trade(cache, {
+            "ts_processed": received, "ts_event": event, "ts_received": received,
+            "ticks": [{"outcome": "yes", "price": 0.38, "aggressor": "SELLER"}],
+        }, "", "")
+        assert cache.orders()[0].status == "OPEN"
+    finally:
+        await native.close()
