@@ -81,7 +81,7 @@ class NativeReplayExecution:
 
     def __init__(self, pair, starting_balance, fees, timestamp, outcome):
         self._pair = pair
-        self.starting_balance = starting_balance
+        self._starting_balance = starting_balance
         self.balance = starting_balance
         self.outcome = outcome
         self.settlement_payout = None
@@ -182,7 +182,7 @@ class NativeReplayExecution:
             position = positions.get(replay.INSTRUMENT_IDS["POLYMARKET", side])
             sizes[side] = float(position.quantity) if position is not None else 0.0
             costs[side] = sizes[side] * position.avg_px_open if position is not None else 0.0
-        cash = self.balance - self.starting_balance if include_realized_pnl else -sum(costs.values())
+        cash = self.balance - self._starting_balance if include_realized_pnl else -sum(costs.values())
         return {side: OutcomeExposure(cash + sizes[side], costs["no" if side == "yes" else "yes"])
                 for side in self.sides}
 
@@ -269,6 +269,8 @@ class NativeReplayExecution:
         return round(self.balance * 1_000_000)
 
     async def close(self):
+        if self.engine is None:
+            return
         if self.outcome is not None:
             timestamp = self.outcome.ts_event
             self._advance(timestamp)
@@ -290,3 +292,4 @@ class NativeReplayExecution:
         self._run_clock_marker(self.timestamp)
         self.engine.end()
         self.engine.dispose()
+        self.engine = None

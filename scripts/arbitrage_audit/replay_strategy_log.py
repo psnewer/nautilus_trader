@@ -1612,9 +1612,9 @@ async def _replay_pair_frames(  # noqa: C901
         frames.append((frame["ts_processed"], 31, "paper", (frame["_line"], frame)))
 
     for timestamp, _priority, kind, payload in sorted(frames):
+        yield timestamp, None
         if native_execution and outcome is not None and timestamp >= outcome.ts_event:
             break
-        yield timestamp, None
         if game_selection is not None and game_selection.evicted:
             continue
         if kind == "trend_price":
@@ -1759,7 +1759,7 @@ class _ReplayCandidateRounds(ParallelPaper):
         balance = state["balance"] if "balance" in state else paper.store.balance_units() / 1_000_000
         return Decimal(str(round(balance - paper._starting_balance, 6)))
 
-    def result(self, outcome, competitions_pm, audit):
+    def result(self, outcome, competitions_pm, audit, *, native_execution=False):
         pair_ids = self._game_pairs.pop(outcome.game_id, set())
         profits = defaultdict(Decimal)
         for pair in sorted(pair_ids):
@@ -1767,10 +1767,11 @@ class _ReplayCandidateRounds(ParallelPaper):
                 state = self.states.get((pair, sid))
                 if state is None:
                     continue
-                token = INSTRUMENT_IDS[("POLYMARKET", "yes" if outcome.winner == "home" else "no")]
-                payout = sum(
-                    position.quantity for position in state["cache"].positions_open(token)
-                )
+                if native_execution:
+                    payout = state["paper"].settlement_payout
+                else:
+                    token = INSTRUMENT_IDS[("POLYMARKET", "yes" if outcome.winner == "home" else "no")]
+                    payout = sum(position.quantity for position in state["cache"].positions_open(token))
                 cash = self._cash_flow(pair, sid)
                 profit = cash + Decimal(str(payout))
                 profits[sid] += profit
@@ -1794,6 +1795,7 @@ async def _replay_dynamic(
     inputs, registry, outcomes, trades=None, *, market_frames=None, trend_prices=None, fees=None, audit=None,
     tournament_stages=None,
     tournament_names=None,
+    native_execution=False,
 ):
     """按时间归并评估帧和所有比赛结果，同场的多个 pair 共享保留状态。"""
     game_selections = defaultdict(_ReplayGameSelection)
@@ -1810,8 +1812,13 @@ async def _replay_dynamic(
     def stage_at(game, timestamp):
         known = tournament_stages.get(game)
         return known[1] if known is not None and known[0] <= timestamp else None
+    outcome_by_game = {outcome.game_id: outcome for outcome in outcomes}
     for pair, args in inputs.items():
         game_id = args[1]
+        execution_options = {
+            "native_execution": native_execution,
+            "outcome": outcome_by_game.get(game_id) if native_execution else None,
+        }
         pair_trades = () if trades is None else trades.get(pair, ())
         pair_market_frames = () if market_frames is None else market_frames.get(pair, ())
         pair_trend_prices = () if trend_prices is None else trend_prices.get(pair, ())
@@ -1821,6 +1828,7 @@ async def _replay_dynamic(
             pair_trades=pair_trades, pair_market_frames=pair_market_frames, trend_prices=pair_trend_prices,
             fees=pair_fees, tournament_name=tournament_names.get(pair),
             game_selection=game_selections[game_id] if game_id else None,
+            **execution_options,
             routing_audit=audit if (
                 registry.has_switch_strategies or registry.has_pacify_bindings or registry.has_stage_decisions
             ) else None,
@@ -1843,6 +1851,7 @@ async def _replay_dynamic(
                     pair_market_frames=pair_market_frames, trend_prices=pair_trend_prices,
                     fixed_strategy=definitions[sid], candidate_state=state, fees=pair_fees,
                     tournament_name=tournament_names.get(pair), capture_signal=capture_signal,
+                    **execution_options,
                 )
                 await anext(candidate)
                 runners[pair][sid] = candidate
@@ -1859,7 +1868,11 @@ async def _replay_dynamic(
                 registry.apply_result(outcome, log.error, competitions_pm=pm)
             else:
                 pairs = sorted(candidate_rounds._game_pairs.get(outcome.game_id, ()))
-                records = candidate_rounds.result(outcome, pm, audit)
+                if native_execution:
+                    for pair in pairs:
+                        for sid in candidate_rounds._active_candidates.get(pair, ()):
+                            await candidate_rounds.states[pair, sid]["paper"].close()
+                records = candidate_rounds.result(outcome, pm, audit, native_execution=native_execution)
                 if audit is not None:
                     audit.extend(records)
                 for pair in pairs:
@@ -2250,9 +2263,7 @@ async def _main(args) -> int:
     decision_audit = []
     has_decisions = any(binding.get("decision") is not None for binding in config["strategy"]["bindings"])
     native_execution = getattr(args, "nt_execution", False)
-    if native_execution and has_decisions:
-        raise ValueError("NT 回放目前仅支持固定策略绑定")
-    if native_execution:
+    if native_execution and not has_decisions:
         outcomes = {outcome.game_id: outcome for outcome in _load_match_outcomes(args.log)}
         native_fees = _load_replay_fees(args.log, inputs, catalog, getattr(args, "assume_pm_taker_fee", None))
     if has_decisions:
@@ -2264,7 +2275,7 @@ async def _main(args) -> int:
             raise ValueError("动态选策回放需要 pair catalog 提供每场比赛的 game_id")
         confirmed_winners = {outcome.game_id: outcome.winner for outcome in outcomes}
         fees = None
-        if registry.uses_paper_decisions:
+        if native_execution or registry.uses_paper_decisions:
             if config.get("execution", {}).get("paper", {}).get("runtime_prior", False):
                 raise ValueError("离线候选选策回放仅支持 runtime_prior=false")
             if any(strategy.order_filled_tree is not None for strategy in registry.definitions().values()):
@@ -2276,19 +2287,19 @@ async def _main(args) -> int:
             tournament_stages=_load_tournament_stages(args.log) if (
                 registry.has_stage_decisions or registry.has_match_decisions
             ) else None,
-            tournament_names=tournament_names,
+            tournament_names=tournament_names, native_execution=native_execution,
         )
     rows = []
     for pair, replay_args in inputs.items():
-        if native_execution:
+        if has_decisions:
+            result = dynamic_results[pair]
+        elif native_execution:
             outcome = outcomes.get(game_ids.get(pair))
             result = await _replay_pair(
                 *replay_args, pair_trades=trades.get(pair, ()), pair_market_frames=market_frames.get(pair, ()),
                 trend_prices=trend_prices.get(pair, ()), tournament_name=tournament_names.get(pair),
                 native_execution=True, outcome=outcome, fees=native_fees[pair],
             )
-        elif dynamic_results:
-            result = dynamic_results[pair]
         elif pair in trades or pair in market_frames or pair in trend_prices:
             result = await _replay_pair(
                 *replay_args, pair_trades=trades.get(pair, ()), pair_market_frames=market_frames.get(pair, ()),
@@ -2402,7 +2413,7 @@ def main() -> int:
         action="store_true",
         help="按历史 pair_in_flight 跳过策略树，仍更新价格状态和模拟撮合。默认关闭",
     )
-    parser.add_argument("--nt-execution", action="store_true", help="使用 NT 模拟交易所执行固定策略的 PM 订单")
+    parser.add_argument("--nt-execution", action="store_true", help="使用 NT 模拟交易所执行回放的 PM 订单")
     parser.add_argument("--output", type=Path, help="可选 JSON 输出")
     parser.add_argument("--decision-audit", type=Path, help="候选订单、轮次统计和选策结果 JSON")
     parser.add_argument("--export-logged-paper-audit", type=Path, help="只提取在线 Paper 审计日志到 JSONL")

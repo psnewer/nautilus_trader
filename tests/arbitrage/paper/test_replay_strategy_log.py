@@ -412,7 +412,8 @@ async def test_dynamic_replay_orders_frames_across_matches_before_applying_resul
 @pytest.mark.parametrize("kind", [
     "player_recent_revert", "first_frame_market_profit", "first_frame_signal_profit",
 ])
-async def test_match_decision_replay_uses_settled_paper_and_locks_next_match(kind):
+@pytest.mark.parametrize("native_execution", [False, True])
+async def test_match_decision_replay_uses_settled_paper_and_locks_next_match(kind, native_execution):
     from scripts.arbitrage_audit.replay_strategy_log import _replay_dynamic
     from src.arbitrage.matching.events import MatchOutcome
     from src.arbitrage.strategy.bool_expr import AndExpr
@@ -456,9 +457,11 @@ async def test_match_decision_replay_uses_settled_paper_and_locks_next_match(kin
     audit = []
     await _replay_dynamic(
         inputs, registry, [MatchOutcome(1, winner, "FLASHSCORE", 200, ((first, "atp", "Tennis"),))],
-        audit=audit,
+        audit=audit, native_execution=native_execution, fees={first: {"*": 0}, second: {"*": 0}},
     )
     assert [(r["game_id"], r["strategy_id"]) for r in audit if r["kind"] == "route"] == [(1, "idle"), (2, "buy")]
+    settlement = next(r for r in audit if r["kind"] == "candidate_settlement" and r["strategy_id"] == "buy")
+    assert settlement["profit"] == (-2 if winner == "away" else 3)
 
 
 @pytest.mark.asyncio
