@@ -85,7 +85,7 @@ class FlashscoreRoundDiscovery:
         by_game = {}
         for instrument in instruments:
             info = instrument.info
-            if not info or str(info.get("competition_raw", "")).lower() not in {"atp", "wta"}:
+            if not info or str(info.get("sport", "")).strip().casefold() != "tennis":
                 continue
             game_id = info.get("game_id")
             if game_id is not None and str(game_id).isdigit():

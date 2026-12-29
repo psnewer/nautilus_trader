@@ -252,7 +252,7 @@ class ArbPolymarketInstrumentProvider(PolymarketInstrumentProvider):
             count += await self._load_series(
                 client, str(series_id), competition, comp_raw, sport, ordering,
             )
-        if count and target_comps.intersection({"atp", "wta"}):
+        if count:
             try:
                 resolved = await asyncio.wait_for(
                     self._flashscore_rounds.enrich(client, self.list_all()), timeout=8,

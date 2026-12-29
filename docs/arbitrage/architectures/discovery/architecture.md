@@ -169,9 +169,9 @@ synthetic `BettingInstrument`:
 - `PolymarketSportsDataClient._connect` 首轮 load 后 `_handle_data` 灌 cache,并按
   `update_instruments_interval_mins` 周期重抓;单轮普通异常只 warning,下轮继续。
 
-### 3.2.1 PM 网球单打轮次补充（2026-12-25 已实现）
+### 3.2.1 PM 网球轮次补充（2026-12-29 已扩展到网球项目）
 
-PM Provider 在发现 ATP 或 WTA 单打 instrument 后复用同一个 HTTP 客户端读取 Flashscore 网球赛程。通过现有双方姓名匹配关联 `game_id` 和 Flashscore 比赛 ID；赛前无需比分校验。仅对缺少轮次的已匹配赛事请求 `dr_<ZE>_<ZC>`，按赛事届次和签表 ID 共用缓存，签表尚未公布该场时允许下轮重查。轮次查询整轮最多等待 8 秒。
+PM Provider 在加载 instrument 后，按归一化的 `info["sport"]` 筛选网球场次。存在待补轮次的网球场次时，复用同一个 HTTP 客户端读取 Flashscore 网球赛程。通过现有双方姓名匹配关联 `game_id` 和 Flashscore 比赛 ID；赛前无需比分校验。仅对缺少轮次的已匹配赛事请求 `dr_<ZE>_<ZC>`，按赛事届次和签表 ID 共用缓存，签表尚未公布该场时允许下轮重查。轮次查询整轮最多等待 8 秒。
 
 签表按 `RI` 和 `AA` 关联比赛与列号。先识别资格赛签表，再按 `RN` 列顺序区分资格赛首轮和后续轮次。其余半决赛统一归正赛非第 1、2 轮。正赛决赛独立分组，其余常规正赛按列顺序归类。小组赛归其它。签表里找不到该比赛 ID 时保留缺失字段，下游可按其它处理。
 
