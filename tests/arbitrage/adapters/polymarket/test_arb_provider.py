@@ -6,7 +6,6 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import src.arbitrage.bootstrap as bootstrap
@@ -228,49 +227,6 @@ def test_load_all_async_applies_sport_competition_group():
         bootstrap.reset_arb_context()
 
     assert captured == [("10365", "Tennis", "atp", "Tennis", "home")]
-
-
-def test_itf_only_discovery_requests_tennis_rounds_and_skips_non_tennis(monkeypatch):
-    from nautilus_trader.model.identifiers import InstrumentId
-    from src.arbitrage.discovery.flashscore_rounds import FlashscoreRoundDiscovery
-
-    game_id = (1 << 52) + 1630074
-    tennis = SimpleNamespace(
-        id=InstrumentId.from_str("itf.POLYMARKET"),
-        info={"sport": "Tennis", "competition": "Tennis", "competition_raw": "itf",
-              "game_id": game_id, "home_team": "Aaron Funk", "away_team": "Sam Ryan Ziegann"},
-    )
-    soccer = SimpleNamespace(info={"sport": "Soccer", "competition_raw": "epl", "game_id": 7})
-    rounds = FlashscoreRoundDiscovery()
-    fetch = AsyncMock(side_effect=[
-        "SA÷2¬~ZA÷ITF MEN: M25 Bali¬ZE÷edition1¬ZC÷draw0001¬"
-        "~AA÷match001¬AB÷1¬AC÷1¬AE÷Aaron Funk¬AF÷Sam Ryan Ziegann¬",
-        "RN÷1_1/32-finals|2_1/16-finals¬~RI÷1¬~AA÷match001¬",
-    ])
-    monkeypatch.setattr(rounds, "_fetch", fetch)
-    provider = object.__new__(ArbPolymarketInstrumentProvider)
-    provider._http_client = object()
-    provider._log = MagicMock()
-    provider._fetch_json = AsyncMock(return_value=[{"sport": "itf", "series": "11634"}])
-    provider._load_series = AsyncMock(return_value=1)
-    provider._flashscore_rounds = rounds
-    provider.list_all = lambda: [tennis, soccer]
-
-    bootstrap.prepare_arb_context(
-        target_competitions_by_data_source={"PMSPORTS": ["itf"]},
-        competition_to_sport_by_data_source={"PMSPORTS": {"itf": "Tennis"}},
-    )
-    try:
-        asyncio.run(provider.load_all_async())
-    finally:
-        bootstrap.reset_arb_context()
-
-    assert tennis.info["flashscore_round"]["stage"] == "main_first_two"
-    assert "flashscore_round" not in soccer.info
-    assert [call.args[1] for call in fetch.await_args_list] == ["f_2_0_2_en_1", "dr_edition1_draw0001"]
-    fetch.reset_mock()
-    assert asyncio.run(rounds.enrich(provider._http_client, [soccer])) == {}
-    fetch.assert_not_awaited()
 
 
 # ─── _load_moneyline_market: PM matching info + game_id 写入 ──────────────

@@ -826,3 +826,5 @@ outcome 与比分；回写失败只告警，不改变已接受订单的 ACK/终�
 ## pm-outcome-realized 赛果预记
 
 为当前赛事的获胜仓位和其他赛事仓位发送确认赛果。验证仅本场记录待赎回累计盈亏，手续费沿用 NT 原值，仓位数量仍由 NT 保存。重复赛果和 OPEN 对账不重复累计，CLOSED 对账接替预记值。
+
+**pm-discovery-source**。PM Provider 按 Gamma 系列加载市场。Flashscore 轮次改由独立发现和 Matching 处理，参见 matching-flashscore-oe。

@@ -89,7 +89,7 @@ class MatchEngine:
         candidates: list[tuple[int, int, MatchResult]] = []
         for ai, anchor in enumerate(anchor_events):
             for ti, tradable in enumerate(tradable_events):
-                result = self._pair(anchor, tradable)
+                result = self.score_pair(anchor, tradable)
                 if result.is_valid:
                     candidates.append((ai, ti, result))
         candidates.sort(key=lambda x: (x[2].total_confidence, x[2].total_matched_chars), reverse=True)
@@ -107,7 +107,7 @@ class MatchEngine:
         return results
 
     @staticmethod
-    def _pair(anchor: NormalizedEvent, tradable: NormalizedEvent) -> MatchResult:
+    def score_pair(anchor: NormalizedEvent, tradable: NormalizedEvent) -> MatchResult:
         home_conf, home_chars = _team_confidence(anchor.home_team_normalized, tradable.home_team_normalized)
         away_conf, away_chars = _team_confidence(anchor.away_team_normalized, tradable.away_team_normalized)
         return MatchResult(

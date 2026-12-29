@@ -52,41 +52,58 @@ def map_flashscore_events(
     anchor_events: list[NormalizedEvent],
     flashscore_events: list[FlashscoreEvent],
     engine: MatchEngine,
+    *,
+    alternate_names: dict[int, set[tuple[str, str]]] | None = None,
+    confirmed_ids: dict[int, str] | None = None,
 ) -> dict[int, FlashscoreEvent]:
-    """复用 PM/OE 的同向队名算法，将 PMS ``game_id`` 映射到 Flashscore event ID。"""
-    anchors_by_group: dict[str, list[NormalizedEvent]] = {}
-    for anchor in anchor_events:
-        anchors_by_group.setdefault(anchor.group_key, []).append(anchor)
-
+    """同场各来源各自打分，已有比赛关联按 Flashscore ID 延续。"""
+    alternate_names = alternate_names or {}
+    confirmed_ids = confirmed_ids or {}
+    events_by_id = {event.event_id: event for event in flashscore_events}
     mapped: dict[int, FlashscoreEvent] = {}
-    used_event_ids: set[str] = set()
-    for group_key in sorted(anchors_by_group):
-        anchors = anchors_by_group[group_key]
-        if not anchors:
+    used_event_ids = set(confirmed_ids.values())
+    rankings: dict[int, dict[str, tuple[float, int]]] = {}
+    for anchor in anchor_events:
+        game_id = _anchor_game_id(anchor)
+        if game_id is None:
             continue
-        sport = anchors[0].sport
-        competition = anchors[0].competition
-        candidates = [
-            NormalizedEvent(
-                venue="FLASHSCORE",
-                sport=sport,
-                competition=competition,
-                home_team=event.home_team,
-                away_team=event.away_team,
-                home_team_normalized=normalize_team_name(event.home_team),
-                away_team_normalized=normalize_team_name(event.away_team),
-                legs=[event],
-            )
-            for event in flashscore_events
-            if event.event_id not in used_event_ids
+        if game_id in confirmed_ids:
+            if event := events_by_id.get(confirmed_ids[game_id]):
+                mapped[game_id] = event
+            continue
+        names = {(anchor.home_team, anchor.away_team)} | alternate_names.get(game_id, set())
+        sources = [
+            NormalizedEvent(anchor.venue, anchor.sport, anchor.competition, home, away,
+                            normalize_team_name(home), normalize_team_name(away))
+            for home, away in names
         ]
-        for result in engine.match_events(anchors, candidates, skip_cap=True):
-            game_id = _anchor_game_id(result.anchor_event)
-            event = result.tradable_event.legs[0]
-            if game_id is None or not isinstance(event, FlashscoreEvent):
+        scores = rankings.setdefault(game_id, {})
+        for event in flashscore_events:
+            if event.event_id in used_event_ids:
                 continue
-            mapped[game_id] = event
-            used_event_ids.add(event.event_id)
+            candidate = NormalizedEvent(
+                "FLASHSCORE", anchor.sport, anchor.competition, event.home_team, event.away_team,
+                normalize_team_name(event.home_team), normalize_team_name(event.away_team),
+            )
+            for source in sources:
+                result = engine.score_pair(source, candidate)
+                if result.is_valid:
+                    score = (result.total_confidence, result.total_matched_chars)
+                    scores[event.event_id] = max(score, scores.get(event.event_id, score))
+    # 只接受双方互为唯一最高分的归属，避免同一赛事重复分配。
+    claims: dict[str, list[tuple[tuple[float, int], int]]] = {}
+    for game_id, scores in rankings.items():
+        if scores:
+            best = max(scores.values())
+            for event_id, score in scores.items():
+                if score == best:
+                    claims.setdefault(event_id, []).append((score, game_id))
+    for event_id, entries in claims.items():
+        score, game_id = max(entries)
+        if sum(rank == score for rank, _ in entries) == 1 and sum(
+            rank == score for rank in rankings[game_id].values()
+        ) == 1:
+            mapped[game_id] = events_by_id[event_id]
     return mapped
 
 

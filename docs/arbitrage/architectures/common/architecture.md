@@ -78,6 +78,8 @@ Strategy 记录与 Execution 重算的执行状态基线是 `pair_positions_dige
 
 ## 3. PairRegistry(已落地,#34 / #116 / #127 slice A 补充)
 
+赛事阶段由 Matching 按 `game_id` 登记，供 Strategy 和 Paper 的路由读取，赛事淘汰时清除。
+
 `src/arbitrage/common/pair_registry.py` 是 matching 写、risk/portfolio/strategy/session 读的 pair 映射 registry。语义归属在 matching 组件,common 只承载共享实现。
 
 | API | 用途 |

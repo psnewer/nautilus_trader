@@ -215,7 +215,7 @@ class StrategyRegistry:
 
 利润并列按 `strategy_ids` 顺序取首个。无命中或无可选候选时沿用当前策略。无 Paper 快照时保留当前策略。候选离线回放提供快照，决策审计记录本次命中的规则，具体见 [Paper §8.1](../paper/architecture.md#81-并跑统计与动态选策2026-12-17已实现)。
 
-**`enjure` 按赛事阶段选策（2026-12-26）**。在 `decision.params` 配置正数 `share` 及三个候选 `atp_pre_rebate`、`atp_post_rebate`、`one_with_start`。下表分别简称为 Pre、Post 和 Start。Router 从 [Discovery 轮次](../discovery/architecture.md#321-pm-网球单打轮次补充2026-12-25-已实现) 读取已确认阶段。缺失或未识别归「其它」。每个阶段有自己的选择、选策状态和 Paper 轮次。同一候选继续共用模拟账户。已有挂单、持仓或已按 `pacify` 锁定的场次沿用原策略归属。Paper 用已确认的阶段归属结算。
+**`enjure` 按赛事阶段选策（2026-12-26）**。在 `decision.params` 配置正数 `share` 及三个候选 `atp_pre_rebate`、`atp_post_rebate`、`one_with_start`。下表分别简称为 Pre、Post 和 Start。Router 从 [Matching 登记的比赛状态](../matching/architecture.md) 读取已确认阶段。缺失或未识别归「其它」。每个阶段有自己的选择、选策状态和 Paper 轮次。同一候选继续共用模拟账户。已有挂单、持仓或已按 `pacify` 锁定的场次沿用原策略归属。Paper 用已确认的阶段归属结算。
 
 | 阶段 | 主策略 | 换策规则 |
 |---|---|---|

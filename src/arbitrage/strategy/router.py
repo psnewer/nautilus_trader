@@ -202,14 +202,7 @@ class StrategyRouter(Actor):
         return value
 
     def _tournament_stage(self, pair_id: str) -> str | None:
-        for raw_id in self._pair_registry.instrument_ids_for_pair(pair_id):
-            if venue_id_from_instrument_id(raw_id) == POLYMARKET:
-                instrument = self.cache.instrument(InstrumentId.from_str(str(raw_id)))
-                info = getattr(instrument, "info", None) or {}
-                value = (info.get("flashscore_round") or {}).get("stage")
-                if isinstance(value, str):
-                    return value
-        return None
+        return self._pair_registry.tournament_stage(self._pair_registry.game_id_for_pair(pair_id))
 
     def begin_plan(self, request: EvaluationRequest) -> bool:
         """在计划执行前保留选策快照，覆盖提交到交易所确认之间的窗口。"""

@@ -348,7 +348,7 @@ event 级名称匹配成功后、进入概率校验(§4.2.1)前,按 market 拆 p
 Flashscore 映射刷新；上一轮尚未结束时不并发叠加，也不阻塞正常市场匹配。运行时唯一外部源为
 `https://global.flashscore.ninja/2/x/feed/f_2_0_2_en_1`，每轮只请求一次当日网球 feed；请求显式
 携带昨晚浏览器与次日直连验证一致的 `x-fsign: SW9D1eZo`、Flashscore `Origin/Referer` 和普通
-浏览器 `User-Agent`。解析器接收 `AB=2` 的进行中赛事，以及 `AB=3` 且 `AC` 为 `3`（正常完赛）、`8`（赛中退赛）或 `9`（开赛前弃权）的终场赛事。其余记录跳过，包括 `AC=36` 的比赛中断和缺少 `AC` 的 `AB=3` 记录。LiveScore/SofaScore 请求及 fallback
+浏览器 `User-Agent`。日历也保留 `AB=1/AC=1` 的赛前赛事，赛前只用于匹配和轮次。运行时解析器接收 `AB=2` 的进行中赛事，以及 `AB=3` 且 `AC` 为 `3`（正常完赛）、`8`（赛中退赛）或 `9`（开赛前弃权）的终场赛事。其余记录跳过，包括 `AC=36` 的比赛中断和缺少 `AC` 的 `AB=3` 记录。LiveScore/SofaScore 请求及 fallback
 均已删除，也不为完整姓名逐球员请求 profile feed。
 
 NT `LiveClock` 的 native timer 回调中没有 asyncio running loop，不能在回调内用
@@ -366,13 +366,9 @@ fail-soft 告警，便于区分“未调度、请求失败、映射为零、比�
 故未产生 ExecutionPlan。该记录只证明调度与 Store 写入架构；2026-11-07 换成 Flashscore 后尚未 live 验证，
 不能沿用旧数据源的 live-validated 状态，也不能据此把下游 `serve_gate` 标为 live-validated。
 
-映射继续复用本组件既有 `MatchEngine` 的队名 token 相似度、confidence 排序和一对一贪心分配，
-不另造名称算法。PMSPORTS 的 `home_team/away_team` 与 Flashscore 的 `AE/AF` 必须同向匹配，
-不尝试主客互换；按用户裁定直接使用 day feed 的简写姓名（双打保留原始 `/` 组合），不请求
-`pl_1_<player_id>_0` 球员资料补全姓名。Flashscore
-赛事名与 Provider competition taxonomy 不同，因此候选只在各 anchor
-competition 分组内部参与同一队名算法，赛事名本身不作第二道严格相等门。成功结果以
-`game_id → Flashscore AA event ID` 保存在 Actor 进程内存，下一 tick 可重建。
+Matching 复用同向队名评分。每场独立用 PMS/PM、OE 的双方名字对 Flashscore `AE/AF` 打分，每组都要求双方有效。取同场最高分，依次比较相似度与匹配字符数。同一 Flashscore ID 只归一场，最高分歧义时留空。未注册的场次可用已识别的跨市场候选腿，发布 `MatchedPair` 时用已注册腿再次关联。确认的 Flashscore ID 用于后续比分、发球和赛果，同场淘汰时回收。
+
+[Flashscore Discovery](../discovery/architecture.md#321-flashscore-网球赛事发现2026-12-29-已实现) 提供阶段。Matching 将阶段登记在 PairRegistry 的 `game_id` 状态里。已有签表快照时，阶段在 `MatchedPair` 发布前可用。缺失时允许配对先发布，后续补齐；日志继续以 `Flashscore round game=` 标识记录轮次。
 
 成功映射且已订阅的赛事按 data §3.4.5 写入统一 phase Store 并发布通知。有 PMS 比分历史和暂无比分的赛事均可接收 Flashscore 终场通知，包括此前尚未进入 IN_PLAY 的赛事。进程重启后可按队名重建映射，下一次成功刷新时处理已确认的终场赛事。
 

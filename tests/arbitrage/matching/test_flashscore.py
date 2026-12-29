@@ -155,3 +155,19 @@ def test_first_serve_is_not_inferred_during_active_tiebreak():
 
     assert events["active"].first_serve is None
     assert events["completed"].first_serve == "away"
+
+
+def test_flashscore_uses_highest_valid_pm_or_oe_names_and_rejects_ties():
+    anchor = _anchor(1, "Charlotte CORA--BRUNETON", "Barbora Michalkova")
+    events = parse_flashscore_feed(
+        "SA÷2¬" + _event("hx5jCiDG", "Cora-Bruneton C.", "Michalkova B."),
+    )
+    names = {1: {("Charlotte Cora-Bruneton", "Barbora Michalkova")}}
+    engine = MatchEngine()
+
+    assert map_flashscore_events([anchor], events, engine) == {}
+    assert map_flashscore_events([anchor], events, engine, alternate_names=names) == {1: events[0]}
+    weak = parse_flashscore_feed("SA÷2¬" + _event("weak0001", "Charlotte X.", "Michalkova B."))
+    assert map_flashscore_events([anchor], weak + events, engine, alternate_names=names) == {1: events[0]}
+    other = parse_flashscore_feed("SA÷2¬" + _event("duplicate", "Cora-Bruneton C.", "Michalkova B."))
+    assert map_flashscore_events([anchor], events + other, engine, alternate_names=names) == {}

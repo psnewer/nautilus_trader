@@ -48,6 +48,7 @@ from src.arbitrage.common.tennis_score import tennis_set_complete
 from src.arbitrage.common.tennis_score import tennis_set_games
 from src.arbitrage.common.tennis_score import tennis_tiebreak_at
 from src.arbitrage.common.venues import ORBITEXCH
+from src.arbitrage.common.venues import POLYMARKET
 from src.arbitrage.common.venues import venue_id_from_instrument_id
 from src.arbitrage.matching.engine import MatchEngine
 from src.arbitrage.matching.engine import MatchResult
@@ -58,7 +59,7 @@ from src.arbitrage.matching.events import PairEvicted
 from src.arbitrage.matching.flashscore import FLASHSCORE_FEED_BASE
 from src.arbitrage.matching.flashscore import FLASHSCORE_HEADERS
 from src.arbitrage.matching.flashscore import map_flashscore_events
-from src.arbitrage.matching.flashscore import parse_flashscore_feed
+from src.arbitrage.discovery.flashscore_rounds import FlashscoreDiscovery
 from src.arbitrage.matching.normalizer import events_from_instruments
 
 
@@ -170,6 +171,8 @@ class MarketMatchingActor(Actor):
         self._loop = deps.loop
         self._flashscore_task: Future[None] | None = None
         self._flashscore_event_ids: dict[int, str] = {}
+        self._flashscore_discovery = FlashscoreDiscovery()
+        self._confirmed_flashscore_games: set[int] = set()
 
     # ── 生命周期(#58 slice A:自 timer 触发,替代 InstrumentsRefreshed 订阅)──────
     def on_start(self) -> None:
@@ -216,6 +219,8 @@ class MarketMatchingActor(Actor):
         self._terminal_games.discard(game_id)
         self._result_scopes_by_game.pop(game_id, None)
         self._flashscore_event_ids.pop(game_id, None)
+        self._confirmed_flashscore_games.discard(game_id)
+        self._pair_registry.clear_tournament_stage(game_id)
         pair_ids = self._game_to_pair.pop(game_id, set())
         for pair_id in pair_ids:
             self._evict_pair(pair_id, reason=f"game {game_id} ended")
@@ -357,11 +362,21 @@ class MarketMatchingActor(Actor):
                 if self._game_id_of(instrument) not in self._ended_games
             ]
             anchor_events = events_from_instruments(anchor_instruments)
+            anchor_events = [anchor for anchor in anchor_events if anchor.sport.casefold() == "tennis"]
             if not anchor_events:
                 return
             payload = await self._fetch_flashscore_live()
-            flashscore_events = parse_flashscore_feed(payload) if payload else []
-            mapped = map_flashscore_events(anchor_events, flashscore_events, self._engine)
+            self._flashscore_discovery.update_calendar(payload)
+            mapped = self._map_flashscore(anchor_events)
+            try:
+                await asyncio.wait_for(
+                    self._flashscore_discovery.load_rounds(
+                        self._flashscore_http, (event.event_id for event in mapped.values()),
+                    ),
+                    timeout=8,
+                )
+            except TimeoutError:
+                self.log.warning("Flashscore 签表查询超时，下轮重试")
             scope_by_game = {
                 self._game_id_of(anchor.legs[0]): (anchor.competition, anchor.sport)
                 for anchor in anchor_events
@@ -370,6 +385,8 @@ class MarketMatchingActor(Actor):
             sports_store = SportsGameStateStore(self.cache)
             verified_count = 0
             for game_id, event in mapped.items():
+                if game_id in self._ended_games:
+                    continue
                 previous_event_id = self._flashscore_event_ids.get(game_id)
                 if game_id in self._terminal_games and previous_event_id not in (None, event.event_id):
                     self.log.warning(
@@ -377,7 +394,14 @@ class MarketMatchingActor(Actor):
                         f"expected={previous_event_id} got={event.event_id}",
                     )
                     continue
+                if previous_event_id is not None and previous_event_id != event.event_id:
+                    self._pair_registry.clear_tournament_stage(game_id)
                 self._flashscore_event_ids[game_id] = event.event_id
+                if self._pair_registry.pair_ids_for_game(game_id) or event.status == "3":
+                    self._confirmed_flashscore_games.add(game_id)
+                self._apply_flashscore_round(game_id, event.event_id)
+                if event.status == "1":
+                    continue
                 if event.status == "3":
                     if self._publish_flashscore_phase(game_id, event, sports_store):
                         self.log.info(
@@ -417,13 +441,53 @@ class MarketMatchingActor(Actor):
                 self._publish_flashscore_phase(game_id, event, sports_store)
             self.log.info(
                 f"Flashscore refresh completed: anchors={len(anchor_events)} "
-                f"events={len(flashscore_events)} mapped={len(mapped)} "
+                f"events={len(self._flashscore_discovery.events)} mapped={len(mapped)} "
                 f"first_serve_verified={verified_count}",
             )
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 — 补充数据失败不影响原 matching
             self._log.warning(f"Flashscore mapping failed: {e!r}; retrying next matching tick")
+
+    def _flashscore_names(self, instrument_ids) -> set[tuple[str, str]]:
+        names = set()
+        for raw_id in instrument_ids:
+            if venue_id_from_instrument_id(raw_id) not in {POLYMARKET, ORBITEXCH}:
+                continue
+            instrument = self.cache.instrument(InstrumentId.from_str(str(raw_id)))
+            info = getattr(instrument, "info", None) or {}
+            if info.get("home_team") and info.get("away_team"):
+                names.add((info["home_team"], info["away_team"]))
+        return names
+
+    def _map_flashscore(self, anchors):
+        names = {}
+        pending_names = {}
+        for state in self._pair_validations.values():
+            candidate = state.candidate
+            if state.status == "PENDING" and candidate.game_id is not None:
+                pending_names.setdefault(candidate.game_id, set()).update(candidate.tradable_instrument_ids)
+        for anchor in anchors:
+            game_id = self._game_id_of(anchor.legs[0])
+            registered = {
+                instrument_id
+                for pair_id in self._pair_registry.pair_ids_for_game(game_id)
+                for instrument_id in self._pair_registry.instrument_ids_for_pair(pair_id)
+            }
+            names[game_id] = self._flashscore_names(registered or pending_names.get(game_id, ()))
+        return map_flashscore_events(
+            anchors, self._flashscore_discovery.events, self._engine,
+            alternate_names=names,
+            confirmed_ids={game_id: self._flashscore_event_ids[game_id]
+                           for game_id in self._confirmed_flashscore_games},
+        )
+
+    def _apply_flashscore_round(self, game_id: int, event_id: str) -> None:
+        value = self._flashscore_discovery.round_for(event_id)
+        if value is None or self._pair_registry.tournament_stage(game_id) == value["stage"]:
+            return
+        self._pair_registry.set_tournament_stage(game_id, value["stage"])
+        self.log.info(f"Flashscore round game={game_id} {value}")
 
     def _flashscore_first_serve(self, game_id, event) -> str | None:
         if not event.first_serve or not event.score:
@@ -913,6 +977,24 @@ class MarketMatchingActor(Actor):
 
     def _publish_pair(self, candidate: _PairCandidate, *, order_books_managed: bool = False) -> None:
         """同步发布 MatchedPair；MessageBus 返回时 Strategy handler 已执行。"""
+        if (
+            candidate.game_id is not None
+            and candidate.game_id not in self._confirmed_flashscore_games
+            and candidate.sport.casefold() == "tennis"
+            and self._flashscore_discovery.events
+        ):
+            anchors = events_from_instruments(
+                instrument for raw_id in candidate.anchor_instrument_ids
+                if (instrument := self.cache.instrument(InstrumentId.from_str(str(raw_id)))) is not None
+            )
+            mapped = self._map_flashscore(anchors)
+            if event := mapped.get(candidate.game_id):
+                previous_event_id = self._flashscore_event_ids.get(candidate.game_id)
+                if previous_event_id is not None and previous_event_id != event.event_id:
+                    self._pair_registry.clear_tournament_stage(candidate.game_id)
+                self._flashscore_event_ids[candidate.game_id] = event.event_id
+                self._confirmed_flashscore_games.add(candidate.game_id)
+                self._apply_flashscore_round(candidate.game_id, event.event_id)
         now = self.clock.timestamp_ns()
         self.publish_data(
             data_type=DataType(MatchedPair),

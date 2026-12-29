@@ -291,7 +291,9 @@ def test_flashscore_mapping_refresh_writes_verified_first_serve_to_sports_store(
     from src.arbitrage.common.sports_phase import SportsPhaseStore
 
     actor, _, cache, registry, _ = _harness(anchor_venue="PMSPORTS")
-    cache.add_instrument(_pmsports("Tennis", "Felix Gill", "Marcus Walters", game_id=777))
+    anchor = _pmsports("Tennis", "Felix Gill", "Marcus Walters", game_id=777)
+    anchor.info["sport"] = "Tennis"
+    cache.add_instrument(anchor)
     if competition is not None:
         instrument = _oe(competition, "Felix Gill", "Marcus Walters", "home", 1)
         cache.add_instrument(instrument)
@@ -364,6 +366,7 @@ def test_flashscore_finished_event_evicts_pair_without_saved_event_id(has_pms_sc
         _oe("ATP", "Rafael Jodar", "Felix Gill", "home", 11),
         _oe("ATP", "Rafael Jodar", "Felix Gill", "away", 12),
     ]:
+        instrument.info["sport"] = "Tennis"
         cache.add_instrument(instrument)
     actor.publish_data = lambda **k: None
     actor._maybe_match()
@@ -450,7 +453,7 @@ def test_flashscore_finished_event_evicts_pair_without_saved_event_id(has_pms_sc
     outcome, pairs_at_publication = seen[0]
     assert outcome.winner == "away"
     assert pairs_at_publication > 0
-    assert outcome.scopes == (("ATP|Rafael Jodar|Felix Gill", "ATP", "Soccer"),)
+    assert outcome.scopes == (("ATP|Rafael Jodar|Felix Gill", "ATP", "Tennis"),)
     assert len(registry) == 0
     assert 888 in actor._ended_games
     assert actor._flashscore_event_ids == {}
@@ -1348,3 +1351,40 @@ def test_reconcile_evicts_pending_keeps_passed_and_failed_marker():
     actor._reconcile_sports_subscriptions(set())
     assert 666 not in actor._sports_subscribed
     assert actor._pair_validations["p_fail"].status == "FAILED"   # sticky 连坐标记保留
+
+
+def test_flashscore_oe_names_attach_charlotte_round_before_pair_publication(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src.arbitrage.matching.events import MatchedPair
+
+    actor, _, cache, registry, _ = _harness(
+        anchor_venue="PMSPORTS", tradable_venues=("POLYMARKET", "ORBITEXCH"),
+    )
+    pm_home, oe_home, away = "Charlotte CORA--BRUNETON", "Charlotte Cora-Bruneton", "Barbora Michalkova"
+    for instrument in [
+        _pmsports("Tennis", pm_home, away, game_id=2045),
+        _pm("Tennis", pm_home, away, "home", "h"),
+        _pm("Tennis", pm_home, away, "away", "a"),
+        _oe("Tennis", oe_home, away, "home", 11),
+        _oe("Tennis", oe_home, away, "away", 12),
+    ]:
+        instrument.info["sport"] = "Tennis"
+        cache.add_instrument(instrument)
+    actor._flashscore_discovery.update_calendar(
+        "SA÷2¬~ZA÷ITF WOMEN - SINGLES: W15 Monastir 38 (Tunisia), hard¬ZE÷EBaLvR4F¬ZC÷OnCj9USG¬"
+        "~AA÷hx5jCiDG¬AB÷1¬AC÷1¬AE÷Cora-Bruneton C.¬AF÷Michalkova B.¬",
+    )
+    fetch = AsyncMock(return_value="RN÷1_1/16-finals¬~RI÷1¬~AA÷hx5jCiDG¬")
+    monkeypatch.setattr(actor._flashscore_discovery, "_fetch", fetch)
+    asyncio.run(actor._flashscore_discovery.load_rounds(None, ["hx5jCiDG"]))
+
+    stages = []
+    actor.publish_data = lambda **kwargs: stages.append(registry.tournament_stage(2045)) if isinstance(
+        kwargs["data"], MatchedPair,
+    ) else None
+    actor._maybe_match()
+
+    assert stages == ["main_first_two"]
+    assert actor._flashscore_event_ids == {2045: "hx5jCiDG"}
+    fetch.assert_awaited_once_with(None, "dr_EBaLvR4F_OnCj9USG")

@@ -1385,3 +1385,5 @@ place_bets.wait_for_legs：配置 false，检查生成的每条 spec 和订单�
 
 配置 `competition_PM:itf, atp` 并启用按阶段决策。验证 ATP 和 ITF 同阶段得到同一个策略选择键与 Paper 候选键。
 对同时带有两个类别的同一场确认赛果，只触发一次该绑定的结算与决策。另配置独立 `competition_PM:itf` 时，应拒绝加载。
+
+**strategy-flashscore-stage**。Matching 在 PairRegistry 登记赛事阶段后，实际派发与 Paper 候选使用同一 game_id 读取，阶段未到时仍可分派到其它。

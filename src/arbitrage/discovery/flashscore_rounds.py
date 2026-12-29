@@ -7,12 +7,9 @@ import re
 
 from nautilus_trader.core.nautilus_pyo3 import HttpError
 from nautilus_trader.core.nautilus_pyo3 import HttpTimeoutError
-from src.arbitrage.matching.engine import MatchEngine
 from src.arbitrage.matching.flashscore import FLASHSCORE_FEED_BASE
 from src.arbitrage.matching.flashscore import FLASHSCORE_HEADERS
-from src.arbitrage.matching.flashscore import map_flashscore_events
 from src.arbitrage.matching.flashscore import parse_flashscore_feed
-from src.arbitrage.matching.normalizer import events_from_instruments
 
 
 _ID = re.compile(r"[A-Za-z0-9]{8}")
@@ -75,49 +72,26 @@ def tournament_stage(title: str, column: int, label: str) -> str:
     return "other"
 
 
-class FlashscoreRoundDiscovery:
+class FlashscoreDiscovery:
+    """按 Flashscore 比赛 ID 保存日历和签表数据。"""
+
     def __init__(self) -> None:
-        self._games: dict[int, dict] = {}
-        self._draws: dict[tuple[str, str], dict[str, tuple[int, str]]] = {}
-        self._engine = MatchEngine()
+        self.events = []
+        self._refs = {}
+        self._draws = {}
 
-    async def enrich(self, client, instruments) -> dict[int, dict]:
-        by_game = {}
-        for instrument in instruments:
-            info = instrument.info
-            if not info or str(info.get("sport", "")).strip().casefold() != "tennis":
-                continue
-            game_id = info.get("game_id")
-            if game_id is not None and str(game_id).isdigit():
-                by_game.setdefault(int(game_id), []).append(instrument)
-        self._games = {gid: value for gid, value in self._games.items() if gid in by_game}
-        for gid, value in self._games.items():
-            for instrument in by_game[gid]:
-                instrument.info["flashscore_round"] = dict(value)
-        pending = [legs[0] for gid, legs in by_game.items() if gid not in self._games]
-        if not pending:
-            return {}
-
-        feed = await self._fetch(client, "f_2_0_2_en_1")
-        refs = _draw_refs(feed)
-        active_draws = {(value["edition_id"], value["draw_id"]) for value in self._games.values()}
-        active_draws.update((edition, stage) for edition, stage, _ in refs.values())
+    def update_calendar(self, payload: str) -> None:
+        self.events = parse_flashscore_feed(payload, include_scheduled=True)
+        self._refs = _draw_refs(payload)
+        active_draws = {ref[:2] for ref in self._refs.values()}
         self._draws = {key: value for key, value in self._draws.items() if key in active_draws}
-        # 同一 Flashscore 场次已归属时，不再作为其它 game_id 的匹配候选。
-        used = {value["event_id"] for value in self._games.values()}
-        events = [
-            event for event in parse_flashscore_feed(feed, include_scheduled=True)
-            if event.status != "3" and event.event_id not in used
-        ]
-        # 同一对选手若对应多个本地比赛，等后续刷新消除歧义。
-        anchors = events_from_instruments(pending)
-        anchors = [anchor for anchor in anchors if len(anchor.legs) == 1]
-        matches = map_flashscore_events(anchors, events, self._engine)
+
+    async def load_rounds(self, client, event_ids) -> None:
         needed = set()
-        for match in matches.values():
-            if ref := refs.get(match.event_id):
+        for event_id in event_ids:
+            if ref := self._refs.get(event_id):
                 key = ref[:2]
-                if match.event_id not in self._draws.get(key, {}):
+                if event_id not in self._draws.get(key, {}):
                     needed.add(key)
         limit = asyncio.Semaphore(4)
 
@@ -132,26 +106,20 @@ class FlashscoreRoundDiscovery:
             if draw:
                 self._draws[key] = draw
 
-        resolved = {}
-        for gid, match in matches.items():
-            ref = refs.get(match.event_id)
-            if ref is None:
-                continue
-            edition, stage, title = ref
-            entry = self._draws.get((edition, stage), {}).get(match.event_id)
-            if entry is None:
-                continue
-            column, label = entry
-            value = {
-                "event_id": match.event_id, "edition_id": edition, "draw_id": stage,
-                "tournament": title, "round": label, "column": column,
-                "stage": tournament_stage(title, column, label),
-            }
-            self._games[gid] = value
-            for instrument in by_game[gid]:
-                instrument.info["flashscore_round"] = dict(value)
-            resolved[gid] = value
-        return resolved
+    def round_for(self, event_id: str) -> dict | None:
+        ref = self._refs.get(event_id)
+        if ref is None:
+            return None
+        edition, draw_id, title = ref
+        entry = self._draws.get((edition, draw_id), {}).get(event_id)
+        if entry is None:
+            return None
+        column, label = entry
+        return {
+            "event_id": event_id, "edition_id": edition, "draw_id": draw_id,
+            "tournament": title, "round": label, "column": column,
+            "stage": tournament_stage(title, column, label),
+        }
 
     @staticmethod
     async def _fetch(client, feed: str) -> str:

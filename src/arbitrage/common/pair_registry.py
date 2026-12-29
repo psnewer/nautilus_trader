@@ -33,6 +33,16 @@ class PairRegistry:
         # #250:game_id → pair_ids 多值(PMSPORTS 实时状态事件按 game_id 扇出全部已注册 pair)
         self._by_game: dict[int, set[str]] = {}
         self._game_by_pair: dict[str, int] = {}
+        self._tournament_stages: dict[int, str] = {}
+
+    def set_tournament_stage(self, game_id: int, stage: str) -> None:
+        self._tournament_stages[game_id] = stage
+
+    def tournament_stage(self, game_id: int | None) -> str | None:
+        return self._tournament_stages.get(game_id)
+
+    def clear_tournament_stage(self, game_id: int) -> None:
+        self._tournament_stages.pop(game_id, None)
 
     # ── matching 写入侧 ──────────────────────────────────────────────
     def register(self, pair_id: str, instrument_ids, *, anchor_instrument_ids=(), game_id=None) -> None:

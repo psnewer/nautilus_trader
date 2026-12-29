@@ -363,3 +363,5 @@ market OBD 首订。**期望**：订阅 params 携带同一 `game_id`，但订�
 **matching-flashscore-scheduled**。输入 AB=1、AC=1 的赛程记录，默认 phase/比分解析跳过，Discovery 显式启用赛程解析时允许读取比赛 ID 与双方姓名。
 
 **matching-result-tournament-stage**。发布已有 PM 轮次元数据的场次结果，检查 Router 在同步接收结果时取得阶段并随胜方交给 Paper。缺少轮次时字段为空，见 strategy 的按阶段选策验收。
+
+**matching-flashscore-oe**。使用 Charlotte 的真实 PMS、OE 与 Flashscore 名字和签表 ID。核验 OE 名字补齐阶段且发布 MatchedPair 时即可读到。另测较低有效候选和最高分歧义。

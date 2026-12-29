@@ -1331,7 +1331,7 @@ def _load_match_outcomes(path: Path) -> list[MatchOutcome]:
 
 def _load_tournament_stages(path: Path) -> dict[int, tuple[int, str]]:
     stages = {}
-    marker = "PM discovery: Flashscore round game="
+    marker = "Flashscore round game="
     with _open_text(path) as stream:
         for raw in stream:
             if marker not in raw:
