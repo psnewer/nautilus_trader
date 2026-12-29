@@ -1381,3 +1381,7 @@ place_bets.wait_for_legs：配置 false，检查生成的每条 spec 和订单�
 **strategy-binding-pacify**。前置为动态 binding 初始选 A，开启 `pacify`。先向 A 派发一场赛中评估和另一场无订单的赛前评估，再将全局选策改到 B。验收为已锁定场次和同 scope 的另一 pair 继续走 A，赛前场次首次赛中评估锁定 B。赛前已有订单或仓位的场次首次赛中评估沿用原归属。赛中锁定后撤单、平仓仍保持归属，最后一个 pair 清理时释放锁。省略和 `false` 沿用原规则，与 `switch_strategy` 同配时装载拒绝。
 
 **strategy-rolling-profit**。前置为初始策略 A、候选 A/B、两场窗口。依次送入缺少 B、B 收益为零和 B 利润领先的赛果，再填入收益相同的赛果。核对缺失场略过、零利润占样本、窗口填满前保持 A、优势等于门槛时保持当前、超过门槛才换 B、换策后下一场继续滚动。无 Paper 快照时保持原策略。
+## strategy-pm-group 共享 PM 类别绑定
+
+配置 `competition_PM:itf, atp` 并启用按阶段决策。验证 ATP 和 ITF 同阶段得到同一个策略选择键与 Paper 候选键。
+对同时带有两个类别的同一场确认赛果，只触发一次该绑定的结算与决策。另配置独立 `competition_PM:itf` 时，应拒绝加载。

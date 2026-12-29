@@ -160,6 +160,7 @@ class StrategyRegistry:
         self._by_pair: dict[str, Strategy] = {}
         self._by_competition: dict[str, Strategy] = {}
         self._by_competition_pm: dict[str, Strategy] = {}
+        self._pm_scopes: dict[str, str] = {}
         self._by_sport: dict[str, Strategy] = {}
         self._catalog: dict[str, Strategy] = {}
         self._decisions: dict[str, _DecisionState] = {}
@@ -175,7 +176,17 @@ class StrategyRegistry:
         self._by_competition[competition] = strategy
 
     def register_competition_pm(self, competition: str, strategy: Strategy) -> None:
-        self._by_competition_pm[competition] = strategy
+        members = tuple(member.strip() for member in competition.split(","))
+        if not all(members) or len(set(members)) != len(members):
+            raise ValueError(f"invalid competition_PM categories: '{competition}'")
+        scope = f"competition_PM:{','.join(sorted(members))}"
+        for member in members:
+            existing = self._pm_scopes.get(member)
+            if existing is not None and existing != scope:
+                raise ValueError(f"competition_PM category '{member}' already belongs to '{existing}'")
+        for member in members:
+            self._by_competition_pm[member] = strategy
+            self._pm_scopes[member] = scope
 
     @property
     def has_competition_pm_bindings(self) -> bool:
@@ -303,7 +314,7 @@ class StrategyRegistry:
 
     def result_scopes(self, result: MatchOutcome, *, competitions_pm=()) -> tuple[str, ...]:
         scopes = {scope for pair in result.scopes for scope in self._scope_keys(*pair)}
-        scopes.update(f"competition_PM:{value}" for value in competitions_pm if value)
+        scopes.update(self._pm_scopes.get(value) for value in competitions_pm)
         scopes = {self._decision_key(scope, result.tournament_stage) for scope in scopes}
         return tuple(sorted(scopes.intersection(self._decisions)))
 
@@ -383,11 +394,10 @@ class StrategyRegistry:
             if state.match is not None:
                 state.match.pending.pop(game_id, None)
 
-    @staticmethod
-    def _scope_keys(pair_id, competition, sport, competition_pm=None):
+    def _scope_keys(self, pair_id, competition, sport, competition_pm=None):
         return (
             f"pair:{pair_id}" if pair_id is not None else None,
-            f"competition_PM:{competition_pm}" if competition_pm is not None else None,
+            self._pm_scopes.get(competition_pm),
             f"competition:{competition}" if competition is not None else None,
             f"sport:{sport}" if sport is not None else None,
         )

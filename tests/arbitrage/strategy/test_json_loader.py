@@ -384,6 +384,36 @@ def test_registry_pair_id_alias_kind():
     assert reg.get_for("abc", None, None) is not None
 
 
+def test_grouped_pm_binding_shares_stage_selection_and_paper_scope():
+    from src.arbitrage.matching.events import MatchOutcome
+
+    strategy = {"arbitrage_tree": {"actions": [{"type": "noop"}]}}
+    binding = {
+        "scope": "competition_PM:itf, atp",
+        "strategy_id": "atp_pre_rebate",
+        "decision": {
+            "type": "enjure",
+            "params": {"share": 5.05, "strategy_ids": [
+                "atp_pre_rebate", "atp_post_rebate", "one_with_start",
+            ]},
+        },
+    }
+    strategies = {name: strategy for name in binding["decision"]["params"]["strategy_ids"]}
+    registry = to_strategy_registry(_cfg(strategies, [binding]))
+    scope = "competition_PM:atp,itf::other"
+    for category in ("atp", "itf"):
+        args = ("pair", "Tennis", "Tennis")
+        assert registry.decision_scope(*args, competition_pm=category) == scope
+        assert tuple(registry.paper_bindings(*args, competition_pm=category)) == (scope,)
+        assert registry.get_for(*args, competition_pm=category).metadata["id"] == "atp_pre_rebate"
+    result = MatchOutcome(1, "home", "FLASHSCORE", 1, (("pair", "Tennis", "Tennis"),))
+    assert registry.result_scopes(result, competitions_pm=("atp", "itf")) == (scope,)
+    with pytest.raises(StrategyConfigError, match="already belongs"):
+        to_strategy_registry(_cfg(strategies, [
+            binding, {"scope": "competition_PM:itf", "strategy_id": "atp_pre_rebate"},
+        ]))
+
+
 def test_registry_unknown_strategy_id_raises():
     cfg = _cfg(
         strategies={},

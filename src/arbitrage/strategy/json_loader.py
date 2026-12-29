@@ -250,6 +250,8 @@ def build_strategy_registry(strategy_section, *, require_candidates: bool = Fals
             raise StrategyConfigError(f"binding scope must be '<kind>:<name>', got '{scope}'")
         if kind == "pair_id":
             kind = "pair"
+        elif kind == "competition_PM":
+            name = ",".join(sorted(member.strip() for member in name.split(",")))
         canonical_scope = f"{kind}:{name}"
         if canonical_scope in seen:
             raise StrategyConfigError(f"duplicate binding scope: '{canonical_scope}'")
@@ -262,7 +264,10 @@ def build_strategy_registry(strategy_section, *, require_candidates: bool = Fals
         elif kind == "competition":
             registry.register_competition(name, strategy)
         elif kind == "competition_PM":
-            registry.register_competition_pm(name, strategy)
+            try:
+                registry.register_competition_pm(name, strategy)
+            except ValueError as exc:
+                raise StrategyConfigError(f"binding '{scope}': {exc}") from exc
         elif kind == "sport":
             registry.register_sport(name, strategy)
         else:
