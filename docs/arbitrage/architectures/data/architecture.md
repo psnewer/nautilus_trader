@@ -477,20 +477,14 @@ Flashscore 的明确阶段补充见 §3.4.5。完整聚合不变量见
 完整应用盘口 → 发布 market OBD。phase 变化本身不另发事件、不绕过 Strategy 的价格变化门控；
 后续正常 OBD/PMS 评估读取最新 phase。
 
-#### 3.4.4 Flashscore `first_serve` 写入契约(#495/#501/#502，已落地 · offline-verified 2026-11-07)
+#### 3.4.4 PMS 与 Flashscore `first_serve` 写入契约(#495/#501/#502，已落地 · offline-verified 2026-11-07)
 
 `SportsGameUpdate` 增加与 `score/status/ts` 并列的 `first_serve` 字段，合法值为 `home`、
 `away` 或空串；Arrow schema 与 dict roundtrip 同步承载，旧 payload 缺字段时按空串读取。
-PMS 原始 parser 不猜发球方，初始值为空；Matching 的 Flashscore event 映射取得外部证据后，
-通过 `SportsGameStateStore.set_first_serve` 补充 Store。
+PMS 读取同帧 `liveState.tennis.serving`、局内分和盘局比分。仅在赛中、比分可解析、盘数和 `period` 一致且处于可确认的常规发球局时，按已完成总局数奇偶推导首局发球方。抢七或赛制有歧义的比分交由后续帧补齐。首次写入时同步补比分历史，单独补齐发球方只更新 Store，比分及阶段仍按原条件发布。日志 `PMS first serve stored` 供离线回放重建。
+Matching 的 Flashscore event 映射也可通过 `SportsGameStateStore.set_first_serve` 补充 Store。
 
-写入前必须用 Store 的**当前本地比分**校验 Flashscore 比分。两侧比分按各盘 game score 解析，
-忽略抢七括号小分；缺失的末盘按 `0-0` 补齐，然后计算所有盘、双方局分绝对差之和。只有总差
-`<= 1` 时才接受，解析失败或差值更大均不写。校验通过后同步更新 latest 与既有
-`score_history` 中的 `first_serve`。`first_serve` 是赛事级不变量：已有合法值时，后续校验
-通过的 Flashscore 快照也不再覆盖，避免外部当前发球方与比分更新先后不一致时把已确认值
-反转。后续 PMS `put` 继承该值，新比分不会把它清空。Flashscore 当前发球方到首局发球方的
-奇偶反推归 Matching §4.5 所有。
+Flashscore 按自身比分推导首局发球方，写入 Store 时无需对比 PMS 比分。事件已有 Store 状态即可补充，即使 PMS 当前比分为空。首次接受后同步更新 latest 与既有 `score_history`；已有合法发球方时保留该值，后续冲突返回未接受。Flashscore 的奇偶反推见 Matching §4.5。
 
 原始 PMS score event 已经发布时不会被追溯重发；需要该补充字段的消费者应读取
 `SportsGameStateStore`，它是比分历史及其附件的真理源。

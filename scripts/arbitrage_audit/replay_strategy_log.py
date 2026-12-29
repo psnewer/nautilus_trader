@@ -86,6 +86,9 @@ SERVE_RE = re.compile(
     r"Flashscore serve snapshot: game=(\d+).*?flashscore_score='([^']*)'.*?"
     r"stored_first_serve='(home|away)'.*?verified=True",
 )
+PMS_SERVE_RE = re.compile(
+    r"PMS first serve stored: game=(\d+) score='([^']*)' first_serve='(home|away)'",
+)
 SCHEDULE_RE = re.compile(
     r"evaluate scheduled: pair_id=(Tennis\|.+?), sport=.*?, "
     r"event=([^,]+), order_books=(\[.*\])$",
@@ -444,7 +447,7 @@ def _parse_log(path: Path, selected_pairs: set[str], catalog: dict[str, dict]): 
                     (timestamp, phase_match.group(2), phase_match.group(3)),
                 )
                 continue
-            serve_match = SERVE_RE.search(line)
+            serve_match = PMS_SERVE_RE.search(line) or SERVE_RE.search(line)
             if serve_match:
                 serves_by_game[int(serve_match.group(1))].append(
                     (timestamp, serve_match.group(2), serve_match.group(3)),
@@ -1655,12 +1658,8 @@ async def _replay_pair_frames(  # noqa: C901
             continue
 
         if kind == "serve":
-            external_score, first_serve = payload
-            sports.set_first_serve(
-                game_id,
-                external_score=external_score,
-                first_serve=first_serve,
-            )
+            _, first_serve = payload
+            sports.set_first_serve(game_id, first_serve=first_serve)
             continue
 
         previous = sports.get(game_id)

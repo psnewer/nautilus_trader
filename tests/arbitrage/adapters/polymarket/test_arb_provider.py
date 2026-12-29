@@ -335,3 +335,22 @@ def test_load_moneyline_market_3way_binary_exposes_yes_and_no():
         ("home", "yes"),
         ("home", "no"),
     ]
+
+
+def test_itf_routing_category_uses_tournament_division():
+    provider = object.__new__(ArbPolymarketInstrumentProvider)
+    provider._load_moneyline_market = MagicMock(return_value=2)
+
+    for category, title, expected in (
+        ("itf", "M25 Bali: Calvin Mueller vs Hao Sheng Koay", "itf_m"),
+        ("itf", "W35 Pune: Thasaporn Naklo vs Zuzanna Bednarz", "itf_w"),
+        ("itf", "Tennis: Player A vs Player B", "itf"),
+        ("wta", "W35 Pune: Player A vs Player B", "wta"),
+    ):
+        provider._process_event(
+            {"title": title, "markets": [{"sportsMarketType": "moneyline"}]},
+            "Tennis", category, "Tennis", "home",
+        )
+        kwargs = provider._load_moneyline_market.call_args.kwargs
+        assert kwargs["comp_raw"] == expected
+        assert kwargs["comp_name"] == "Tennis"

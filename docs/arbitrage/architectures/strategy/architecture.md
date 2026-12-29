@@ -180,6 +180,7 @@ class StrategyRegistry:
 
 `StrategyRegistry` 按规范化的 `scope` 持有每条绑定。优先级为 `pair > competition_PM > competition > sport`。
 2026-12-16 已实现 `competition_PM:<原始类别>`，2026-12-29 支持逗号分隔多个类别，例如 `competition_PM:atp,itf`。各成员精确匹配 PM 腿的 `info["competition_raw"]`。
+ITF 男、女子比赛的可选类别见 [PM 发现字段](../discovery/architecture.md)。
 类别去掉首尾空白并排序后构成同一绑定键。空成员、重复成员和跨绑定重叠在加载时拒绝。组内共享策略选择、Paper 轮次和结算统计；`enjure` 仍按赛事阶段分别维护轮次。
 不读 OE 赛事名，不改 `MatchedPair.competition`。路由缓存已知类别，随交易配对清理释放；缺失或冲突时跳过该层。
 行情评估、成交树、选策快照恢复及已配对比赛的终场结果使用同一 PM 类别；同场同一动态绑定只更新一次。

@@ -290,6 +290,10 @@ class ArbPolymarketInstrumentProvider(PolymarketInstrumentProvider):
     ) -> int:
         title = event.get("title", "")
         event_ticker = (event.get("ticker") or "").lower()
+        if comp_raw.lower() == "itf":
+            division = re.match(r"\s*([MW])\d+\b", title, re.IGNORECASE)
+            if division:
+                comp_raw = f"itf_{division[1].lower()}"
 
         # #56:队名权威源 event["teams"](带 ordering + name + abbreviation);缺则 fallback title 解析
         teams_info = _teams_from_event(event)

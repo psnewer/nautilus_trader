@@ -416,7 +416,6 @@ class MarketMatchingActor(Actor):
                     first_serve
                     and sports_store.set_first_serve(
                         game_id,
-                        external_score=event.score,
                         first_serve=first_serve,
                     )
                 )

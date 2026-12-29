@@ -249,7 +249,7 @@ class SportsGameUpdate(Data):
     - `live`         进行中
     - `ended`        已结束(eviction 触发,D4)
     - `finished_ts`  ISO 结束时刻(仅 ended 时非空)
-    - `first_serve`  网球第一局发球方(`home`/`away`);Flashscore 校验通过后由 Store 补入
+    - `first_serve`  网球第一局发球方(`home`/`away`)，来自 PMS 同帧或经比分校验的 Flashscore
     """
 
     game_id: int
@@ -331,6 +331,7 @@ def parse_sport_result(d: dict, *, ts: int) -> SportsGameUpdate | None:
     gid = sports_routing_id(d)
     if gid is None:
         return None
+    score = str(d.get("score") or "")
     return SportsGameUpdate(
         ts_event=ts,
         ts_init=ts,
@@ -339,12 +340,13 @@ def parse_sport_result(d: dict, *, ts: int) -> SportsGameUpdate | None:
         home_team=str(d.get("homeTeam") or ""),
         away_team=str(d.get("awayTeam") or ""),
         status=str(d.get("status") or ""),
-        score=str(d.get("score") or ""),
+        score=score,
         period=str(d.get("period") or ""),
         elapsed=str(d.get("elapsed") or ""),
         live=bool(d.get("live")),
         ended=bool(d.get("ended")),
         finished_ts=str(d.get("finished_timestamp") or ""),
+        first_serve=_pms_tennis_first_serve(d, score),
     )
 
 
@@ -365,19 +367,36 @@ def _tennis_score_units(score: str) -> tuple[tuple[int, int], ...] | None:
     return tuple(units) if units else None
 
 
-def _tennis_scores_within_one_game(local_score: str, external_score: str) -> bool:
-    local = _tennis_score_units(local_score)
-    remote = _tennis_score_units(external_score)
-    if local is None or remote is None:
-        return False
-    length = max(len(local), len(remote))
-    local = local + ((0, 0),) * (length - len(local))
-    remote = remote + ((0, 0),) * (length - len(remote))
-    distance = sum(
-        abs(a - c) + abs(b - d)
-        for (a, b), (c, d) in zip(local, remote, strict=True)
-    )
-    return distance <= 1
+def _pms_tennis_first_serve(frame: dict, score: str) -> str:
+    """用同帧常规局的比分和发球方反推首局发球方。"""
+    if not frame.get("live") or frame.get("ended"):
+        return ""
+    live_state = frame.get("liveState")
+    if not isinstance(live_state, dict):
+        return ""
+    tennis = live_state.get("tennis")
+    if not isinstance(tennis, dict) or tennis.get("tiebreak") is not False:
+        return ""
+    serving = tennis.get("serving")
+    if serving not in ("home", "away"):
+        return ""
+    if any(tennis.get(key) not in (0, 15, 30, 40, "0", "15", "30", "40", "AD")
+           for key in ("homePoints", "awayPoints")):
+        return ""
+    units = _tennis_score_units(score)
+    if not units or str(frame.get("period") or "").upper() != f"S{len(units)}":
+        return ""
+    home, away = units[-1]
+    if max(home, away) > 6 or (home, away) in ((3, 3), (6, 6)):
+        # 短盘与标准盘进入抢七后，当前发球方不能按常规局反推。
+        return ""
+    if "(" in score.rsplit(",", 1)[-1] or (
+        max(home, away) == 6 and abs(home - away) >= 2
+    ):
+        return ""
+    if sum(left + right for left, right in units) % 2 == 0:
+        return serving
+    return "away" if serving == "home" else "home"
 
 
 # #322:sports 数据分通道(phase / score),各自独立 topic;见 data §3.4.2。
@@ -471,25 +490,29 @@ class SportsGameStateStore:
     def put(self, update: SportsGameUpdate) -> None:
         existing_raw = self._cache.get(self._key(update.game_id))
         history: list[dict[str, Any]] = []
-        first_serve = update.first_serve
+        previous_first_serve = ""
         if existing_raw:
             existing = json.loads(existing_raw.decode("utf-8"))
             if "latest" in existing:
                 history = list(existing.get("score_history", []))
-                first_serve = str(existing["latest"].get("first_serve") or first_serve)
+                previous_first_serve = str(existing["latest"].get("first_serve") or "")
             elif existing.get("score"):
                 history = [existing]
-                first_serve = str(existing.get("first_serve") or first_serve)
+                previous_first_serve = str(existing.get("first_serve") or "")
+        first_serve = previous_first_serve or update.first_serve
         latest = update.to_dict()
         latest["first_serve"] = first_serve
+        if update.first_serve and not previous_first_serve:
+            for item in history:
+                item["first_serve"] = first_serve
         if update.score and (not history or history[-1].get("score") != update.score):
             history.append(latest)
         payload = {"latest": latest, "score_history": history}
         raw = json.dumps(payload).encode("utf-8")
         self._cache.add(self._key(update.game_id), raw)
 
-    def set_first_serve(self, game_id, *, external_score: str, first_serve: str) -> bool:
-        """比分相差不超过一局时，首次将第一局发球方补入已有比分状态与历史。"""
+    def set_first_serve(self, game_id, *, first_serve: str) -> bool:
+        """首次将首局发球方写入赛事状态与比分历史。"""
         if first_serve not in {"home", "away"}:
             return False
         raw = self._cache.get(self._key(game_id))
@@ -497,10 +520,8 @@ class SportsGameStateStore:
             return False
         payload = json.loads(raw.decode("utf-8"))
         latest = payload.get("latest") if "latest" in payload else payload
-        if not _tennis_scores_within_one_game(str(latest.get("score") or ""), external_score):
-            return False
         if str(latest.get("first_serve") or "") in {"home", "away"}:
-            return True
+            return latest["first_serve"] == first_serve
         latest["first_serve"] = first_serve
         if "latest" in payload:
             payload["latest"] = latest
@@ -612,6 +633,11 @@ class SportsGameDataProcessor:
                 f"Sports score updated: game={update.game_id} "
                 f"{update.home_team} vs {update.away_team} score={old_score}->{update.score} "
                 f"period={update.period} elapsed={update.elapsed} status={update.status}",
+            )
+        if update.first_serve and (previous is None or not previous.first_serve):
+            self._log.info(
+                f"PMS first serve stored: game={update.game_id} "
+                f"score='{update.score}' first_serve='{update.first_serve}'",
             )
         for ch in to_publish:   # 空 → 只存不发
             try:

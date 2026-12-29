@@ -357,7 +357,7 @@ NT `LiveClock` 的 native timer 回调中没有 asyncio running loop，不能在
 kernel loop，返回的 `concurrent.futures.Future` 同时用于防重入和 `on_stop` 取消。这里的线程安全
 提交是已由远端 `RuntimeError('no running event loop')` 证实的同步回调→async loop 边界，不是
 未经证实的兜底分支。每轮请求完成记录 anchor/event/mapped/verified 数量，失败则保留原有
-fail-soft 告警，便于区分“未调度、请求失败、映射为零、比分校验未通过”。
+fail-soft 告警，便于区分“未调度、请求失败、映射为零、发球方未写入”。
 
 2026-11-04 LiveScore 版本曾完成远端链路验证：首轮 `anchors=78/events=382/mapped=76/verified=0`；当时 Strategy
 尚未因 in-play 建立 score 订阅。下一轮在 PMS 本地比分进入 Store 后完成
@@ -377,7 +377,7 @@ Flashscore live record 的 `WC` 是当前局发球方（`1=home`、`2=away`）�
 已打局数为偶数时首局发球方等于当前
 发球方，为奇数时取另一方，由此得到赛事级 `first_serve=home|away`。Matching 只负责取得并
 提交这份补充证据。当前盘为 `6-6` 时处于抢七，`WC` 是当前分发球方而非整局发球方，故本轮不推断、
-不写入；抢七结束后的 `7-6` 仍作为一局参与奇偶反推。比分相差一局校验、字段存储和后续继承由 data §3.4.4 的
+不写入；抢七结束后的 `7-6` 仍作为一局参与奇偶反推。字段存储和后续继承由 data §3.4.4 的
 `SportsGameStateStore` 定义。HTTP、payload 或映射失败均 fail-soft 告警，留待下一 tick 重试。
 已匹配到 OE 短盘赛事时，Matching 按 common §3.4 识别 `3-3` 抢七和仅收到终局盘分的盘间快照，并跳过
 这两类快照的首局发球方反推。已有的首局发球方仍由 Store 继承，映射和阶段通知继续处理。

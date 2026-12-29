@@ -426,22 +426,21 @@ def test_store_reads_legacy_latest_only_value_as_one_history_item():
     assert [item.score for item in store.score_history(9)] == ["0-0", "1-0"]
 
 
-def test_store_sets_first_serve_only_when_external_score_is_within_one_game():
+def test_store_sets_first_serve_when_pms_score_is_empty():
     store = SportsGameStateStore(_MemCache())
-    store.put(_update(game_id=9, ts=3, score="6-4, 2-1"))
+    store.put(_update(game_id=9, ts=3, score=""))
 
-    assert store.set_first_serve(9, external_score="6-4, 2-2", first_serve="home") is True
+    assert store.set_first_serve(9, first_serve="home") is True
     assert store.get(9).first_serve == "home"
-    assert [item.first_serve for item in store.score_history(9)] == ["home"]
-
-    assert store.set_first_serve(9, external_score="6-4, 4-2", first_serve="away") is False
+    assert store.score_history(9) == ()
+    assert store.set_first_serve(9, first_serve="away") is False
     assert store.get(9).first_serve == "home"
 
 
 def test_store_preserves_verified_first_serve_on_future_score_updates():
     store = SportsGameStateStore(_MemCache())
     store.put(_update(game_id=9, ts=3, score="6-4"))
-    assert store.set_first_serve(9, external_score="6-4, 0-0", first_serve="away") is True
+    assert store.set_first_serve(9, first_serve="away") is True
 
     store.put(_update(game_id=9, ts=4, score="6-4, 1-0"))
 
@@ -452,9 +451,9 @@ def test_store_preserves_verified_first_serve_on_future_score_updates():
 def test_store_does_not_overwrite_existing_first_serve():
     store = SportsGameStateStore(_MemCache())
     store.put(_update(game_id=9, ts=3, score="1-0"))
-    assert store.set_first_serve(9, external_score="1-0", first_serve="away") is True
+    assert store.set_first_serve(9, first_serve="away") is True
 
-    assert store.set_first_serve(9, external_score="2-0", first_serve="home") is True
+    assert store.set_first_serve(9, first_serve="home") is False
     assert store.get(9).first_serve == "away"
     assert [item.first_serve for item in store.score_history(9)] == ["away"]
 
@@ -764,3 +763,41 @@ def test_cache_remove_order_book_reclaims_entry():
     cache.remove_order_book(iid)
     assert cache.order_book(iid) is None
     cache.remove_order_book(iid)   # no-op
+
+
+def test_pms_serve_uses_same_frame_without_triggering_score():
+    frame = {
+        "id": 1631550, "slug": "itf-houas1-mandel2-2026-12-29",
+        "leagueAbbreviation": "tennis-itf", "score": "1-2", "period": "S1", "live": True,
+    }
+    processor, store, calls = _processor()
+    processor.process(parse_sport_result(frame, ts=1))
+    frame["liveState"] = {"tennis": {
+        "homePoints": "40", "awayPoints": "40", "serving": "away", "tiebreak": False,
+    }}
+    update = parse_sport_result(frame, ts=2)
+    assert update.first_serve == "home"
+    calls.clear()
+    processor.process(update)
+    assert calls == [("put", update.game_id)]
+    assert store.get(update.game_id).first_serve == "home"
+    assert store.score_history(update.game_id)[0].first_serve == "home"
+    assert not store.set_first_serve(update.game_id, first_serve="away")
+    assert store.set_first_serve(update.game_id, first_serve="home")
+    frame["liveState"]["tennis"]["serving"] = "home"
+    processor.process(parse_sport_result(frame, ts=3))
+    assert store.get(update.game_id).first_serve == "home"
+
+
+@pytest.mark.parametrize("score,period,tiebreak", [
+    ("bad score", "S1", False), ("1-2", "S2", False), ("6-6", "S1", True),
+    ("3-3", "S1", False), ("6-4", "S1", False),
+])
+def test_pms_serve_skips_inconsistent_scores_and_tiebreaks(score, period, tiebreak):
+    update = parse_sport_result({
+        "gameId": 777, "score": score, "period": period, "live": True,
+        "liveState": {"tennis": {
+            "homePoints": "15", "awayPoints": "0", "serving": "home", "tiebreak": tiebreak,
+        }},
+    }, ts=1)
+    assert update.first_serve == ""

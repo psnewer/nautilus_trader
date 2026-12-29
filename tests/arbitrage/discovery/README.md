@@ -409,3 +409,5 @@ test_polymarket_factory_configures_v2_http_proxy`。
 输入 Gamma 的 ITF 赛事及同一 `slug` 的原始 PMS 比分帧，两者都有赛事 `id` 且缺 `gameId`。
 执行 PM 和 PMSPORTS 发现，再解析比分帧。验收时两个 provider 与比分帧应得到同一个路由键，
 且数值相同的原生 `gameId` 路由到另一场。用现有原生 `gameId` 样本复核映射优先级。
+
+**discovery-itf-division**。以 Gamma 的 M25、W35 和无等级标题作为 ITF 输入，分别验证绑定分类为 `itf_m`、`itf_w`、`itf`，跨市场匹配分组仍为 `Tennis`。
