@@ -41,6 +41,24 @@ DEFAULT_GAMMA_BASE_URL = os.getenv("GAMMA_API_URL", "https://gamma-api.polymarke
 DEFAULT_EVENTS_KEYSET_PAGE_LIMIT = 20
 
 
+def sports_routing_id(event: dict[str, Any]) -> int | None:
+    """以相同规则解析 Gamma 赛事和 PMS 比分帧的内部路由键。"""
+    game_id = event.get("gameId")
+    if game_id is not None:
+        return int(game_id)
+    if not str(event.get("slug") or "").startswith("itf-"):
+        return None
+    event_id = str(event.get("id") or "")
+    if not event_id.isascii() or not event_id.isdecimal():
+        return None
+    numeric_id = int(event_id)
+    # 为 ITF 赛事 ID 保留独立的正整数范围，并保持 JSON 整数可精确表示。
+    namespace = 1 << 52
+    if 0 < numeric_id < namespace:
+        return namespace + numeric_id
+    return None
+
+
 def _normalize_base_url(base_url: str | None) -> str:
     url = base_url or DEFAULT_GAMMA_BASE_URL
     return url.removesuffix("/")

@@ -22,8 +22,8 @@ firehose 推所有活跃赛事状态(事件驱动、稀疏)。NT 原生 PM 适�
   兴趣记账复用 NT 原生订阅注册表(engine 逐 (场,通道) 转发命令);某场全部通道订阅归零时
   `_unsubscribe` 回收 Store 条目。
 
-映射:`gameId` 与 gamma `event["gameId"]` 同值(本会话实采证实:wnba 13002300 双向对上,
-ATP 36 events 全有 gameId)→ 下游经 `info["game_id"]` 查 pair(#250 路由键统一 game_id)。
+映射:优先使用 Gamma 与 PMS 共用的 `gameId`。缺 `gameId` 的 ITF 赛事按两端共用的
+`id` 编入独立的整数范围。下游经 `info["game_id"]` 查 pair。
 
 设计见 `refactor.md §5.9` / `docs/arbitrage/architectures/data/architecture.md §3.4.1`(#250)。
 """
@@ -44,6 +44,7 @@ from nautilus_trader.adapters.polymarket.arb_provider import _parse_team_names
 from nautilus_trader.adapters.polymarket.arb_provider import _teams_from_event
 from nautilus_trader.adapters.polymarket.common.gamma_markets import fetch_gamma_events_keyset
 from nautilus_trader.adapters.polymarket.common.gamma_markets import fetch_gamma_json
+from nautilus_trader.adapters.polymarket.common.gamma_markets import sports_routing_id
 from nautilus_trader.common.providers import InstrumentProvider
 from nautilus_trader.config import InstrumentProviderConfig
 from nautilus_trader.config import LiveDataClientConfig
@@ -152,7 +153,7 @@ class PolymarketSportsInstrumentProvider(InstrumentProvider):
         return count
 
     def _process_event(self, event: dict, comp_name: str, sport: str) -> int:
-        game_id = event.get("gameId")
+        game_id = sports_routing_id(event)
         if game_id is None:
             return 0
 
@@ -166,7 +167,7 @@ class PolymarketSportsInstrumentProvider(InstrumentProvider):
             home_team, away_team = parsed
 
         anchor = self._anchor_instrument(
-            game_id=int(game_id),
+            game_id=game_id,
             event=event,
             comp_name=comp_name,
             sport=sport,
@@ -188,7 +189,7 @@ class PolymarketSportsInstrumentProvider(InstrumentProvider):
     ) -> BettingInstrument:
         start_ts = _parse_start_ts(event.get("startDate") or "")
         event_id = _to_int_or_zero(event.get("id"))
-        selection_id = game_id if game_id > 0 else event_id
+        selection_id = _to_int_or_zero(event.get("gameId")) or event_id
         open_date = pd.Timestamp(start_ts, unit="ns", tz="UTC") if start_ts else pd.Timestamp(0, unit="ns", tz="UTC")
         return BettingInstrument(
             venue_name=SPORTS_CLIENT,
@@ -240,7 +241,7 @@ class SportsGameUpdate(Data):
     """PM Sports WS 一条 `sport_result` 的归一视图。
 
     Fields(`@customdataclass` 自动注入 `ts_event` / `ts_init`):
-    - `game_id`      PM gameId(== gamma `event["gameId"]`,**映射键**)
+    - `game_id`      Gamma 与 PMS 共用的内部赛事路由键
     - `league`       `leagueAbbreviation`(nfl/wnba/nhl/mlb/fif…)
     - `home_team` / `away_team`  队名(格式逐 league 异:wnba 三字码 / fif 全名)
     - `status`       如 "InProgress"
@@ -323,17 +324,17 @@ class SportsGameUpdate(Data):
 
 
 def parse_sport_result(d: dict, *, ts: int) -> SportsGameUpdate | None:
-    """原始 `sport_result` dict → `SportsGameUpdate`;缺 `gameId` 返 None(防御)。
+    """将可关联到 Gamma 赛事的比分帧转换为 `SportsGameUpdate`。
 
     字段取自顶层(实采:顶层与嵌套 `eventState` 同值);`finished_timestamp` 仅 ended 时有。
     """
-    gid = d.get("gameId")
+    gid = sports_routing_id(d)
     if gid is None:
         return None
     return SportsGameUpdate(
         ts_event=ts,
         ts_init=ts,
-        game_id=int(gid),
+        game_id=gid,
         league=str(d.get("leagueAbbreviation") or d.get("league") or ""),
         home_team=str(d.get("homeTeam") or ""),
         away_team=str(d.get("awayTeam") or ""),

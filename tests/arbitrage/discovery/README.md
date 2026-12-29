@@ -404,3 +404,8 @@ test_polymarket_factory_configures_v2_http_proxy`。
 **discovery-flashscore-tour-finals**。分别输入 ATP Finals、WTA Finals 和 Next Gen Finals 的淘汰签表。确认第一列的半决赛写入 `main_later`，第二列的决赛写入 `final`。仅订阅 WTA 时也确认 Provider 调用轮次补充并写入对应 instrument。小组赛 ID 缺席于淘汰签表时保留轮次缺失。
 
 **discovery-flashscore-semi-finals**。以同一 `Semi-finals` 轮次分别构造第一列的普通正赛，以及第一列和第二列的资格赛。确认普通正赛写入 `main_later`，资格赛两列依次写入 `qualifying_first` 和 `qualifying_later`。
+## D-ITF-01 赛事路由回归
+
+输入 Gamma 的 ITF 赛事及同一 `slug` 的原始 PMS 比分帧，两者都有赛事 `id` 且缺 `gameId`。
+执行 PM 和 PMSPORTS 发现，再解析比分帧。验收时两个 provider 与比分帧应得到同一个路由键，
+且数值相同的原生 `gameId` 路由到另一场。用现有原生 `gameId` 样本复核映射优先级。

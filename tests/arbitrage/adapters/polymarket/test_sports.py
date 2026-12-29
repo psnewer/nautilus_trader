@@ -14,6 +14,7 @@ import pytest
 import nautilus_trader.adapters.polymarket.sports as sports_module
 import src.arbitrage.bootstrap as bootstrap
 from nautilus_trader.adapters.polymarket import arb_factories as pm_factories
+from nautilus_trader.adapters.polymarket.arb_provider import ArbPolymarketInstrumentProvider
 from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_PHASE
 from nautilus_trader.adapters.polymarket.sports import SPORTS_CHANNEL_SCORE
 from nautilus_trader.adapters.polymarket.sports import PolymarketSportsDataClient
@@ -68,6 +69,40 @@ def test_parse_ended_sample():
 
 def test_parse_missing_game_id_returns_none():
     assert parse_sport_result({"leagueAbbreviation": "x"}, ts=1) is None
+
+
+def test_itf_event_id_routes_gamma_instruments_and_pms_score_together():
+    event = {
+        "id": "1630071",
+        "slug": "itf-muelle1-koay1-2026-12-29",
+        "title": "M25 Bali: Calvin Mueller vs Hao Sheng Koay",
+        "markets": [{"sportsMarketType": "moneyline"}],
+    }
+    pm_provider = object.__new__(ArbPolymarketInstrumentProvider)
+    pm_provider._load_moneyline_market = MagicMock(return_value=2)
+    assert pm_provider._process_event(event, "Tennis", "itf", "Tennis", "home") == 2
+    pm_game_id = pm_provider._load_moneyline_market.call_args.kwargs["game_id"]
+
+    sports_provider = PolymarketSportsInstrumentProvider()
+    assert sports_provider._process_event(event, "Tennis", "Tennis") == 1
+    anchor = next(iter(sports_provider.get_all().values()))
+    frame = {
+        "id": 1630071,
+        "slug": "itf-muelle1-koay1-2026-12-29",
+        "leagueAbbreviation": "tennis-itf",
+        "score": "6-3, 1-2",
+        "period": "S2",
+        "live": True,
+        "ended": False,
+    }
+    update = parse_sport_result(frame, ts=1)
+
+    assert update.game_id == anchor.info["game_id"] == pm_game_id == (1 << 52) + 1630071
+    assert update.score == "6-3, 1-2"
+    assert update.live is True
+    assert game_id_of_data_type(sports_data_type(update.game_id, SPORTS_CHANNEL_SCORE)) == update.game_id
+    assert parse_sport_result(dict(frame, gameId=1630071), ts=1).game_id == 1630071
+    assert parse_sport_result(dict(frame, slug="atp-other"), ts=1) is None
 
 
 def test_roundtrip_to_from_dict():

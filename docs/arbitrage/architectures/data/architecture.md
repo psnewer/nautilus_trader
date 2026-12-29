@@ -321,6 +321,7 @@ Gamma discovery,产出 `.PMSPORTS` non-tradable synthetic instruments 供 matchi
 
 - `_connect` 先 `PolymarketSportsInstrumentProvider.load_all_async()` + `_handle_data(instrument)` 灌入 NT cache,再开 WS firehose;`update_instruments_interval_mins` 默认 60min,单轮失败只 warning,下一轮重试。
 - synthetic anchor 每场一条 `BettingInstrument(venue=PMSPORTS, market_type=EVENT_ANCHOR)`, `info` 含 matching 字段 + `game_id` + `tradable=False` + `anchor=True`。它只给 Matching 识别 event,不代表可交易 selection。
+- 比分帧使用与 Gamma 发现一致的[赛事路由键](../_cross-cutting/sports-event-anchor.md#3-synthetic-pmsports-instrument)，支持只有赛事 `id` 的 ITF 帧。
 - WS firehose 无 instrument 订阅;IO 使用 NT 原生 pyo3 `WebSocketClient`，显式复用
   `venues.polymarket.proxy_url`。初次连接在后台 task 中执行，失败不阻塞 DataEngine 启动并按
   5s 重试；连接成功后的断线、退避重连由 NT client 负责。`heartbeat=None` 不发送客户端主动

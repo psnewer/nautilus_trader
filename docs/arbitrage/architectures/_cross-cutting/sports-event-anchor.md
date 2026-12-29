@@ -55,6 +55,10 @@
 
 ## 3. Synthetic PMSPORTS Instrument
 
+赛事路由键由 Polymarket 适配器统一生成。Gamma 赛事和 PMS 比分帧优先沿用 `gameId`。
+缺少该字段且 `slug` 以 `itf-` 开头时，用两端共用的正整数赛事 `id` 加上 `2^52`，
+占用独立的整数范围。PM 市场元数据、PMSPORTS 锚点和比分帧采用同一个键。
+
 第一版建议每场比赛产出**一个 event-level synthetic instrument**:
 
 ```text

@@ -44,6 +44,7 @@ import re
 
 from nautilus_trader.adapters.polymarket.common.gamma_markets import fetch_gamma_events_keyset
 from nautilus_trader.adapters.polymarket.common.gamma_markets import fetch_gamma_json
+from nautilus_trader.adapters.polymarket.common.gamma_markets import sports_routing_id
 from nautilus_trader.adapters.polymarket.common.gamma_markets import (
     normalize_gamma_market_to_clob_format,
 )
@@ -319,7 +320,7 @@ class ArbPolymarketInstrumentProvider(PolymarketInstrumentProvider):
             home_team, away_team = parsed
             home_abbr, away_abbr = _ticker_abbrs(event_ticker)   # fallback abbr 拆 ticker
 
-        game_id = event.get("gameId")   # #60:== sports WS gameId(eviction/strategy 映射键)
+        game_id = sports_routing_id(event)
         count = 0
         for market in event.get("markets", []):
             # 修正点①:只取 moneyline 主市场(胜平负)
@@ -396,7 +397,7 @@ class ArbPolymarketInstrumentProvider(PolymarketInstrumentProvider):
                     "home_team": home_team,
                     "away_team": away_team,
                     "selection_role": role,
-                    "game_id": game_id,   # #60:sports WS 映射键(== gamma event gameId)
+                    "game_id": game_id,
                 })
                 if claim:
                     instrument.info["claim"] = claim

@@ -160,7 +160,7 @@ class OrbitExchInstrumentProvider(InstrumentProvider):
 
 **PMSPORTS event anchor discovery(#127,已落地 slice B)**:
 `PolymarketSportsInstrumentProvider` 复用同一组公开 Gamma discovery 目标(`ArbContext.target_competitions_by_data_source["PMSPORTS"]`,
-`competition_to_sport_by_data_source["PMSPORTS"]`,competition aliases),但每个 `event["gameId"]` 只产一条 `.PMSPORTS`
+`competition_to_sport_by_data_source["PMSPORTS"]`,competition aliases)，每个[赛事路由键](../_cross-cutting/sports-event-anchor.md#3-synthetic-pmsports-instrument)产一条 `.PMSPORTS`
 synthetic `BettingInstrument`:
 - `venue=PMSPORTS`, `market_type=EVENT_ANCHOR`, `selection_name="event"`。
 - `info` 填 matching key + `game_id` + `tradable=False` + `anchor=True`。

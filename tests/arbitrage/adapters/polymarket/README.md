@@ -15,10 +15,12 @@ PM 部分**完全使用上游 NT 的适配器**(`nautilus_trader/adapters/polyma
 
 ## 文件分布
 
+- **PM-ITF-01**：输入只有赛事 `id` 的 ITF Gamma 赛事及同场 PMS 实采帧，构建 PM 路由元数据和 PMS 锚点后解析比分。验收三者路由键相同，原生 `gameId` 仍优先且保持独立。见 `test_itf_event_id_routes_gamma_instruments_and_pms_score_together`。
+
 | 文件 | 范围 |
 |---|---|
 | `test_arb_provider.py` / `test_gamma_keyset.py` | **#55/#57/#289** series-based 发现：前者覆盖 teams/title/role 纯映射；后者覆盖 `/events/keyset` 多页聚合、旧 limit/offset 清理、游标传递、非法 schema 与重复 cursor fail-closed |
-| `test_sports.py` | **#60/#127/#273** PM Sports 比分信号 + PMSPORTS synthetic anchor(`sports.py`)：解析、状态管线、per-game 订阅、NT 原生 `WebSocketClient` 接线与 app-level pong。Sports WS 显式复用 PM proxy，初连后台重试、连接后由 NT client 断线重连；协议层 ping/pong 由 NT client 处理。**映射键 `game_id`** == gamma `event["gameId"]`；eviction 由 `ended` 驱动(matching,见 matching README) |
+| `test_sports.py` | **#60/#127/#273** PM Sports 比分信号 + PMSPORTS synthetic anchor(`sports.py`)：解析、状态管线、per-game 订阅、NT 原生 `WebSocketClient` 接线与 app-level pong。Sports WS 显式复用 PM proxy，初连后台重试、连接后由 NT client 断线重连；协议层 ping/pong 由 NT client 处理。**映射键 `game_id`** 规则见 [赛事路由契约](../../../docs/arbitrage/architectures/_cross-cutting/sports-event-anchor.md#3-synthetic-pmsports-instrument)；eviction 由 `ended` 驱动(matching,见 matching README) |
 | `test_data_client_ws_retry.py` | PM DataClient market WS 启动连接失败后保留订阅并重试;disconnect/no subscriptions 不重试;首个 `OrderBookDeltas` 发布计数/日志锚点；market frame 交叉校验 |
 | `test_data_client_ws_retry.py::test_update_instruments_continues_after_provider_error` | **2026-06-29 overnight 修**:PM 周期 instrument rediscovery 单轮 `initialize(reload=True)` 抛异常后 task 不退出,下一轮仍继续并成功 `_send_all_instruments_to_data_engine` |
 | `test_execution_ack.py` | **#256 起** PM ack 只来自 WS(不再回执即 ack):14 tests —— `_mark_accepted_emitted` 去重(首次 True / 重复 False / 有界挤出最老)、HTTP 回执成功只索引 `venue_order_id`(`_post_signed_order`/`_process_batch_response` 均不 `generate_order_accepted`)、失败只 reject、WS `PLACEMENT` 对 SUBMITTED 单 ack / 已 ack 则幂等跳过、**order 消息 `UPDATE`/`CANCELLATION` 到达同样 ack**(`CANCELLATION` 先补 ack 再走既有撤单终态)、WS trade 消息 MATCHED/MINED/CONFIRMED 任一先到达即 ack(taker 单无 PLACEMENT,靠这条证明已被接收)、PLACEMENT 与 trade 消息共用去重表不重复 ack、CONFIRMED 补 ack 之余仍正常生成 fill。见 execution architecture §3.1 #256(#253 已失效)。|
