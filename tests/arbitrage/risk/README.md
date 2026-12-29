@@ -421,3 +421,6 @@ Risk 不再按 `way_rebate` 比率门控,也不再执行全局止盈/止损。`A
 回放按当前所选策略应用相同覆盖。验收见 risk engine、launcher 和 replay 的策略风控用例。
 
 wait_for_legs=false：触发单腿概率拒单时记录拒单，兄弟腿可继续通过 Risk。
+## risk-realized-settlement 终场盈亏读取
+
+确认赛果后为仍持仓的 PM instrument 写入预记累计盈亏。验证 Portfolio 汇总读取预记值，平台 CLOSED 盈亏接替后只读取最终值一次。

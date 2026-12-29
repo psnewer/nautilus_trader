@@ -14,6 +14,7 @@ class RealizedPnlLedger:
 
     def __init__(self) -> None:
         self._instrument_offsets: dict[tuple[str, str], float] = {}
+        self._pending_settlements: dict[tuple[str, str], float] = {}
         self._account_revisions: dict[str, int] = {}
 
     def replace_instrument_snapshot(
@@ -23,6 +24,7 @@ class RealizedPnlLedger:
         external_realized: dict[str, float],
         native_realized: dict[str, float],
         only_instruments=None,
+        open_instruments=(),
     ) -> None:
         """更新该账户的 realized offset 基线。
 
@@ -41,15 +43,25 @@ class RealizedPnlLedger:
             targets = [str(instrument_id) for instrument_id in only_instruments]
 
         for instrument_id in targets:
+            key = (account, instrument_id)
+            if instrument_id in external_realized and instrument_id not in open_instruments:
+                self._pending_settlements.pop(key, None)
             offset = float(external_realized.get(instrument_id, 0.0)) - float(
                 native_realized.get(instrument_id, 0.0),
             )
-            key = (account, instrument_id)
             if abs(offset) > 1e-12:
                 self._instrument_offsets[key] = offset
             else:
                 self._instrument_offsets.pop(key, None)
         self._account_revisions[account] = self._account_revisions.get(account, 0) + 1
+
+    def record_pending_settlement(self, account_id, instrument_id, *, native_realized, settlement_pnl):
+        """保存赛果对应的累计盈亏，重复赛果不重复入账。"""
+        account = str(account_id)
+        key = (account, str(instrument_id))
+        self._pending_settlements[key] = (
+            native_realized + self._instrument_offsets.get(key, 0.0) + settlement_pnl
+        )
 
     def revision(self, account_id) -> int:
         """返回账户账本的单调版本，供 reconciliation 乐观并发校验。"""
@@ -64,3 +76,13 @@ class RealizedPnlLedger:
             for (account, stored_instrument), value in self._instrument_offsets.items()
             if stored_instrument == instrument
         )
+
+    def pending_settlement(self, instrument_id, account_id=None) -> float | None:
+        instrument = str(instrument_id)
+        if account_id is not None:
+            return self._pending_settlements.get((str(account_id), instrument))
+        totals = [total for (_, iid), total in self._pending_settlements.items() if iid == instrument]
+        return sum(totals) if totals else None
+
+    def has_pending_settlements(self, account_id) -> bool:
+        return any(account == str(account_id) for account, _ in self._pending_settlements)

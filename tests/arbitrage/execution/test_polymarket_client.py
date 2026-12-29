@@ -960,6 +960,51 @@ def test_polymarket_known_user_ws_status_is_not_reclassified():
     assert PolymarketExecutionClient._reject_unknown_user_ws_status(client, raw) is False
 
 
+def test_match_outcome_books_only_open_pm_inventory_until_platform_snapshot():
+    from unittest.mock import MagicMock
+
+    from nautilus_trader.model.objects import Money
+    from nautilus_trader.model.objects import Quantity
+    from src.arbitrage.common.realized_pnl import RealizedPnlLedger
+    from src.arbitrage.matching.events import MatchOutcome
+
+    instrument_id = InstrumentId.from_str("0xcondition-1.POLYMARKET")
+    unrelated_id = InstrumentId.from_str("0xother-1.POLYMARKET")
+    position = SimpleNamespace(
+        instrument_id=instrument_id, avg_px_open=0.75, quantity=Quantity(5.05, 2),
+        realized_pnl=Money.from_str("-0.047340 USDC"),
+        calculate_pnl=MagicMock(return_value=Money.from_str("1.262500 USDC")),
+    )
+    unrelated = SimpleNamespace(instrument_id=unrelated_id)
+    account = AccountId("POLYMARKET-001")
+    ledger = RealizedPnlLedger()
+    cache = SimpleNamespace(
+        positions_open=lambda **_: [position, unrelated],
+        positions=lambda **_: [position],
+        instrument=lambda iid: SimpleNamespace(
+            outcome="Naklo", info={"game_id": 10 if iid == instrument_id else 11, "selection_role": "home"},
+        ),
+    )
+    client = SimpleNamespace(_cache=cache, _realized_pnl_ledger=ledger, venue=POLYMARKET, account_id=account, _log=MagicMock())
+    outcome = MatchOutcome(10, "home", "FLASHSCORE", 1, ())
+    for _ in range(2):
+        ArbPolymarketExecutionClient._on_match_outcome(client, outcome)
+
+    assert ledger.pending_settlement(instrument_id, account) == pytest.approx(1.215160)
+    assert ledger.pending_settlement(unrelated_id, account) is None
+    assert position.quantity == Quantity(5.05, 2)
+    position.calculate_pnl.assert_called_with(0.75, 1.0, position.quantity)
+
+    commit = ArbPolymarketExecutionClient._commit_realized_pnl_snapshot
+    commit(client, {str(instrument_id): -0.047340})
+    assert ledger.pending_settlement(instrument_id, account) == pytest.approx(1.215160)
+
+    cache.positions_open = lambda **_: []
+    commit(client, {str(instrument_id): 1.2151})
+    assert ledger.pending_settlement(instrument_id, account) is None
+    assert position.realized_pnl.as_double() + ledger.instrument_adjustment(instrument_id, account) == pytest.approx(1.2151)
+
+
 def test_polymarket_auto_redeem_user_ws_event_is_logged_without_order_event():
     received = []
     client = SimpleNamespace(

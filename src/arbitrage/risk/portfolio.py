@@ -198,6 +198,10 @@ class ArbitragePortfolio(Portfolio):
         total = 0.0
         for raw_instrument_id in registry.instrument_ids_for_pair(pair_id):
             instrument_id = InstrumentId.from_str(str(raw_instrument_id))
+            pending = ledger.pending_settlement(instrument_id, account_id) if ledger is not None else None
+            if pending is not None:
+                total += pending
+                continue
             pnl = self.realized_pnl(instrument_id, account_id)
             if pnl is not None:
                 total += pnl.as_double()

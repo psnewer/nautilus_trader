@@ -260,6 +260,7 @@ runtime 流程。
   merge；两端重叠 instrument 以 current 覆盖 closed、只计一次，closed-only instrument 保留。
   merge 成功时不另写 condition 调整、不伪造 Fill。
 - Portfolio 经 PairRegistry 聚合 pair 下全部 instrument 的 NT realized 与账本基线差。
+- 赛果确认时可为仍持仓的 PM instrument 记录待赎回累计盈亏。读取时该值优先，旧的 NT 值和差额不重复计入。仓位归零且对账取得平台盈亏后移除待赎回值，并使用平台快照差额。
 - `replace_instrument_snapshot(only_instruments=...)`(#318/#331):支持**per-instrument 选择性更新** —— 只更新
   通过 reconcile 摘要校验的 instrument 的 offset,其余保留(offset 公式 `external-native` 不变)。
   deferred payload 自身的 instrument 也参与 scope 收集，因此 closed-only 腿无需 PositionReport 也能在校验后提交。

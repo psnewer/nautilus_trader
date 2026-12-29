@@ -316,6 +316,7 @@ outcome_share[outcome] = Σ share_if_wins(leg) for leg.market_type == outcome AN
 - `realized_pnl_for_pair(pair_id, account_id=None)` 公开同一份 native + reconcile-ledger 聚合，
   不复制另一套算法；Portfolio 仍是 pull-based，不写 Cache/Store。
 - **`include_realized_pnl` 开关(#327,2026-08-08)**:`outcome_exposures(pair_id, account_id=None, include_realized_pnl=True)`。
+  配对的 instrument 存在待赎回累计盈亏时，已实现盈亏汇总优先使用[账本中的赛果预记值](../common/architecture.md#8-已实现盈亏调整账本282)。
   缺省 `True` 保持上一条(realized 平摊进 `net_profit`),Risk 门控(`_check_profit_gates`,engine.py)
   与既有 recovery 均走默认、行为不变。`False` 时返回**不含 realized 的开仓投影**(即上式,未叠加
   已实现现金)。唯一消费方是 `MeanRebateRecoveryCheck(pnl=False)`(strategy §3.8):循环开平的策略

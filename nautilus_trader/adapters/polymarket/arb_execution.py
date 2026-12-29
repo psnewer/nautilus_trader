@@ -57,7 +57,9 @@ from src.arbitrage.execution.reconciliation import attach_reconciliation_snapsho
 from src.arbitrage.execution.session import ArbExecutionSessionMixin
 from src.arbitrage.execution.session import cancel_session_started
 from src.arbitrage.matching.events import MatchedPair
+from src.arbitrage.matching.events import MatchOutcome
 from src.arbitrage.matching.events import PairEvicted
+from src.arbitrage.matching.events import TOPIC_MATCH_OUTCOME
 
 
 def _optional_float(value) -> float | None:
@@ -176,6 +178,37 @@ class ArbPolymarketExecutionClient(ArbExecutionSessionMixin, PolymarketExecution
             topic=f"data.{PairEvicted.__name__}*",
             handler=self._on_pair_evicted,
         )
+        self._msgbus.subscribe(topic=TOPIC_MATCH_OUTCOME, handler=self._on_match_outcome)
+
+    def _on_match_outcome(self, outcome: MatchOutcome) -> None:
+        ledger = self._realized_pnl_ledger
+        if ledger is None or outcome.winner not in {"home", "away"}:
+            return
+        pending = {}
+        for position in self._cache.positions_open(venue=self.venue, account_id=self.account_id):
+            instrument = self._cache.instrument(position.instrument_id)
+            info = getattr(instrument, "info", None) or {}
+            if str(info.get("game_id")) != str(outcome.game_id):
+                continue
+            role = info.get("selection_role")
+            if role not in {"home", "away", "draw"}:
+                continue
+            wins = role == outcome.winner
+            if info.get("claim") == "no" and str(instrument.outcome).lower() == "no":
+                wins = not wins
+            instrument_id = str(position.instrument_id)
+            pnl = position.calculate_pnl(position.avg_px_open, float(wins), position.quantity)
+            pending[instrument_id] = pending.get(instrument_id, 0.0) + pnl.as_double()
+        for instrument_id, pnl in pending.items():
+            ledger.record_pending_settlement(
+                self.account_id, instrument_id,
+                native_realized=_native_realized_for_instrument(self._cache, instrument_id, self.account_id),
+                settlement_pnl=pnl,
+            )
+            self._log.info(
+                f"PM match outcome realized: game={outcome.game_id} instrument={instrument_id} "
+                f"winner={outcome.winner} settlement_pnl={pnl:.6f}",
+            )
 
     async def _connect(self) -> None:
         version = await asyncio.to_thread(self._http_client.prewarm_version)
@@ -744,6 +777,10 @@ class ArbPolymarketExecutionClient(ArbExecutionSessionMixin, PolymarketExecution
             external_realized=external,
             native_realized=native,
             only_instruments=only,
+            open_instruments={
+                str(position.instrument_id)
+                for position in self._cache.positions_open(venue=self.venue, account_id=self.account_id)
+            } if ledger.has_pending_settlements(self.account_id) else (),
         )
 
     async def _fetch_closed_positions(self, *, limit: int = 50) -> list[dict]:
