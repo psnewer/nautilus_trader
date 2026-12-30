@@ -746,7 +746,7 @@ result / fire 分支输出 INFO 级低噪声日志,用于 skip=true NT-node smok
 - **前置/输入**：Sports state 提供当前 `period`，Action 配置正整数或非空正整数数组 `set`。输入可为
   selected candidate、候选池或裸 legs。
 - **步骤/期望**：当前盘号命中 `set` 时清除普通下单腿；候选池中的撤单 candidate
-  和独立撤单请求保留。其它盘以及 period/Store/PairRegistry 缺失或非法时 no-op。
+  和独立撤单请求保留。盘号未知时也清除普通下单腿，已确认且未命中配置的盘放行。
 - 当前 score 叶在 `trigger_count` 后配置 `set_exempt(set=3)`，因此第三盘会清除本轮刚生成的腿，
   不再进入后续比分、价格和下单 Action；第一、二盘行为不变。
 - **验收**：`test_action_set_exempt.py` 覆盖整数和数组的 S/TB 命中、其它/未知盘、三种腿输入、撤单保留和参数校验；

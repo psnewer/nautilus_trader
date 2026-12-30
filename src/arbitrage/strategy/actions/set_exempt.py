@@ -1,4 +1,4 @@
-"""在指定当前盘清除下单腿。"""
+"""当前盘未知或命中配置时清除下单腿。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ _LOG = logging.getLogger(__name__)
 
 
 class SetExemptAction(Action):
-    """当前盘等于配置盘号时拦截普通下单腿，保留撤单候选。"""
+    """当前盘未知或命中配置时拦截普通下单腿，保留撤单候选。"""
 
     def __init__(self, set: int | list[int]) -> None:
         sets = set if isinstance(set, list) else [set]
@@ -27,8 +27,9 @@ class SetExemptAction(Action):
             pair_registry=ctx.pair_registry,
             sports_store=ctx.sports_store,
         )
-        if current_set not in self._sets:
+        if current_set > 0 and current_set not in self._sets:
             return
+        set_label = current_set if current_set > 0 else "unknown"
 
         selected = ctx.scratch.get("selected_candidate")
         if isinstance(selected, dict):
@@ -43,7 +44,7 @@ class SetExemptAction(Action):
             if not isinstance(candidates, list):
                 ctx.scratch["candidates"] = []
                 ctx.scratch["legs"] = []
-                _LOG.info(f"SetExempt: pair={ctx.pair_id} current_set={current_set} blocked")
+                _LOG.info(f"SetExempt: pair={ctx.pair_id} current_set={set_label} blocked")
                 return
             ctx.scratch["candidates"] = [
                 candidate
@@ -53,4 +54,4 @@ class SetExemptAction(Action):
             ctx.scratch["legs"] = []
         elif isinstance(ctx.scratch.get("legs"), list):
             ctx.scratch["legs"] = []
-        _LOG.info(f"SetExempt: pair={ctx.pair_id} current_set={current_set} blocked")
+        _LOG.info(f"SetExempt: pair={ctx.pair_id} current_set={set_label} blocked")

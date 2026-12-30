@@ -45,15 +45,24 @@ def test_matching_regular_or_tie_break_set_clears_legs(period, sets):
     assert ctx.scratch["legs"] == []
 
 
-@pytest.mark.parametrize("period", ["S2", "", "SET3"])
-def test_other_or_unknown_set_keeps_legs(period):
-    ctx = _ctx(period)
+def test_other_known_set_keeps_legs():
+    ctx = _ctx("S2")
     legs = [{"instrument_id": "Y.POLYMARKET"}]
     ctx.scratch["legs"] = legs
 
     _run(ctx, [1, 3])
 
     assert ctx.scratch["legs"] is legs
+
+
+@pytest.mark.parametrize("period", [None, "", "SET3", "S0"])
+def test_unknown_set_clears_legs(period):
+    ctx = _ctx(period)
+    ctx.scratch["legs"] = [{"instrument_id": "Y.POLYMARKET"}]
+
+    _run(ctx, [1, 3])
+
+    assert ctx.scratch["legs"] == []
 
 
 def test_selected_candidate_keeps_metadata_and_clears_legs():
@@ -89,8 +98,9 @@ def test_candidate_pool_preserves_cancel_candidate_only():
     assert ctx.scratch["legs"] == []
 
 
-def test_cancel_only_selected_candidate_is_noop():
-    ctx = _ctx("S3")
+@pytest.mark.parametrize("period", ["S3", None])
+def test_cancel_only_selected_candidate_is_noop(period):
+    ctx = _ctx(period)
     cancel = {"cancel_pair_orders": True, "legs": []}
     ctx.scratch["selected_candidate"] = cancel
 
