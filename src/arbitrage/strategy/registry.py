@@ -211,7 +211,7 @@ class StrategyRegistry:
         self._switch_strategies.pop(scope, None)
         if scope in self._stage_bindings:
             self._stage_bindings.remove(scope)
-            for stage in enjure.DEFAULTS:
+            for stage in enjure.STAGE_DEFAULT_INDEX:
                 key = f"{scope}::{stage}"
                 self._decisions.pop(key, None)
                 self._switch_strategies.pop(key, None)
@@ -262,7 +262,7 @@ class StrategyRegistry:
         if function is _STAGE_ENJURE:
             self._unregister_decision(scope)
             self._stage_bindings.add(scope)
-            for stage, default in enjure.DEFAULTS.items():
+            for stage, default in enjure.stage_defaults(params).items():
                 key = f"{scope}::{stage}"
                 self._decisions[key] = _DecisionState(
                     function, deepcopy(params), default, {}, tuple(candidates), pacify,

@@ -63,61 +63,64 @@ class _BuyOnce(Action):
         )])
 
 
-def test_stage_enjure_paper_tracks_independent_rounds_and_resets_on_return():
-    from src.arbitrage.strategy.enjure import POST
-    from src.arbitrage.strategy.enjure import PRE
-    from src.arbitrage.strategy.enjure import START
-
+@pytest.mark.parametrize(("competition_pm", "pre", "post", "start"), [
+    ("atp", "atp_pre_rebate", "atp_post_rebate", "one_with_start"),
+    ("itf_m", "itf_pre_rebate", "itf_post_rebate", "itf_with_start"),
+    ("custom", "zeta", "alpha", "middle"),
+])
+def test_stage_enjure_paper_tracks_independent_rounds_and_resets_on_return(
+    competition_pm, pre, post, start,
+):
+    scope = f"competition_PM:{competition_pm}"
     registry = StrategyRegistry()
-    for sid in (PRE, POST, START):
-        definition = Strategy("competition_PM:atp", Condition(self_hits=AndExpr()),
+    for sid in (pre, post, start):
+        definition = Strategy(scope, Condition(self_hits=AndExpr()),
                               Condition(self_hits=AndExpr()), metadata={"id": sid})
         registry.add_definition(definition)
-        if sid == PRE:
-            registry.register_competition_pm("atp", definition)
-    scope = "competition_PM:atp"
-    registry.configure_decision(scope, PRE, {
-        "type": "enjure", "params": {"share": 5, "strategy_ids": [PRE, POST, START]},
+        if sid == pre:
+            registry.register_competition_pm(competition_pm, definition)
+    registry.configure_decision(scope, pre, {
+        "type": "enjure", "params": {"share": 5, "strategy_ids": [pre, post, start]},
     })
     paper = ParallelPaper(None, registry, None, SimpleNamespace(runtime_prior=False), None, {}, None)
 
     def settle(game, stage, profits):
         result = MatchOutcome(game, "home", "FLASHSCORE", game, (), stage)
-        key, = registry.result_scopes(result, competitions_pm={"atp"})
+        key, = registry.result_scopes(result, competitions_pm={competition_pm})
         records = paper._publish_result(
-            result, {"atp"},
+            result, {competition_pm},
             lambda event, pm, stats: registry.apply_result(
                 event, pytest.fail, competitions_pm=pm, paper_snapshot=stats,
             ),
-            dict(zip((PRE, POST, START), map(Decimal, profits), strict=True)),
+            dict(zip((pre, post, start), map(Decimal, profits), strict=True)),
             {key: (paper._rounds[key], {})},
         )
         return records[0]
 
-    assert registry.get_for("p", "ATP", "Tennis", competition_pm="atp").metadata["id"] == PRE
+    assert registry.get_for("p", "ATP", "Tennis", competition_pm=competition_pm).metadata["id"] == pre
     assert registry.get_for(
-        "p", "ATP", "Tennis", competition_pm="atp", tournament_stage="main_later",
-    ).metadata["id"] == START
+        "p", "ATP", "Tennis", competition_pm=competition_pm, tournament_stage="main_later",
+    ).metadata["id"] == start
     first = settle(1, "main_first_two", (0, 11, 0))
-    assert first["selected"] == START and not first["reset_round"]
-    assert settle(2, None, (0, 200, 0))["selected"] == PRE
+    assert first["selected"] == start and not first["reset_round"]
+    assert settle(2, None, (0, 200, 0))["selected"] == pre
     back = settle(3, "main_first_two", (0, -2, 11))
-    assert back["selected"] == POST and back["reset_round"]
-    assert back["stats"][POST]["since_switch_profit"] == 9
+    assert back["selected"] == post and back["reset_round"]
+    assert back["stats"][post]["since_switch_profit"] == 9
     assert settle(4, "main_first_two", (0, 1, 0))["round"] == 1
 
     assert settle(5, "qualifying_first", (6, 0, 0))["rule"] == "qualifying_wait"
     assert settle(6, "qualifying_first", (-8, 0, 0))["rule"] == "qualifying_take_loss"
     reset = settle(7, "qualifying_first", (8, 0, 0))
-    assert reset["selected"] == PRE and not reset["changed"] and reset["reset_round"]
-    assert settle(8, "qualifying_later", (6, -1, 0))["selected"] == POST
+    assert reset["selected"] == pre and not reset["changed"] and reset["reset_round"]
+    assert settle(8, "qualifying_later", (6, -1, 0))["selected"] == post
     assert settle(9, "qualifying_later", (0, 7, 0))["reset_round"]
 
-    assert settle(10, "final", (-6, 6, -1))["selected"] == PRE
+    assert settle(10, "final", (-6, 6, -1))["selected"] == pre
     hold = settle(11, "final", (6, -2, 0))
-    assert hold["selected"] == PRE and hold["rule"] == "final_recovery"
+    assert hold["selected"] == pre and hold["rule"] == "final_recovery"
     assert settle(12, "final", (1, 0, 0))["reset_round"]
-    assert settle(13, "final", (0, 6, -1))["selected"] == START
+    assert settle(13, "final", (0, 6, -1))["selected"] == start
     assert settle(14, "final", (0, -2, 0))["reset_round"]
 
 

@@ -334,7 +334,6 @@ async def test_dynamic_replay_orders_frames_across_matches_before_applying_resul
     from src.arbitrage.strategy.bool_expr import OrExpr
     from src.arbitrage.strategy.condition import Action
     from src.arbitrage.strategy.condition import Condition
-    from src.arbitrage.strategy.enjure import POST, PRE, START
     from src.arbitrage.strategy.registry import BindingDecision
     from src.arbitrage.strategy.registry import Strategy
     from src.arbitrage.strategy.registry import StrategyRegistry
@@ -362,7 +361,7 @@ async def test_dynamic_replay_orders_frames_across_matches_before_applying_resul
             seen.append((ctx.pair_id, self.label))
 
     registry = StrategyRegistry()
-    labels = (PRE, POST, START) if stage_mode else ("old", "new")
+    labels = ("zeta", "alpha", "middle") if stage_mode else ("old", "new")
     for index, label in enumerate(labels):
         definition = Strategy(
             "sport:Tennis", Condition(self_hits=AndExpr(), actions=[RecordStrategy(label)]),
@@ -402,7 +401,7 @@ async def test_dynamic_replay_orders_frames_across_matches_before_applying_resul
     if stage_mode:
         routes = [record for record in audit if record.get("kind") == "route"]
         assert [(record["pair_id"], record["strategy_id"]) for record in routes] == [
-            ("Tennis|C|D", PRE), ("Tennis|A|B", START),
+            ("Tennis|C|D", labels[0]), ("Tennis|A|B", labels[2]),
         ]
     else:
         assert seen == [("Tennis|C|D", "old"), ("Tennis|A|B", "new")]

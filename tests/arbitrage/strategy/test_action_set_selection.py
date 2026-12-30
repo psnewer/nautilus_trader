@@ -173,6 +173,31 @@ def test_current_set_exempt_keeps_close_leg_opened_in_current_set():
     assert len(ctx.scratch["legs"]) == 1
 
 
+@pytest.mark.parametrize(
+    ("opening_score", "standing", "expected"),
+    [("4-2", None, True), ("4-2", "lose", False), ("6-4, 1-1", "win", False), ("", None, False)],
+)
+def test_different_set_requires_earlier_opening_set(opening_score, standing, expected):
+    opening_order = _order(
+        "open-home",
+        "H.POLYMARKET",
+        tags=["arb:origin=in_game", f"arb:order_score={opening_score}"],
+    )
+    ctx = _ctx(
+        "6-4, 2-3",
+        positions=[_position("P-home", "H.POLYMARKET", "open-home")],
+        order_history=[opening_order],
+    )
+    sell = {"instrument_id": "H.POLYMARKET", "position_id": "P-home", "side": "SELL"}
+    ctx.scratch["legs"] = [sell]
+
+    _run(SetSelectionAction(
+        standing=standing, current_set_exempt=True, different_set=True,
+    ).execute(ctx))
+
+    assert ctx.scratch["legs"] == ([sell] if expected else [])
+
+
 def test_current_set_exempt_defaults_to_disabled():
     opening_order = _order(
         "open-home",

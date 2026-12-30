@@ -29,18 +29,23 @@ class SetSelectionAction(ScoreSelectionAction):
         self,
         standing: str | None = None,
         current_set_exempt: bool = False,
+        different_set: bool = False,
     ) -> None:
         if not isinstance(current_set_exempt, bool):
             raise ValueError("set_selection: current_set_exempt must be a boolean")
+        if not isinstance(different_set, bool):
+            raise ValueError("set_selection: different_set must be a boolean")
         super().__init__(standing=standing)
         self._current_set_exempt = current_set_exempt
+        self._different_set = different_set
 
     async def execute(self, ctx: EvalContext) -> None:
         if self._standings is None:
+            if self._different_set and "cancel_pair_orders" not in ctx.scratch:
+                self._filter_inputs(ctx)
             return
-        if self._filter_cancel_request(ctx):
-            return
-        await super().execute(ctx)
+        if not self._filter_cancel_request(ctx):
+            self._filter_inputs(ctx)
 
     def _get_standings(self, ctx: EvalContext) -> dict[str, str]:
         if ctx.sports_store is None or ctx.pair_registry is None:
@@ -79,6 +84,27 @@ class SetSelectionAction(ScoreSelectionAction):
         standings: dict[str, str] | None = None,
         pair_roles: set[str] | None = None,
     ) -> list[dict]:
+        if self._different_set:
+            positions = _positions_by_id(ctx)
+            current_score = _current_score_key(ctx)
+            kept = []
+            for leg in legs:
+                if str(leg.get("side") or "").upper() != "SELL":
+                    kept.append(leg)
+                    continue
+                opening_score = _position_opening_score(
+                    ctx, positions.get(str(leg.get("position_id") or "")),
+                )
+                if (
+                    opening_score is not None
+                    and current_score is not None
+                    and len(opening_score) < len(current_score)
+                ):
+                    kept.append(leg)
+            if self._standings is None or not kept:
+                return kept
+            return super()._filter_legs(ctx, kept, standings=standings, pair_roles=pair_roles)
+
         if not self._current_set_exempt:
             return super()._filter_legs(
                 ctx,
@@ -163,16 +189,22 @@ def _positions_by_id(ctx: EvalContext) -> dict[str, object]:
 
 
 def _position_opened_in_current_set(ctx: EvalContext, position, current_score) -> bool:
-    if position is None or current_score is None or ctx.cache is None:
+    if current_score is None:
         return False
+    opening_score = _position_opening_score(ctx, position)
+    return opening_score is not None and same_set(opening_score, current_score)
+
+
+def _position_opening_score(ctx: EvalContext, position):
+    if position is None or ctx.cache is None:
+        return None
     opening_order_id = getattr(position, "opening_order_id", None)
     if opening_order_id is None:
-        return False
+        return None
     opening_order = ctx.cache.order(opening_order_id)
     if opening_order is None or order_origin(opening_order) != "in_game":
-        return False
-    opening_score = score_key(order_score(opening_order))
-    return opening_score is not None and same_set(opening_score, current_score)
+        return None
+    return score_key(order_score(opening_order))
 
 
 def _current_score_key(ctx: EvalContext):

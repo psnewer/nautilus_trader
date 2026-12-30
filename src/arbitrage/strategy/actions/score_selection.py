@@ -39,6 +39,9 @@ class ScoreSelectionAction(Action):
     async def execute(self, ctx: EvalContext) -> None:
         if self._standings is None:
             return
+        self._filter_inputs(ctx)
+
+    def _filter_inputs(self, ctx: EvalContext) -> None:
         selected = ctx.scratch.get("selected_candidate")
         if isinstance(selected, dict):
             if selected.get("cancel_pair_orders"):

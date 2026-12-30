@@ -59,7 +59,6 @@ from src.arbitrage.matching.events import PairEvicted
 from src.arbitrage.matching.flashscore import FLASHSCORE_FEED_BASE
 from src.arbitrage.matching.flashscore import FLASHSCORE_HEADERS
 from src.arbitrage.matching.flashscore import map_flashscore_events
-from src.arbitrage.discovery.flashscore_rounds import FlashscoreDiscovery
 from src.arbitrage.matching.normalizer import events_from_instruments
 
 
@@ -128,6 +127,9 @@ class _PairValidationState:
 
 class MarketMatchingActor(Actor):
     def __init__(self, config: MarketMatchingConfig, deps: _RuntimeDeps) -> None:
+        # 发现模块复用 matching 的赛程解析器，等包初始化完成后再构造发现器。
+        from src.arbitrage.discovery.flashscore_rounds import FlashscoreDiscovery
+
         super().__init__(config=config)
         self._anchor_venue_str = str(config.anchor_venue or "").upper()
         self._tradable_venue_strs = tuple(
