@@ -15,10 +15,11 @@ _LOG = logging.getLogger(__name__)
 class SetExemptAction(Action):
     """当前盘等于配置盘号时拦截普通下单腿，保留撤单候选。"""
 
-    def __init__(self, set: int) -> None:
-        if isinstance(set, bool) or not isinstance(set, int) or set <= 0:
-            raise ValueError("set_exempt: set must be a positive integer")
-        self._set = set
+    def __init__(self, set: int | list[int]) -> None:
+        sets = set if isinstance(set, list) else [set]
+        if not sets or any(type(number) is not int or number <= 0 for number in sets):
+            raise ValueError("set_exempt: set must be a positive integer or a non-empty array of positive integers")
+        self._sets = frozenset(sets)
 
     async def execute(self, ctx: EvalContext) -> None:
         current_set = current_set_number(
@@ -26,7 +27,7 @@ class SetExemptAction(Action):
             pair_registry=ctx.pair_registry,
             sports_store=ctx.sports_store,
         )
-        if current_set != self._set:
+        if current_set not in self._sets:
             return
 
         selected = ctx.scratch.get("selected_candidate")

@@ -20,6 +20,7 @@ from types import MappingProxyType
 
 from src.arbitrage.matching.events import MatchOutcome
 from src.arbitrage.strategy import enjure
+from src.arbitrage.strategy import itf_enjure
 from src.arbitrage.strategy import match_decisions
 from src.arbitrage.strategy.condition import Condition
 
@@ -36,6 +37,14 @@ class Strategy:
 
 
 @dataclass(frozen=True, slots=True)
+class StageRouting:
+    """阶段默认策略及归类规则，返回 None 表示跳过该绑定。"""
+
+    defaults: Mapping[str, str]
+    normalize: Callable[[str | None], str | None]
+
+
+@dataclass(frozen=True, slots=True)
 class BindingDecision:
     """初始化并校验配置，随后按场更新该绑定的选择和数据。"""
 
@@ -43,6 +52,7 @@ class BindingDecision:
     decide: Callable[[MatchOutcome, str, dict, dict], tuple[str, dict]]
     decide_with_paper: Callable[[MatchOutcome, str, dict, dict, Mapping], tuple[str, dict]] | None = None
     match_kind: str | None = None
+    stage_routing: StageRouting | None = None
 
 
 _DECISIONS: dict[str, BindingDecision] = {}
@@ -91,7 +101,16 @@ def _decide_enjure(_result, current, data, params, stats):
 
 
 register_binding_decision("enjure", BindingDecision(_initialize_enjure, _keep_current, _decide_enjure))
-_STAGE_ENJURE = BindingDecision(enjure.initialize, _keep_current, enjure.decide)
+_STAGE_ENJURE = BindingDecision(
+    enjure.initialize, _keep_current, enjure.decide,
+    stage_routing=StageRouting(enjure.DEFAULTS, enjure.normalize_stage),
+)
+register_binding_decision(
+    "itf_enjure", BindingDecision(
+        itf_enjure.initialize, _keep_current, itf_enjure.decide,
+        stage_routing=StageRouting(itf_enjure.DEFAULTS, itf_enjure.normalize_stage),
+    ),
+)
 
 
 def _initialize_rolling_profit(params: dict, _strategy_ids: frozenset[str]) -> dict:
@@ -164,7 +183,7 @@ class StrategyRegistry:
         self._by_sport: dict[str, Strategy] = {}
         self._catalog: dict[str, Strategy] = {}
         self._decisions: dict[str, _DecisionState] = {}
-        self._stage_bindings: set[str] = set()
+        self._stage_bindings: dict[str, StageRouting] = {}
         self._switch_strategies: dict[str, Strategy] = {}
         self._selection_snapshot: Mapping[str, str] = MappingProxyType({})
 
@@ -209,9 +228,9 @@ class StrategyRegistry:
 
     def _unregister_decision(self, scope: str) -> None:
         self._switch_strategies.pop(scope, None)
-        if scope in self._stage_bindings:
-            self._stage_bindings.remove(scope)
-            for stage in enjure.STAGE_DEFAULT_INDEX:
+        routing = self._stage_bindings.pop(scope, None)
+        if routing is not None:
+            for stage in routing.defaults:
                 key = f"{scope}::{stage}"
                 self._decisions.pop(key, None)
                 self._switch_strategies.pop(key, None)
@@ -259,10 +278,10 @@ class StrategyRegistry:
         data = function.initialize(deepcopy(params), frozenset(self._catalog))
         if not isinstance(data, dict):
             raise ValueError("decision initializer must return a dictionary")
-        if function is _STAGE_ENJURE:
+        if (routing := function.stage_routing) is not None:
             self._unregister_decision(scope)
-            self._stage_bindings.add(scope)
-            for stage, default in enjure.stage_defaults(params).items():
+            self._stage_bindings[scope] = routing
+            for stage, default in routing.defaults.items():
                 key = f"{scope}::{stage}"
                 self._decisions[key] = _DecisionState(
                     function, deepcopy(params), default, {}, tuple(candidates), pacify,
@@ -308,9 +327,11 @@ class StrategyRegistry:
         return bool(self._stage_bindings)
 
     def _decision_key(self, scope, stage):
-        if scope in self._stage_bindings:
-            return f"{scope}::{enjure.normalize_stage(stage)}"
-        return scope
+        routing = self._stage_bindings.get(scope)
+        if routing is None:
+            return scope
+        normalized = routing.normalize(stage)
+        return f"{scope}::{normalized}" if normalized is not None else None
 
     def result_scopes(self, result: MatchOutcome, *, competitions_pm=()) -> tuple[str, ...]:
         scopes = {scope for pair in result.scopes for scope in self._scope_keys(*pair)}
@@ -325,7 +346,7 @@ class StrategyRegistry:
         changed = []
         for scope in self.result_scopes(result, competitions_pm=competitions_pm):
             state = self._decisions[scope]
-            if state.function is _STAGE_ENJURE:
+            if state.function.stage_routing is not None:
                 state.data.pop("reset_round", None)
             try:
                 if state.match is not None:
@@ -359,13 +380,17 @@ class StrategyRegistry:
 
     def decision_rule(self, scope: str) -> str | None:
         state = self._decisions[scope]
-        if state.function.decide_with_paper in (_decide_enjure, _decide_rolling_profit, enjure.decide):
+        if state.function.stage_routing is not None or state.function.decide_with_paper in (
+            _decide_enjure, _decide_rolling_profit,
+        ):
             return state.data.get("rule")
         return None
 
     def decision_round_resets(self, scope, changed):
         state = self._decisions[scope]
-        return state.data.get("reset_round", False) if state.function is _STAGE_ENJURE else changed
+        if state.function.stage_routing is not None:
+            return state.data.get("reset_round", False)
+        return changed
 
     @property
     def uses_paper_decisions(self) -> bool:
@@ -434,9 +459,14 @@ class StrategyRegistry:
     def has_switch_strategies(self) -> bool:
         return bool(self._switch_strategies)
 
-    def paper_candidates(self, pair_id, competition, sport, *, competition_pm=None) -> tuple[Strategy, ...]:
+    def paper_candidates(
+        self, pair_id, competition, sport, *, competition_pm=None, tournament_stage=None,
+    ) -> tuple[Strategy, ...]:
         scope, initial = self._binding(pair_id, competition, sport, competition_pm)
-        decision = self._decisions.get(self._decision_key(scope, None))
+        scope = self._decision_key(scope, tournament_stage)
+        if scope is None:
+            return ()
+        decision = self._decisions.get(scope)
         if decision is not None and decision.candidates is not None:
             return tuple(self._catalog[sid] for sid in decision.candidates)
         return (initial,) if initial is not None else ()
@@ -451,8 +481,7 @@ class StrategyRegistry:
             (self._by_pair, self._by_competition_pm, self._by_competition, self._by_sport),
             strict=True,
         ):
-            if key in bindings:
-                scope = self._decision_key(scope, tournament_stage)
+            if key in bindings and (scope := self._decision_key(scope, tournament_stage)) is not None:
                 result[scope] = (
                     self.decision_candidate_ids(scope) if scope in self._decisions
                     else (bindings[key].metadata["id"],)
@@ -474,6 +503,8 @@ class StrategyRegistry:
         都没挂返 None(evaluator 端 no-op)。"""
         scope, initial = self._binding(pair_id, competition, sport, competition_pm)
         scope = self._decision_key(scope, tournament_stage)
+        if scope is None:
+            return None
         if snapshot is not None and scope in snapshot:
             return self._catalog[snapshot[scope]]
         if snapshot is None and scope in self._decisions:

@@ -66,7 +66,6 @@ class _BuyOnce(Action):
 @pytest.mark.parametrize(("competition_pm", "pre", "post", "start"), [
     ("atp", "atp_pre_rebate", "atp_post_rebate", "one_with_start"),
     ("itf_m", "itf_pre_rebate", "itf_post_rebate", "itf_with_start"),
-    ("custom", "zeta", "alpha", "middle"),
 ])
 def test_stage_enjure_paper_tracks_independent_rounds_and_resets_on_return(
     competition_pm, pre, post, start,
@@ -80,7 +79,8 @@ def test_stage_enjure_paper_tracks_independent_rounds_and_resets_on_return(
         if sid == pre:
             registry.register_competition_pm(competition_pm, definition)
     registry.configure_decision(scope, pre, {
-        "type": "enjure", "params": {"share": 5, "strategy_ids": [pre, post, start]},
+        "type": "itf_enjure" if competition_pm == "itf_m" else "enjure",
+        "params": {"share": 5, "strategy_ids": [pre, post, start]},
     })
     paper = ParallelPaper(None, registry, None, SimpleNamespace(runtime_prior=False), None, {}, None)
 
@@ -97,24 +97,38 @@ def test_stage_enjure_paper_tracks_independent_rounds_and_resets_on_return(
         )
         return records[0]
 
-    assert registry.get_for("p", "ATP", "Tennis", competition_pm=competition_pm).metadata["id"] == pre
+    assert registry.get_for(
+        "p", "ATP", "Tennis", competition_pm=competition_pm, tournament_stage="other",
+    ).metadata["id"] == pre
     assert registry.get_for(
         "p", "ATP", "Tennis", competition_pm=competition_pm, tournament_stage="main_later",
     ).metadata["id"] == start
     first = settle(1, "main_first_two", (0, 11, 0))
     assert first["selected"] == start and not first["reset_round"]
-    assert settle(2, None, (0, 200, 0))["selected"] == pre
+    other_stage = "other" if competition_pm == "itf_m" else None
+    assert settle(2, other_stage, (0, 200, 0))["selected"] == pre
     back = settle(3, "main_first_two", (0, -2, 11))
     assert back["selected"] == post and back["reset_round"]
     assert back["stats"][post]["since_switch_profit"] == 9
     assert settle(4, "main_first_two", (0, 1, 0))["round"] == 1
 
-    assert settle(5, "qualifying_first", (6, 0, 0))["rule"] == "qualifying_wait"
-    assert settle(6, "qualifying_first", (-8, 0, 0))["rule"] == "qualifying_take_loss"
-    reset = settle(7, "qualifying_first", (8, 0, 0))
-    assert reset["selected"] == pre and not reset["changed"] and reset["reset_round"]
-    assert settle(8, "qualifying_later", (6, -1, 0))["selected"] == post
-    assert settle(9, "qualifying_later", (0, 7, 0))["reset_round"]
+    if competition_pm == "itf_m":
+        for stage in ("qualifying_first", "qualifying_later", None, "unknown"):
+            route = {"competition_pm": competition_pm, "tournament_stage": stage}
+            args = ("p", "Tennis", "Tennis")
+            assert registry.get_for(*args, **route) is None
+            assert registry.decision_scope(*args, **route) is None
+            assert registry.paper_candidates(*args, **route) == ()
+            assert registry.paper_bindings(*args, **route) == {}
+            result = MatchOutcome(5, "home", "FLASHSCORE", 5, (), stage)
+            assert registry.result_scopes(result, competitions_pm={competition_pm}) == ()
+    else:
+        assert settle(5, "qualifying_first", (6, 0, 0))["rule"] == "qualifying_wait"
+        assert settle(6, "qualifying_first", (-8, 0, 0))["rule"] == "qualifying_take_loss"
+        reset = settle(7, "qualifying_first", (8, 0, 0))
+        assert reset["selected"] == pre and not reset["changed"] and reset["reset_round"]
+        assert settle(8, "qualifying_later", (6, -1, 0))["selected"] == post
+        assert settle(9, "qualifying_later", (0, 7, 0))["reset_round"]
 
     assert settle(10, "final", (-6, 6, -1))["selected"] == pre
     hold = settle(11, "final", (6, -2, 0))

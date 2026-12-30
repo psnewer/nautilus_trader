@@ -33,12 +33,14 @@ def _run(ctx, set_number=3):
     asyncio.run(SetExemptAction(set=set_number).execute(ctx))
 
 
-@pytest.mark.parametrize("period", ["S3", "TB3"])
-def test_matching_regular_or_tie_break_set_clears_legs(period):
+@pytest.mark.parametrize(("period", "sets"), [
+    ("S3", 3), ("TB3", 3), ("S1", [1, 3]), ("TB3", [1, 3]),
+])
+def test_matching_regular_or_tie_break_set_clears_legs(period, sets):
     ctx = _ctx(period)
     ctx.scratch["legs"] = [{"instrument_id": "Y.POLYMARKET"}]
 
-    _run(ctx)
+    _run(ctx, sets)
 
     assert ctx.scratch["legs"] == []
 
@@ -49,7 +51,7 @@ def test_other_or_unknown_set_keeps_legs(period):
     legs = [{"instrument_id": "Y.POLYMARKET"}]
     ctx.scratch["legs"] = legs
 
-    _run(ctx)
+    _run(ctx, [1, 3])
 
     assert ctx.scratch["legs"] is legs
 
@@ -97,7 +99,7 @@ def test_cancel_only_selected_candidate_is_noop():
     assert ctx.scratch["selected_candidate"] is cancel
 
 
-@pytest.mark.parametrize("value", [0, -1, True, 3.0, "3"])
+@pytest.mark.parametrize("value", [0, -1, True, 3.0, "3", [], [1, 0], [1, True], [1, "3"]])
 def test_set_must_be_positive_integer(value):
     with pytest.raises(ValueError, match="set must be a positive integer"):
         SetExemptAction(set=value)

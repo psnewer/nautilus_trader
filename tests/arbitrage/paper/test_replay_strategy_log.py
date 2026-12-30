@@ -361,7 +361,7 @@ async def test_dynamic_replay_orders_frames_across_matches_before_applying_resul
             seen.append((ctx.pair_id, self.label))
 
     registry = StrategyRegistry()
-    labels = ("zeta", "alpha", "middle") if stage_mode else ("old", "new")
+    labels = ("atp_pre_rebate", "atp_post_rebate", "one_with_start") if stage_mode else ("old", "new")
     for index, label in enumerate(labels):
         definition = Strategy(
             "sport:Tennis", Condition(self_hits=AndExpr(), actions=[RecordStrategy(label)]),

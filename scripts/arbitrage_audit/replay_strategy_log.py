@@ -1471,7 +1471,9 @@ async def _replay_pair_frames(  # noqa: C901
         snapshot = strategy_registry.selection_snapshot() if game_selection is not None else None
         if game_selection is not None:
             game_selection.refresh(pair, snapshot, cache)
-        if not evaluate_strategy:
+        if not evaluate_strategy or (
+            candidate_state is not None and candidate_state.get("skip_strategy", False)
+        ):
             return
         handover = False
         if game_selection is not None and fixed_strategy is None:
@@ -1838,7 +1840,12 @@ async def _replay_dynamic(
         else:
             results[pair] = result
         if candidate_rounds is not None and result is None:
-            bindings = registry.paper_bindings(pair, args[-1], "Tennis", competition_pm=args[-1])
+            # 已知的后续阶段只用来准备候选；每帧仍按当时已经收到的阶段过滤。
+            known_stage = tournament_stages.get(game_id)
+            bindings = registry.paper_bindings(
+                pair, args[-1], "Tennis", competition_pm=args[-1],
+                tournament_stage=known_stage[1] if known_stage is not None else None,
+            )
             bindings_by_pair[pair] = bindings
             capture_signal = any(
                 registry.match_decision_kind(scope) == match_decisions.SIGNAL for scope in bindings
@@ -1898,22 +1905,24 @@ async def _replay_dynamic(
         if selection is not None and selection.snapshot is None and not selection.pacified_strategies:
             selection.tournament_stage = stage
         if candidate_rounds is not None and game not in finished and runners.get(pair):
+            bindings = bindings_by_pair[pair]
+            if registry.has_stage_decisions:
+                competition = inputs[pair][-1]
+                bindings = registry.paper_bindings(
+                    pair, competition, "Tennis", competition_pm=competition, tournament_stage=stage,
+                )
+            active_candidates = frozenset(sid for ids in bindings.values() for sid in ids)
             if timestamp in inputs[pair][2] and timestamp not in inputs[pair][7]:
                 candidate_rounds._game_pairs[game].add(pair)
-                candidate_rounds._active_candidates[pair] = frozenset(runners[pair])
-                bindings = bindings_by_pair[pair]
-                if registry.has_stage_decisions:
-                    competition = inputs[pair][-1]
-                    bindings = registry.paper_bindings(
-                        pair, competition, "Tennis", competition_pm=competition, tournament_stage=stage,
-                    )
+                candidate_rounds._active_candidates[pair] = active_candidates.intersection(runners[pair])
                 candidate_rounds._enter_rounds(game, {
                     scope: (candidate_rounds._rounds[scope], ids)
                     for scope, ids in bindings.items() if scope in registry.selection_snapshot()
                 }, False)
             for sid, candidate in tuple(runners[pair].items()):
-                _, candidate_result = await anext(candidate)
                 state = candidate_rounds.states[pair, sid]
+                state["skip_strategy"] = sid not in active_candidates
+                _, candidate_result = await anext(candidate)
                 if (signal := state.get("first_signal")) is not None and signal[0] == timestamp:
                     selection.first_signals[sid] = signal[1]
                 if candidate_result is not None:
