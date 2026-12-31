@@ -67,8 +67,9 @@ class _BuyOnce(Action):
     ("atp", "atp_pre_rebate", "atp_post_rebate", "one_with_start"),
     ("itf_m", "itf_pre_rebate", "itf_post_rebate", "itf_with_start"),
 ])
+@pytest.mark.parametrize("legacy_share", [False, True])
 def test_stage_enjure_paper_tracks_independent_rounds_and_resets_on_return(
-    competition_pm, pre, post, start,
+    competition_pm, pre, post, start, legacy_share,
 ):
     scope = f"competition_PM:{competition_pm}"
     registry = StrategyRegistry()
@@ -78,10 +79,13 @@ def test_stage_enjure_paper_tracks_independent_rounds_and_resets_on_return(
         registry.add_definition(definition)
         if sid == pre:
             registry.register_competition_pm(competition_pm, definition)
+    params = {"strategy_ids": [pre, post, start]}
+    if legacy_share:
+        params["share"] = 100
     registry.configure_decision(scope, pre, {
         "type": "itf_enjure" if competition_pm == "itf_m" else "enjure",
-        "params": {"share": 5, "strategy_ids": [pre, post, start]},
-    })
+        "params": params,
+    }, arbitrage_share=5)
     paper = ParallelPaper(None, registry, None, SimpleNamespace(runtime_prior=False), None, {}, None)
 
     def settle(game, stage, profits):

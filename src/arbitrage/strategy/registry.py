@@ -53,6 +53,7 @@ class BindingDecision:
     decide_with_paper: Callable[[MatchOutcome, str, dict, dict, Mapping], tuple[str, dict]] | None = None
     match_kind: str | None = None
     stage_routing: StageRouting | None = None
+    inherits_arbitrage_share: bool = False
 
 
 _DECISIONS: dict[str, BindingDecision] = {}
@@ -64,9 +65,9 @@ def register_binding_decision(name: str, decision: BindingDecision) -> None:
     _DECISIONS[name] = decision
 
 
-def _initialize_enjure(params: dict, _strategy_ids: frozenset[str]) -> dict:
+def _initialize_enjure_net_wins(params: dict, _strategy_ids: frozenset[str]) -> dict:
     if set(params) != {"strategy_ids"} or len(params["strategy_ids"]) < 2:
-        raise ValueError("enjure requires at least two decision.params.strategy_ids")
+        raise ValueError("default decision requires at least two decision.params.strategy_ids")
     return {}
 
 
@@ -74,7 +75,7 @@ def _keep_current(_result, current, data, _params):
     return current, data
 
 
-def _decide_enjure(_result, current, data, params, stats):
+def _decide_enjure_net_wins(_result, current, data, params, stats):
     """只按本 binding 当前轮次选择，利润并列时沿用候选配置顺序。"""
     if current not in stats:
         return current, data
@@ -100,15 +101,19 @@ def _decide_enjure(_result, current, data, params, stats):
     )
 
 
-register_binding_decision("enjure", BindingDecision(_initialize_enjure, _keep_current, _decide_enjure))
-_STAGE_ENJURE = BindingDecision(
-    enjure.initialize, _keep_current, enjure.decide,
-    stage_routing=StageRouting(enjure.DEFAULTS, enjure.normalize_stage),
+_DEFAULT_DECISION = BindingDecision(_initialize_enjure_net_wins, _keep_current, _decide_enjure_net_wins)
+register_binding_decision(
+    "enjure", BindingDecision(
+        enjure.initialize, _keep_current, enjure.decide,
+        stage_routing=StageRouting(enjure.DEFAULTS, enjure.normalize_stage),
+        inherits_arbitrage_share=True,
+    ),
 )
 register_binding_decision(
     "itf_enjure", BindingDecision(
         itf_enjure.initialize, _keep_current, itf_enjure.decide,
         stage_routing=StageRouting(itf_enjure.DEFAULTS, itf_enjure.normalize_stage),
+        inherits_arbitrage_share=True,
     ),
 )
 
@@ -249,13 +254,17 @@ class StrategyRegistry:
         self, scope: str, initial_strategy_id: str, spec: dict, *,
         switch_strategy: str | None = None, pacify: bool = False,
         require_candidates: bool = False,
+        arbitrage_share: float | None = None,
     ) -> None:
         if not isinstance(spec, dict) or set(spec) - {"type", "params"}:
             raise ValueError("decision must contain type and optional params")
-        name = spec.get("type")
         params = spec.get("params", {})
-        if not isinstance(name, str) or name not in _DECISIONS:
-            raise ValueError(f"unknown binding decision: {name!r}")
+        function = _DEFAULT_DECISION
+        if "type" in spec:
+            name = spec["type"]
+            if not isinstance(name, str) or name not in _DECISIONS:
+                raise ValueError(f"unknown binding decision: {name!r}")
+            function = _DECISIONS[name]
         if not isinstance(params, dict):
             raise ValueError("decision params must be a dictionary")
         candidates = params.get("strategy_ids")
@@ -274,7 +283,10 @@ class StrategyRegistry:
             not isinstance(switch_strategy, str) or switch_strategy not in self._catalog
         ):
             raise ValueError(f"unknown switch_strategy: {switch_strategy!r}")
-        function = _STAGE_ENJURE if name == "enjure" and "share" in params else _DECISIONS[name]
+        if function.inherits_arbitrage_share:
+            if arbitrage_share is None:
+                raise ValueError("stage decision requires arbitrage.share")
+            params = {**params, "share": arbitrage_share}
         data = function.initialize(deepcopy(params), frozenset(self._catalog))
         if not isinstance(data, dict):
             raise ValueError("decision initializer must return a dictionary")
@@ -381,7 +393,7 @@ class StrategyRegistry:
     def decision_rule(self, scope: str) -> str | None:
         state = self._decisions[scope]
         if state.function.stage_routing is not None or state.function.decide_with_paper in (
-            _decide_enjure, _decide_rolling_profit,
+            _decide_enjure_net_wins, _decide_rolling_profit,
         ):
             return state.data.get("rule")
         return None

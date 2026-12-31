@@ -393,7 +393,7 @@ def test_grouped_pm_binding_shares_stage_selection_and_paper_scope():
         "strategy_id": "atp_pre_rebate",
         "decision": {
             "type": "enjure",
-            "params": {"share": 5.05, "strategy_ids": [
+            "params": {"strategy_ids": [
                 "atp_pre_rebate", "atp_post_rebate", "one_with_start",
             ]},
         },
@@ -421,6 +421,32 @@ def test_registry_unknown_strategy_id_raises():
     )
     with pytest.raises(StrategyConfigError, match="unknown strategy_id"):
         to_strategy_registry(cfg)
+
+
+def test_binding_without_decision_type_uses_net_wins():
+    from types import SimpleNamespace
+
+    from src.arbitrage.matching.events import MatchOutcome
+
+    strategy = {"arbitrage_tree": {"actions": [{"type": "noop"}]}}
+    scope = "sport:Tennis"
+    registry = to_strategy_registry(_cfg(
+        strategies={"a": strategy, "b": strategy},
+        bindings=[{
+            "scope": scope,
+            "strategy_id": "a",
+            "decision": {"params": {"strategy_ids": ["a", "b"]}},
+        }],
+    ))
+    outcome = MatchOutcome(42, "home", "FLASHSCORE", 1, (("pair", "ATP", "Tennis"),))
+    stats = {
+        "a": SimpleNamespace(since_switch_profit=3, since_switch_wins=3, since_switch_losses=0),
+        "b": SimpleNamespace(since_switch_profit=1),
+    }
+
+    assert registry.apply_result(outcome, pytest.fail, paper_snapshot={scope: stats}) == (scope,)
+    assert registry.selection_snapshot()[scope] == "b"
+    assert registry.decision_rule(scope) == "net_wins"
 
 
 def test_registry_bad_scope_kind_raises():

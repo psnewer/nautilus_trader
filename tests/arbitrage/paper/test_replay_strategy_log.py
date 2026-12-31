@@ -376,10 +376,10 @@ async def test_dynamic_replay_orders_frames_across_matches_before_applying_resul
         BindingDecision(lambda params, ids: {}, lambda result, active, data, params: ("new", data)),
     )
     spec = (
-        {"type": "enjure", "params": {"strategy_ids": list(labels), "share": 5}}
+        {"type": "enjure", "params": {"strategy_ids": list(labels)}}
         if stage_mode else {"type": "switch"}
     )
-    registry.configure_decision("sport:Tennis", labels[0], spec)
+    registry.configure_decision("sport:Tennis", labels[0], spec, arbitrage_share=5)
 
     config = {"arbitrage": {"share": 5.0, "max_leg_share": 5.0, "fx": 1.0}}
     inputs = {

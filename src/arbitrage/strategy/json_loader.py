@@ -212,7 +212,9 @@ def strategy_from_json(strategy_id: str, spec, scope_key: str) -> Strategy:
     )
 
 
-def build_strategy_registry(strategy_section, *, require_candidates: bool = False) -> StrategyRegistry:
+def build_strategy_registry(
+    strategy_section, *, require_candidates: bool = False, arbitrage_share: float | None = None,
+) -> StrategyRegistry:
     """消费 ArbConfig.strategy(`StrategySectionConfig`):构造所有 Strategy 实例,按 bindings 装载。
 
     scope 字符串格式:`pair:<id>` / `competition:<name>` / `sport:<name>`(支持 `pair_id:` 别名)。
@@ -287,6 +289,7 @@ def build_strategy_registry(strategy_section, *, require_candidates: bool = Fals
                 registry.configure_decision(
                     scope, sid, decision, switch_strategy=switch, pacify=pacify,
                     require_candidates=require_candidates,
+                    arbitrage_share=arbitrage_share,
                 )
             except (TypeError, ValueError, KeyError) as exc:
                 raise StrategyConfigError(f"binding '{scope}': {exc}") from exc

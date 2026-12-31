@@ -1420,7 +1420,9 @@ async def _replay_pair_frames(  # noqa: C901
     price_store = PairPriceStore(cache)
     price_store.initialize(pair, ("yes", "no"))
     if strategy_registry is None:
-        strategy_registry = build_strategy_registry(SimpleNamespace(**config["strategy"]))
+        strategy_registry = build_strategy_registry(
+            SimpleNamespace(**config["strategy"]), arbitrage_share=config["arbitrage"]["share"],
+        )
     risk_by_strategy = {
         strategy_id: _strategy_risk_config(config, strategy_id)
         for strategy_id in strategy_registry.definitions()
@@ -2275,7 +2277,9 @@ async def _main(args) -> int:
         outcomes = {outcome.game_id: outcome for outcome in _load_match_outcomes(args.log)}
         native_fees = _load_replay_fees(args.log, inputs, catalog, getattr(args, "assume_pm_taker_fee", None))
     if has_decisions:
-        registry = build_strategy_registry(SimpleNamespace(**config["strategy"]))
+        registry = build_strategy_registry(
+            SimpleNamespace(**config["strategy"]), arbitrage_share=config["arbitrage"]["share"],
+        )
         outcomes = _load_match_outcomes(args.log)
         if not outcomes:
             raise ValueError("动态选策回放需要含已确认比赛结果的日志")

@@ -208,7 +208,7 @@ ITF 男、女子比赛的可选类别见 [PM 发现字段](../discovery/architec
 - Registry 校验返回的策略 ID 和数据后，一次替换活动策略和私有数据。函数异常或返回无效时保留旧值，记录 scope、game_id 和错误原因，其余绑定继续处理。
 - 各轮评估共享 Registry 的只读选策快照。新增或移除动态绑定时直接更新快照。同场结果处理完所有匹配绑定后，如果有活动策略变化，立即更新一次快照。只更新统计时继续复用当前快照，已持有的快照保留原选择。
 
-**内置 `enjure` 的净胜模式**。只配置 `decision.params.strategy_ids` 时沿用净胜规则。候选至少两个且包含启动策略。使用 binding 当前轮次的 Paper 统计，净胜为胜场减负场。按顺序执行以下规则：
+**默认净胜规则**。配置 `decision.params.strategy_ids` 并省略 `decision.type` 时使用该规则。候选至少两个且包含启动策略。使用 binding 当前轮次的 Paper 统计，净胜为胜场减负场。按顺序执行以下规则：
 
 1. 当前策略净胜至少 3 场时，切换到其他候选中轮次利润最低的策略，无需该候选亏损。
 2. 当前策略轮次利润大于 0 且有其他候选利润小于 0 时，切换到亏损最大的候选。
@@ -216,7 +216,7 @@ ITF 男、女子比赛的可选类别见 [PM 发现字段](../discovery/architec
 
 利润并列按 `strategy_ids` 顺序取首个。无命中或无可选候选时沿用当前策略。无 Paper 快照时保留当前策略。候选离线回放提供快照，决策审计记录本次命中的规则，具体见 [Paper §8.1](../paper/architecture.md#81-并跑统计与动态选策2026-12-17已实现)。
 
-**`enjure` 按赛事阶段选策（2026-12-26）**。在 `decision.params` 配置正数 `share` 及三个候选 `atp_pre_rebate`、`atp_post_rebate`、`one_with_start`。下表分别简称为 Pre、Post 和 Start。Router 从 [Matching 登记的比赛状态](../matching/architecture.md) 读取已确认阶段。缺失或未识别归「其它」。每个阶段有自己的选择、选策状态和 Paper 轮次。同一候选继续共用模拟账户。已有挂单、持仓或已按 `pacify` 锁定的场次沿用原策略归属。Paper 用已确认的阶段归属结算。
+**`enjure` 按赛事阶段选策（2026-12-26）**。在 `decision.params` 配置三个候选 `atp_pre_rebate`、`atp_post_rebate`、`one_with_start`。下表分别简称为 Pre、Post 和 Start。换策门槛在装配时统一读取 `arbitrage.share`。旧快照中的 `decision.params.share` 不作为覆盖项。Router 从 [Matching 登记的比赛状态](../matching/architecture.md) 读取已确认阶段。缺失或未识别归「其它」。每个阶段有自己的选择、选策状态和 Paper 轮次。同一候选继续共用模拟账户。已有挂单、持仓或已按 `pacify` 锁定的场次沿用原策略归属。Paper 用已确认的阶段归属结算。
 
 | 阶段 | 主策略 | 换策规则 |
 |---|---|---|
@@ -231,7 +231,7 @@ ITF 男、女子比赛的可选类别见 [PM 发现字段](../discovery/architec
 
 分阶段 decision 提供阶段归类函数及各阶段默认策略。Registry 使用归类后的阶段查找状态，归类返回空值时跳过该绑定。
 
-**`itf_enjure`** 使用独立的阶段选策和轮次。配置正数 `share` 及 `itf_pre_rebate`、`itf_post_rebate`、`itf_with_start` 三个候选。它们依次对应上表的 Pre、Post 和 Start。资格赛首轮、资格赛后续轮次、阶段缺失或阶段值无法识别的比赛跳过该绑定的策略评估、Paper 候选和决策入账。正赛及明确标记为「其它」的比赛沿用上表对应规则。
+**`itf_enjure`** 使用独立的阶段选策和轮次。配置 `itf_pre_rebate`、`itf_post_rebate`、`itf_with_start` 三个候选，换策门槛也读取 `arbitrage.share`。它们依次对应上表的 Pre、Post 和 Start。资格赛首轮、资格赛后续轮次、阶段缺失或阶段值无法识别的比赛跳过该绑定的策略评估、Paper 候选和决策入账。正赛及明确标记为「其它」的比赛沿用上表对应规则。
 
 **内置 `rolling_profit`（2026-12-24 已实现）**。使用 `decision.type: "rolling_profit"`，在 `params.strategy_ids` 列出至少两个候选并包含启动策略。每场结算后读取候选的 `match_profit`，仅当全部候选可核算时把该场加入本 binding 的窗口。有效零利润占一个样本，缺失利润的场次略过。
 
